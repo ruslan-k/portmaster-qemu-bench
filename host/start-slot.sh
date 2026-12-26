@@ -21,7 +21,7 @@ if [[ ! -d "$BASEDIR" && "$PROFILE" == "r36s-archr" && -d "$BENCH_DIR/base" ]]; 
   BASEDIR="$BENCH_DIR/base"
 fi
 
-CPUS="$("$BENCH_DIR/get-slot-cpus.sh" "$MODE" "$SLOT")"
+CPUS="$("$BENCH_DIR/get-slot-cpus.sh" "$MODE" "$SLOT" "${HOST_CORES_PER_SLOT:-2}" "${HOST_CORE_OFFSET:-0}")"
 SSH_PORT=$((SSH_PORT_BASE + SLOT))
 WORKDIR="/dev/shm/pm-${PROFILE}-slot-${SLOT}"
 RENDER_NODE="${PM_RENDER_NODE:-/dev/dri/renderD128}"
@@ -54,6 +54,9 @@ QEMU_ARGS=(
   -drive "file=$WORKDIR/ports.qcow2,format=qcow2,if=none,id=romsdisk,cache=unsafe,throttling.group=sdcard_io"
   -device virtio-blk-pci,drive=romsdisk
   -device virtio-scsi-pci,id=scsi0
+  -device virtio-serial-pci,id=vser0
+  -chardev "socket,id=vpad0,path=$WORKDIR/vpad.sock,server=on,wait=off"
+  -device virtserialport,bus=vser0.0,chardev=vpad0,name=org.portmaster.vpad
   -device "virtio-gpu-gl-pci,xres=${DISPLAY_WIDTH},yres=${DISPLAY_HEIGHT}"
   -display "egl-headless,rendernode=${RENDER_NODE}"
   -vnc "unix:$WORKDIR/vnc.sock"

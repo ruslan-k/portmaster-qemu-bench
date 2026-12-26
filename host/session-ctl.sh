@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller (runs inside distrobox r36s-lab or Linux host)
+# Multi-profile interactive session controller v3.3 (runs inside distrobox r36s-lab or Linux host)
 # Usage:
-#   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=r36s-archr] [frame_mode=compact] [env_b64=""]
-#   session-ctl.sh step <session_id> <actions> [frame_mode=compact]
+#   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=r36s-archr] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
+#   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
+#   session-ctl.sh checkpoint <session_id> <save|load|list|delete> [name=""] [relaunch=1] [boot_wait=5] [frame_mode=compact]
 #   session-ctl.sh inspect <session_id> <kind>
 #   session-ctl.sh patch <session_id> <tar_gz_path>
 #   session-ctl.sh exec <session_id> <command_b64>
@@ -38,6 +39,36 @@ qmp_shot() {
     return 0
   fi
   "${SSH_CMD[@]}" "XDG_RUNTIME_DIR=${GUEST_XDG_RUNTIME_DIR} WAYLAND_DISPLAY=${GUEST_WAYLAND_DISPLAY} grim -" > "$out_png" 2>/dev/null || true
+}
+
+is_vm_paused() {
+  local st
+  st=$("$BENCH_DIR/analyze-media.py" qmp_status "$WORKDIR/qmp.sock" 2>/dev/null | jq -r 'if .running == false then "false" else "true" end' || echo "true")
+  [[ "$st" == "false" ]]
+}
+
+vm_resume() {
+  if is_vm_paused; then
+    "$BENCH_DIR/analyze-media.py" qmp_cont "$WORKDIR/qmp.sock" >/dev/null 2>&1 || true
+  fi
+}
+
+vm_pause() {
+  "$BENCH_DIR/analyze-media.py" qmp_stop "$WORKDIR/qmp.sock" >/dev/null 2>&1 || true
+}
+
+vpad_send_quick() {
+  local line="$1"
+  local b64
+  b64=$(printf '%s\n' "$line" | base64 -w0)
+  if [[ -S "$WORKDIR/vpad.sock" ]]; then
+    local res
+    res=$("$BENCH_DIR/analyze-media.py" vpad_run "$WORKDIR/vpad.sock" "$WORKDIR/qmp.sock" "$WORKDIR" "$b64" 2>/dev/null || echo '{}')
+    if [[ "$(echo "$res" | jq -r '.ok // false')" == "true" ]]; then
+      return 0
+    fi
+  fi
+  "${SSH_CMD[@]}" "echo $(printf '%q' "$line") > /run/r36s-vpad.fifo" || true
 }
 
 encode_frame_b64() {
@@ -268,7 +299,8 @@ case "$CMD" in
         '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,mali_core:$mali,golden_images_ready:$img,warm_ready_slots:$ready}')")
     done
     disks=$(ls "$BENCH_DIR"/port-disks/*.qcow2 2>/dev/null | xargs -r -n1 basename | sed 's/\.qcow2$//' | jq -R . | jq -s . || echo '[]')
-    printf '%s\n' "${items[@]}" | jq -s --argjson disks "$disks" '{profiles: ., cached_port_disks: $disks}'
+    ckpts=$(find "$BENCH_DIR/checkpoints" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | sed "s|^$BENCH_DIR/checkpoints/||; s|\.tar\.gz$||" | sort | jq -R . | jq -s . || echo '[]')
+    printf '%s\n' "${items[@]}" | jq -s --argjson disks "$disks" --argjson ckpts "$ckpts" '{profiles: ., cached_port_disks: $disks, cached_checkpoints: $ckpts}'
     ;;
 
   status)
@@ -305,6 +337,8 @@ case "$CMD" in
     PROFILE_ARG="${6:-${PM_PROFILE:-r36s-archr}}"
     FRAME_MODE="${7:-compact}"
     ENV_B64="${8:-}"
+    CHECKPOINT_ARG="${9:-}"
+    FREEZE_ARG="${10:-0}"
     load_profile "$PROFILE_ARG"
 
     MAX_SLOTS=$([[ "$MODE" == "accurate" ]] && echo "$MAX_SLOTS_ACCURATE" || echo "$MAX_SLOTS_SMOKE")
@@ -390,30 +424,84 @@ case "$CMD" in
       cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
     fi
 
+    # Optional persistent disk_state checkpoint pre-load (saves + ua_progcache + configs)
+    CHECKPOINT_LOADED=""
+    if [[ -n "${CHECKPOINT_ARG:-}" ]]; then
+      CKPT_TAR="$BENCH_DIR/checkpoints/${PROFILE}/${CHECKPOINT_ARG}.tar.gz"
+      if [[ ! -f "$CKPT_TAR" ]]; then
+        echo "Checkpoint not found: $CKPT_TAR" >&2
+        exit 1
+      fi
+      cat "$CKPT_TAR" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+      CHECKPOINT_LOADED="$CHECKPOINT_ARG"
+    fi
+
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
-    collect_state_json "$SID" "$FRAME_MODE" | jq --argjson warm "$WARM_HIT" --arg mode "$MODE" '. + {warm_hit: ($warm == 1), mode: $mode}'
+    STATE_OUT=$(collect_state_json "$SID" "$FRAME_MODE")
+    VM_PAUSED=false
+    if [[ "$FREEZE_ARG" == "1" ]]; then
+      vm_pause
+      VM_PAUSED=true
+    fi
+    echo "$STATE_OUT" | jq \
+      --argjson warm "$WARM_HIT" --arg mode "$MODE" --arg ckpt "$CHECKPOINT_LOADED" --argjson paused "$VM_PAUSED" \
+      '. + {warm_hit: ($warm == 1), mode: $mode, checkpoint_loaded: (if $ckpt == "" then null else $ckpt end), vm_paused: $paused}'
     ;;
 
   step)
     SID="$1"
     ACTIONS="$2"
     FRAME_MODE="${3:-compact}"
+    FREEZE_AFTER="${4:-0}"
+    TELEMETRY="${5:-full}"
     verify_session "$SID"
+
+    # Bullet-Time resume: always wake VM before executing actions
+    vm_resume
 
     rm -f "$WORKDIR"/strip_*.png "$WORKDIR/frame_strip.jpg"
     STRIP_IDX=0
     BATCH_CMDS=()
     HAS_CAPTURE=0
+    INPUT_TRANSPORT="ssh-fifo"
+    INPUT_PING_MS="null"
+    INPUT_ELAPSED_MS="null"
 
-    flush_guest_batch() {
-      (( ${#BATCH_CMDS[@]} == 0 )) && return 0
-      local joined actions_b64 ports_q
-      joined=$(printf '%s\n' "${BATCH_CMDS[@]}")
-      BATCH_CMDS=()
-      actions_b64=$(printf '%s' "$joined" | base64 -w0)
-      ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
-      "${SSH_CMD[@]}" "ACTIONS_B64=${actions_b64} PORTS_DIR=${ports_q} bash -s" <<'EOF'
+    # Prefer direct <1ms virtio-serial channel (zero SSH!) whenever no wait_log is requested
+    USE_VSERIAL=0
+    if [[ -S "$WORKDIR/vpad.sock" ]] && [[ "$ACTIONS" != *"wait_log "* ]]; then
+      ALL_LINES=""
+      IFS=';' read -ra PRE_STEPS <<< "$ACTIONS"
+      for raw in "${PRE_STEPS[@]}"; do
+        st="${raw#"${raw%%[![:space:]]*}"}"
+        st="${st%"${st##*[![:space:]]}"}"
+        [[ -z "$st" ]] && continue
+        [[ "$st" == "capture" || "$st" =~ ^@[0-9]+[[:space:]]+capture$ ]] && HAS_CAPTURE=1
+        ALL_LINES+="${st}"$'\n'
+      done
+      ALL_B64=$(printf '%s' "$ALL_LINES" | base64 -w0)
+      VPAD_RES=$("$BENCH_DIR/analyze-media.py" vpad_run "$WORKDIR/vpad.sock" "$WORKDIR/qmp.sock" "$WORKDIR" "$ALL_B64" 2>/dev/null || echo '{"ok":false}')
+      if [[ "$(echo "$VPAD_RES" | jq -r '.ok // false')" == "true" ]]; then
+        USE_VSERIAL=1
+        INPUT_TRANSPORT="virtio-serial"
+        INPUT_PING_MS=$(echo "$VPAD_RES" | jq -r '.ping_ms // null')
+        INPUT_ELAPSED_MS=$(echo "$VPAD_RES" | jq -r '.elapsed_ms // null')
+        STRIP_IDX=$(echo "$VPAD_RES" | jq -r '.captures // 0')
+      fi
+    fi
+
+    if (( USE_VSERIAL == 0 )); then
+      HAS_CAPTURE=0
+      STRIP_IDX=0
+      flush_guest_batch() {
+        (( ${#BATCH_CMDS[@]} == 0 )) && return 0
+        local joined actions_b64 ports_q
+        joined=$(printf '%s\n' "${BATCH_CMDS[@]}")
+        BATCH_CMDS=()
+        actions_b64=$(printf '%s' "$joined" | base64 -w0)
+        ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
+        "${SSH_CMD[@]}" "ACTIONS_B64=${actions_b64} PORTS_DIR=${ports_q} bash -s" <<'EOF'
 while IFS= read -r raw || [[ -n "$raw" ]]; do
   st="${raw#"${raw%%[![:space:]]*}"}"
   st="${st%"${st##*[![:space:]]}"}"
@@ -439,26 +527,28 @@ while IFS= read -r raw || [[ -n "$raw" ]]; do
   fi
 done < <(printf '%s' "$ACTIONS_B64" | base64 -d)
 EOF
-    }
+      }
 
-    IFS=';' read -ra ALL_STEPS <<< "$ACTIONS"
-    for raw in "${ALL_STEPS[@]}"; do
-      st="${raw#"${raw%%[![:space:]]*}"}"
-      st="${st%"${st##*[![:space:]]}"}"
-      [[ -z "$st" ]] && continue
-      if [[ "$st" == "capture" ]]; then
-        HAS_CAPTURE=1
-        flush_guest_batch
-        if (( STRIP_IDX < 4 )); then
-          STRIP_IDX=$((STRIP_IDX + 1))
-          qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
+      IFS=';' read -ra ALL_STEPS <<< "$ACTIONS"
+      for raw in "${ALL_STEPS[@]}"; do
+        st="${raw#"${raw%%[![:space:]]*}"}"
+        st="${st%"${st##*[![:space:]]}"}"
+        [[ -z "$st" ]] && continue
+        if [[ "$st" == "capture" ]]; then
+          HAS_CAPTURE=1
+          flush_guest_batch
+          if (( STRIP_IDX < 4 )); then
+            STRIP_IDX=$((STRIP_IDX + 1))
+            qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
+          fi
+        else
+          BATCH_CMDS+=("$st")
         fi
-      else
-        BATCH_CMDS+=("$st")
-      fi
-    done
-    flush_guest_batch
+      done
+      flush_guest_batch
+    fi
 
+    OUT_FMODE="$FRAME_MODE"
     if (( HAS_CAPTURE == 1 )) || [[ "$FRAME_MODE" == "strip" ]]; then
       if (( STRIP_IDX < 4 )); then
         STRIP_IDX=$((STRIP_IDX + 1))
@@ -466,17 +556,152 @@ EOF
       fi
       cp -f "$WORKDIR/strip_${STRIP_IDX}.png" "$WORKDIR/frame.png" 2>/dev/null || true
       "$BENCH_DIR/analyze-media.py" make_strip "$WORKDIR/frame_strip.jpg" "$WORKDIR"/strip_*.png >/dev/null 2>&1 || true
-      collect_state_json "$SID" "strip"
-    else
-      collect_state_json "$SID" "$FRAME_MODE"
+      OUT_FMODE="strip"
     fi
+
+    if [[ "$TELEMETRY" == "fast" ]]; then
+      # 100% ZERO-SSH fast path (host-local QMP shot + audio.wav + optional immediate QMP stop!)
+      if [[ "$OUT_FMODE" != "none" && "$OUT_FMODE" != "strip" ]]; then
+        qmp_shot "$WORKDIR" "$WORKDIR/frame.png"
+      fi
+      VM_PAUSED=false
+      if [[ "$FREEZE_AFTER" == "1" ]]; then
+        vm_pause
+        VM_PAUSED=true
+      fi
+      encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$OUT_FMODE"
+      AUDIO_JSON=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
+      jq -n \
+        --arg sid "$SID" --arg prof "$PROFILE" --arg dev "$DEVICE_NAME" --arg cfw "$CFW_NAME" --arg slot "$SLOT" \
+        --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$INPUT_ELAPSED_MS" \
+        --argjson paused "$VM_PAUSED" --argjson audio "$AUDIO_JSON" \
+        --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+        '{
+          session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber),
+          telemetry: "fast", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
+          vm_paused: $paused, audio_live: $audio, frame_mime: $fmime, frame_b64: $frame
+        }'
+    else
+      STATE_OUT=$(collect_state_json "$SID" "$OUT_FMODE")
+      VM_PAUSED=false
+      if [[ "$FREEZE_AFTER" == "1" ]]; then
+        vm_pause
+        VM_PAUSED=true
+      fi
+      echo "$STATE_OUT" | jq \
+        --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$INPUT_ELAPSED_MS" \
+        --argjson paused "$VM_PAUSED" \
+        '. + {telemetry: "full", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed, vm_paused: $paused}'
+    fi
+    ;;
+
+  checkpoint)
+    SID="$1"
+    CK_ACTION="${2:-list}"
+    CK_NAME="${3:-}"
+    CK_RELAUNCH="${4:-1}"
+    CK_BOOT_WAIT="${5:-5}"
+    CK_FMODE="${6:-compact}"
+    verify_session "$SID"
+
+    CKPT_DIR="$BENCH_DIR/checkpoints/${PROFILE}"
+    mkdir -p "$CKPT_DIR"
+
+    case "$CK_ACTION" in
+      list)
+        VM_SNAPS=$("$BENCH_DIR/analyze-media.py" qmp_listvm "$WORKDIR/qmp.sock" 2>/dev/null || echo '[]')
+        DISK_SNAPS=$(ls "$CKPT_DIR"/*.tar.gz 2>/dev/null | xargs -r -n1 basename | sed 's/\.tar\.gz$//' | jq -R . | jq -s . || echo '[]')
+        jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson vm "$VM_SNAPS" --argjson disk "$DISK_SNAPS" \
+          '{session_id:$sid,profile:$prof,vm_ram_snapshots:$vm,disk_state_checkpoints:$disk}'
+        ;;
+
+      save)
+        [[ -n "$CK_NAME" ]] || { echo "Checkpoint name required" >&2; exit 1; }
+        WAS_PAUSED=0; is_vm_paused && WAS_PAUSED=1
+        VM_RES=$("$BENCH_DIR/analyze-media.py" qmp_savevm "$WORKDIR/qmp.sock" "$CK_NAME" 2>/dev/null || echo '{"ok":false,"error":"qmp_savevm failed"}')
+        if [[ "$(echo "$VM_RES" | jq -r '.ok // false')" == "true" ]]; then
+          echo "$VM_RES" | jq --arg sid "$SID" --arg prof "$PROFILE" '. + {session_id:$sid,profile:$prof,saved:true,persistent:false}'
+        else
+          # VirGL does not support live RAM savevm yet -> seamlessly save persistent exFAT save+shader-cache checkpoint!
+          VM_ERR=$(echo "$VM_RES" | jq -r '.error // "vm_ram unavailable"')
+          (( WAS_PAUSED == 1 )) && vm_resume
+          CKPT_TAR="$CKPT_DIR/${CK_NAME}.tar.gz"
+          PORTS_Q=$(printf '%q' "$GUEST_PORTS_DIR")
+          FILE_LIST=$("${SSH_CMD[@]}" "cd ${PORTS_Q} && find . -newer /tmp/port.start_marker -type f ! -name 'log.txt' ! -name 'log.prev.txt' ! -path './PortMaster/*' 2>/dev/null | sed 's|^\./||'")
+          FILE_CNT=$(printf '%s\n' "$FILE_LIST" | grep -c . || true)
+          if (( FILE_CNT > 0 )); then
+            printf '%s\n' "$FILE_LIST" | "${SSH_CMD[@]}" "PORTS_DIR=${PORTS_Q} python3 -c 'import os,sys,tarfile; os.chdir(os.environ[\"PORTS_DIR\"]); tf=tarfile.open(fileobj=sys.stdout.buffer, mode=\"w|gz\"); [tf.add(p, recursive=False) for p in (l.strip() for l in sys.stdin) if p and os.path.isfile(p)]; tf.close()'" > "$CKPT_TAR"
+          else
+            tar -czf "$CKPT_TAR" -T /dev/null
+          fi
+          SIZE_KB=$(( ($(stat -c %s "$CKPT_TAR" 2>/dev/null || echo 0) + 1023) / 1024 ))
+          (( WAS_PAUSED == 1 )) && vm_pause
+          jq -n \
+            --arg sid "$SID" --arg prof "$PROFILE" --arg name "$CK_NAME" --arg err "$VM_ERR" \
+            --argjson cnt "$FILE_CNT" --argjson kb "$SIZE_KB" --arg tar "$CKPT_TAR" \
+            '{
+              session_id:$sid, profile:$prof, name:$name, saved:true,
+              checkpoint_kind:"disk_state", persistent:true,
+              files_captured:$cnt, size_kb:$kb, archive:$tar,
+              vm_ram_fallback_reason:$err
+            }'
+        fi
+        ;;
+
+      load)
+        [[ -n "$CK_NAME" ]] || { echo "Checkpoint name required" >&2; exit 1; }
+        VM_RES=$("$BENCH_DIR/analyze-media.py" qmp_loadvm "$WORKDIR/qmp.sock" "$CK_NAME" 2>/dev/null || echo '{"ok":false}')
+        if [[ "$(echo "$VM_RES" | jq -r '.ok // false')" == "true" ]]; then
+          STATE_OUT=$(collect_state_json "$SID" "$CK_FMODE")
+          echo "$STATE_OUT" | jq --arg name "$CK_NAME" --argjson ms "$(echo "$VM_RES" | jq -r '.ms // 0')" \
+            '. + {loaded:true, name:$name, checkpoint_kind:"vm_ram", load_ms:$ms}'
+        else
+          CKPT_TAR="$CKPT_DIR/${CK_NAME}.tar.gz"
+          if [[ ! -f "$CKPT_TAR" ]]; then
+            echo "Checkpoint '$CK_NAME' not found (neither VM snapshot nor $CKPT_TAR)" >&2
+            exit 1
+          fi
+          vm_resume
+          if [[ "$CK_RELAUNCH" == "1" ]]; then
+            vpad_send_quick "chord SELECT START 250"
+            sleep 2.0
+            "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -TERM \$pid 2>/dev/null || true"
+            sleep 0.5
+          fi
+          cat "$CKPT_TAR" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+          if [[ "$CK_RELAUNCH" == "1" ]]; then
+            LAUNCH_SH="$(cat "$WORKDIR/launch_sh.name")"
+            ENV_B64="$(cat "$WORKDIR/env.b64" 2>/dev/null || true)"
+            launch_guest_port "$LAUNCH_SH" "$ENV_B64"
+            sleep "$CK_BOOT_WAIT"
+          fi
+          STATE_OUT=$(collect_state_json "$SID" "$CK_FMODE")
+          echo "$STATE_OUT" | jq --arg name "$CK_NAME" --argjson rel "$CK_RELAUNCH" \
+            '. + {loaded:true, name:$name, checkpoint_kind:"disk_state", relaunched:($rel == 1)}'
+        fi
+        ;;
+
+      delete)
+        [[ -n "$CK_NAME" ]] || { echo "Checkpoint name required" >&2; exit 1; }
+        "$BENCH_DIR/analyze-media.py" qmp_delvm "$WORKDIR/qmp.sock" "$CK_NAME" >/dev/null 2>&1 || true
+        rm -f "$CKPT_DIR/${CK_NAME}.tar.gz"
+        jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg name "$CK_NAME" '{session_id:$sid,profile:$prof,name:$name,deleted:true}'
+        ;;
+
+      *)
+        echo "Unsupported checkpoint action: $CK_ACTION" >&2
+        exit 1
+        ;;
+    esac
     ;;
 
   patch)
     SID="$1"
     PATCH_ARCHIVE="$2"
     verify_session "$SID"
+    WAS_PAUSED=0; is_vm_paused && { WAS_PAUSED=1; vm_resume; }
     cat "$PATCH_ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+    (( WAS_PAUSED == 1 )) && vm_pause
     jq -n --arg sid "$SID" --arg prof "$PROFILE" '{session_id:$sid,profile:$prof,patched:true}'
     ;;
 
@@ -484,8 +709,10 @@ EOF
     SID="$1"
     CMD_B64="$2"
     verify_session "$SID"
+    WAS_PAUSED=0; is_vm_paused && { WAS_PAUSED=1; vm_resume; }
     REMOTE_CMD=$(printf '%s' "$CMD_B64" | base64 -d)
     OUT=$("${SSH_CMD[@]}" bash -s <<< "$REMOTE_CMD" 2>&1 || true)
+    (( WAS_PAUSED == 1 )) && vm_pause
     jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg out "$OUT" '{session_id:$sid,profile:$prof,output:$out}'
     ;;
 
@@ -494,10 +721,11 @@ EOF
     BOOT_WAIT="${2:-5}"
     FRAME_MODE="${3:-compact}"
     verify_session "$SID"
+    vm_resume
     LAUNCH_SH="$(cat "$WORKDIR/launch_sh.name")"
     ENV_B64="$(cat "$WORKDIR/env.b64" 2>/dev/null || true)"
 
-    "${SSH_CMD[@]}" "echo 'chord SELECT START 250' > /run/r36s-vpad.fifo" || true
+    vpad_send_quick "chord SELECT START 250"
     sleep 2.5
     FIRST_EXIT_CLEAN=false
     if ! "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -0 \$pid 2>/dev/null"; then
@@ -522,11 +750,13 @@ EOF
     SID="$1"
     KIND="${2:-ps}"
     verify_session "$SID"
+    WAS_PAUSED=0; is_vm_paused && { WAS_PAUSED=1; vm_resume; }
 
     if [[ "$KIND" == "video" ]]; then
       qmp_shot "$WORKDIR" "$WORKDIR/frame_a.png"
       sleep 0.3
       qmp_shot "$WORKDIR" "$WORKDIR/frame_b.png"
+      (( WAS_PAUSED == 1 )) && vm_pause
       cp -f "$WORKDIR/frame_b.png" "$WORKDIR/frame.png"
       VID_JSON=$("$BENCH_DIR/analyze-media.py" video "$WORKDIR/frame_a.png" "$WORKDIR/frame_b.png" "$DISPLAY_WIDTH" "$DISPLAY_HEIGHT")
       encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "compact"
@@ -540,6 +770,7 @@ EOF
 
     if [[ "$KIND" == "audio" ]]; then
       ALSA_TXT=$("${SSH_CMD[@]}" "head -n 30 /proc/asound/card*/pcm*p/sub*/status /proc/asound/card*/pcm*p/sub*/hw_params 2>/dev/null || true")
+      (( WAS_PAUSED == 1 )) && vm_pause
       WAV_JSON=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 3.0)
       jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg alsa "$ALSA_TXT" --argjson wav "$WAV_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
         '{session_id: $sid, profile: $prof, inspect_kind: "audio", pcm_signal: $wav, guest_alsa_status: $alsa, frame_mime: $fmime, frame_b64: $frame}'
@@ -591,6 +822,7 @@ case "$KIND" in
 esac
 EOF
 )
+    (( WAS_PAUSED == 1 )) && vm_pause
     jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg kind "$KIND" --arg out "$DIAG" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
       '{session_id: $sid, profile: $prof, inspect_kind: $kind, output: $out, frame_mime: $fmime, frame_b64: $frame}'
     ;;
@@ -599,13 +831,14 @@ EOF
     SID="$1"
     TEST_EXIT="${2:-1}"
     verify_session "$SID"
+    vm_resume
 
     AUDIO_FINAL=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 4.0 2>/dev/null || echo '{}')
 
-    "${SSH_CMD[@]}" "echo 'reset' > /run/r36s-vpad.fifo" || true
+    vpad_send_quick "reset"
     HOTKEY_OK=false
     if [[ "$TEST_EXIT" == "1" ]]; then
-      "${SSH_CMD[@]}" "echo 'chord SELECT START 250' > /run/r36s-vpad.fifo" || true
+      vpad_send_quick "chord SELECT START 250"
       sleep 2.5
       if ! "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -0 \$pid 2>/dev/null"; then
         HOTKEY_OK=true
@@ -619,9 +852,7 @@ EOF
 
     rm -rf "$WORKDIR/guest-shaders" && mkdir -p "$WORKDIR/guest-shaders"
     "${SSH_CMD[@]}" "tar -C /tmp/port-shaders -cf - . 2>/dev/null" 2>/dev/null | tar -C "$WORKDIR/guest-shaders" -xf - 2>/dev/null || true
-    SHADER_SRC="$WORKDIR/guest-shaders"
-    [[ -z "$(ls -A "$SHADER_SRC" 2>/dev/null)" ]] && SHADER_SRC="$WORKDIR/shaders"
-    SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$SHADER_SRC" "$MALI_CORE" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
+    SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$WORKDIR/guest-shaders" "$MALI_CORE" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
 
     OUT_JSON=$(jq -n \
       --arg sid "$SID" \

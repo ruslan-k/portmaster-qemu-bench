@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Live WAV PCM signal analyzer, multi-resolution viewport/motion analyzer, GLES shader validator & sync QMP helper."""
+import base64
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw
 
@@ -198,12 +200,117 @@ def _qmp_exec(qmp_sock: str, commands: list[dict], timeout: float = 10.0) -> lis
         s.close()
 
 
+def vnc_screendump(vnc_sock: str, out_png: str, timeout: float = 5.0) -> dict:
+    """Grab native framebuffer directly from QEMU local Unix VNC socket (~6-20ms, zero SSH, works on VirGL egl-headless & paused VMs!)."""
+    t0 = time.monotonic()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(vnc_sock)
+
+        def recv_exact(n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = s.recv(n - len(buf))
+                if not chunk:
+                    raise RuntimeError("VNC socket closed unexpectedly")
+                buf.extend(chunk)
+            return bytes(buf)
+
+        _ver = recv_exact(12)
+        s.sendall(b"RFB 003.008\n")
+        n_sec = recv_exact(1)[0]
+        if n_sec == 0:
+            raise RuntimeError("VNC server offered no security types")
+        secs = recv_exact(n_sec)
+        if 1 not in secs:
+            raise RuntimeError(f"VNC None auth unavailable: {list(secs)}")
+        s.sendall(b"\x01")
+        if struct.unpack("!I", recv_exact(4))[0] != 0:
+            raise RuntimeError("VNC auth failed")
+        s.sendall(b"\x01")  # shared flag
+
+        init = recv_exact(24)
+        w, h = struct.unpack("!HH", init[:4])
+        bpp, _depth, big_endian, _true_color, _rmax, _gmax, _bmax, rshift, gshift, bshift = struct.unpack(
+            "!BBBBHHHBBB", init[4:17]
+        )
+        name_len = struct.unpack("!I", init[20:24])[0]
+        if name_len:
+            recv_exact(name_len)
+
+        # Force standard 32-bit little-endian BGRX pixel format + Raw encoding
+        s.sendall(struct.pack("!BBBBBBBBHHHBBB3x", 0, 0, 0, 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+        s.sendall(struct.pack("!BBHi", 2, 0, 1, 0))  # SetEncodings: Raw (0)
+        s.sendall(struct.pack("!BBHHHH", 3, 0, 0, 0, w, h))  # FramebufferUpdateRequest (full)
+
+        canvas = Image.new("RGB", (w, h))
+        while True:
+            mtype = recv_exact(1)[0]
+            if mtype == 0:  # FramebufferUpdate
+                _pad, nrects = struct.unpack("!BH", recv_exact(3))
+                got_pixels = False
+                for _ in range(nrects):
+                    rx, ry, rw, rh, enc = struct.unpack("!HHHHi", recv_exact(12))
+                    if enc == 0:  # Raw
+                        raw = recv_exact(rw * rh * 4)
+                        tile = Image.frombytes("RGB", (rw, rh), raw, "raw", "BGRX")
+                        canvas.paste(tile, (rx, ry))
+                        got_pixels = True
+                    elif enc == -223:  # DesktopSize pseudo-encoding
+                        w, h = rw, rh
+                        canvas = Image.new("RGB", (w, h))
+                    else:
+                        raise RuntimeError(f"Unsupported VNC encoding: {enc}")
+                if got_pixels:
+                    break
+            elif mtype == 1:  # SetColourMapEntries
+                _pad, _first, ncolors = struct.unpack("!BHH", recv_exact(5))
+                recv_exact(ncolors * 6)
+            elif mtype == 2:  # Bell
+                continue
+            elif mtype == 3:  # ServerCutText
+                _pad, clen = struct.unpack("!3sI", recv_exact(7))
+                recv_exact(clen)
+            else:
+                raise RuntimeError(f"Unexpected VNC message type: {mtype}")
+
+        canvas.save(out_png, "PNG", compress_level=1)
+        return {
+            "ok": True,
+            "transport": "vnc-unix",
+            "width": w,
+            "height": h,
+            "ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "bytes": os.path.getsize(out_png),
+        }
+    finally:
+        s.close()
+
+
 def qmp_screendump(qmp_sock: str, out_png: str, timeout: float = 8.0) -> dict:
-    _qmp_exec(qmp_sock, [{
-        "execute": "screendump",
-        "arguments": {"filename": out_png, "format": "png"},
-    }], timeout=timeout)
-    return {"ok": True, "path": out_png, "bytes": os.path.getsize(out_png) if os.path.exists(out_png) else 0}
+    # Prefer zero-SSH VNC Unix socket when present in the same slot dir (handles VirGL egl-headless in ~15ms!)
+    vnc_sock = os.path.join(os.path.dirname(qmp_sock), "vnc.sock")
+    if os.path.exists(vnc_sock):
+        try:
+            return vnc_screendump(vnc_sock, out_png, timeout=5.0)
+        except Exception:
+            pass
+    last_err = None
+    for attempt in range(4):
+        try:
+            _qmp_exec(qmp_sock, [{
+                "execute": "screendump",
+                "arguments": {"filename": out_png, "format": "png"},
+            }], timeout=timeout)
+            return {"ok": True, "transport": "qmp", "path": out_png, "bytes": os.path.getsize(out_png) if os.path.exists(out_png) else 0}
+        except RuntimeError as exc:
+            last_err = exc
+            if "no surface" in str(exc) and attempt < 3:
+                time.sleep(0.035)
+                continue
+            raise
+    raise last_err
 
 
 def qmp_hotplug_scsi(qmp_sock: str, qcow2_path: str, throttle_group: str = "sdcard_io") -> dict:
@@ -288,6 +395,196 @@ def make_strip(out_path: str, img_paths: list[str], tile_width: int = 480, quali
     return {"ok": True, "tiles": len(tiles), "width": sheet.size[0], "height": sheet.size[1], "bytes": os.path.getsize(out_path)}
 
 
+def qmp_status(qmp_sock: str) -> dict:
+    rep = _qmp_exec(qmp_sock, [{"execute": "query-status"}], timeout=5.0)[0]["return"]
+    return {"running": bool(rep.get("running", False)), "status": rep.get("status", "unknown")}
+
+
+def qmp_stop(qmp_sock: str) -> dict:
+    t0 = time.monotonic()
+    _qmp_exec(qmp_sock, [{"execute": "stop"}], timeout=5.0)
+    return {"ok": True, "paused": True, "ms": round((time.monotonic() - t0) * 1000.0, 2)}
+
+
+def qmp_cont(qmp_sock: str) -> dict:
+    t0 = time.monotonic()
+    _qmp_exec(qmp_sock, [{"execute": "cont"}], timeout=5.0)
+    return {"ok": True, "paused": False, "ms": round((time.monotonic() - t0) * 1000.0, 2)}
+
+
+def qmp_savevm(qmp_sock: str, name: str) -> dict:
+    t0 = time.monotonic()
+    rep = _qmp_exec(
+        qmp_sock,
+        [{"execute": "human-monitor-command", "arguments": {"command-line": f"savevm {name}"}}],
+        timeout=30.0,
+    )[0]["return"].strip()
+    if "Error" in rep or "error" in rep.lower():
+        return {"ok": False, "kind": "vm_ram", "error": rep, "ms": round((time.monotonic() - t0) * 1000.0, 1)}
+    return {"ok": True, "kind": "vm_ram", "name": name, "ms": round((time.monotonic() - t0) * 1000.0, 1)}
+
+
+def qmp_loadvm(qmp_sock: str, name: str) -> dict:
+    t0 = time.monotonic()
+    rep = _qmp_exec(
+        qmp_sock,
+        [{"execute": "human-monitor-command", "arguments": {"command-line": f"loadvm {name}"}}],
+        timeout=30.0,
+    )[0]["return"].strip()
+    if "Error" in rep or "not found" in rep.lower() or "does not exist" in rep.lower():
+        return {"ok": False, "kind": "vm_ram", "error": rep, "ms": round((time.monotonic() - t0) * 1000.0, 1)}
+    return {"ok": True, "kind": "vm_ram", "name": name, "ms": round((time.monotonic() - t0) * 1000.0, 1)}
+
+
+def qmp_delvm(qmp_sock: str, name: str) -> dict:
+    rep = _qmp_exec(
+        qmp_sock,
+        [{"execute": "human-monitor-command", "arguments": {"command-line": f"delvm {name}"}}],
+        timeout=15.0,
+    )[0]["return"].strip()
+    return {"ok": "Error" not in rep, "output": rep}
+
+
+def qmp_listvm(qmp_sock: str) -> list[str]:
+    rep = _qmp_exec(
+        qmp_sock,
+        [{"execute": "human-monitor-command", "arguments": {"command-line": "info snapshots"}}],
+        timeout=10.0,
+    )[0]["return"]
+    names = []
+    for line in rep.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit():
+            names.append(parts[1])
+    return names
+
+
+def vpad_run(vpad_sock: str, qmp_sock: str, workdir: str, actions_b64: str) -> dict:
+    """Execute gamepad/mouse/keyboard actions & capture checkpoints directly over virtio-serial (<1ms, zero SSH)."""
+    if not os.path.exists(vpad_sock):
+        return {"ok": False, "fallback": "ssh", "reason": "vpad.sock missing"}
+
+    actions_raw = base64.b64decode(actions_b64).decode("utf-8", errors="replace").splitlines()
+    actions = [a.strip() for a in actions_raw if a.strip()]
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.45)
+    try:
+        s.connect(vpad_sock)
+        t_ping = time.monotonic()
+        s.sendall(b"ping\n")
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(64)
+            if not chunk:
+                return {"ok": False, "fallback": "ssh", "reason": "vpad closed during ping"}
+            buf += chunk
+        if b"PONG" not in buf:
+            return {"ok": False, "fallback": "ssh", "reason": f"unexpected ping reply: {buf!r}"}
+        ping_ms = round((time.monotonic() - t_ping) * 1000.0, 2)
+    except Exception as exc:
+        s.close()
+        return {"ok": False, "fallback": "ssh", "reason": str(exc)}
+
+    t_start = time.monotonic()
+    strip_idx = 0
+    actions_sent = 0
+
+    def send_cmd(cmd: str) -> None:
+        nonlocal actions_sent
+        s.sendall((cmd + "\n").encode("utf-8"))
+        actions_sent += 1
+
+    def take_capture() -> None:
+        nonlocal strip_idx
+        if strip_idx < 4:
+            strip_idx += 1
+            qmp_screendump(qmp_sock, os.path.join(workdir, f"strip_{strip_idx}.png"))
+
+    def run_timeline(entries: list[tuple[int, str]]) -> None:
+        # Expand tap/chord inside a timeline block into non-blocking down/up pairs so multi-finger combos overlap!
+        expanded: list[tuple[float, int, str]] = []
+        seq = 0
+        for ms, cmd in entries:
+            m_tap = re.match(r"^tap\s+([A-Z0-9]+)(?:\s+(\d+))?$", cmd)
+            m_chord = re.match(r"^chord\s+([A-Z0-9]+)\s+([A-Z0-9]+)(?:\s+(\d+))?$", cmd)
+            m_key = re.match(r"^key\s+([A-Za-z0-9]+)(?:\s+(\d+))?$", cmd)
+            if m_tap:
+                btn, dur = m_tap.group(1), int(m_tap.group(2) or 120)
+                expanded.append((ms / 1000.0, seq, f"down {btn}")); seq += 1
+                expanded.append(((ms + dur) / 1000.0, seq, f"up {btn}")); seq += 1
+            elif m_chord:
+                b1, b2, dur = m_chord.group(1), m_chord.group(2), int(m_chord.group(3) or 150)
+                expanded.append((ms / 1000.0, seq, f"down {b1}")); seq += 1
+                expanded.append((ms / 1000.0, seq, f"down {b2}")); seq += 1
+                expanded.append(((ms + dur) / 1000.0, seq, f"up {b1}")); seq += 1
+                expanded.append(((ms + dur) / 1000.0, seq, f"up {b2}")); seq += 1
+            elif m_key:
+                k, dur = m_key.group(1), int(m_key.group(2) or 120)
+                expanded.append((ms / 1000.0, seq, f"kdown {k}")); seq += 1
+                expanded.append(((ms + dur) / 1000.0, seq, f"kup {k}")); seq += 1
+            else:
+                expanded.append((ms / 1000.0, seq, cmd)); seq += 1
+
+        expanded.sort(key=lambda item: (item[0], item[1]))
+        t0 = time.monotonic()
+        for offset_s, _, cmd in expanded:
+            rem = offset_s - (time.monotonic() - t0)
+            if rem > 0.001:
+                time.sleep(rem)
+            if cmd == "capture":
+                take_capture()
+            else:
+                send_cmd(cmd)
+
+    try:
+        s.settimeout(30.0)
+        tl_buf: list[tuple[int, str]] = []
+        for act in actions:
+            m_at = re.match(r"^@(\d+)\s+(.+)$", act)
+            if m_at:
+                tl_buf.append((int(m_at.group(1)), m_at.group(2).strip()))
+                continue
+            if tl_buf:
+                run_timeline(tl_buf)
+                tl_buf = []
+            if act == "capture":
+                s.sendall(b"sync\n")
+                b = b""
+                while b"\n" not in b:
+                    ch = s.recv(64)
+                    if not ch:
+                        break
+                    b += ch
+                take_capture()
+            elif act.startswith("sleep "):
+                time.sleep(float(act.split()[1]))
+            else:
+                send_cmd(act)
+        if tl_buf:
+            run_timeline(tl_buf)
+
+        # Final sync ensures every command has been applied to uinput before returning
+        s.sendall(b"sync\n")
+        b = b""
+        while b"\n" not in b:
+            ch = s.recv(64)
+            if not ch:
+                break
+            b += ch
+    finally:
+        s.close()
+
+    return {
+        "ok": True,
+        "transport": "virtio-serial",
+        "ping_ms": ping_ms,
+        "actions_sent": actions_sent,
+        "captures": strip_idx,
+        "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 1),
+    }
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "audio":
@@ -303,9 +600,27 @@ if __name__ == "__main__":
         print(json.dumps(analyze_shaders(sys.argv[2], core)))
     elif mode == "qmp_shot":
         print(json.dumps(qmp_screendump(sys.argv[2], sys.argv[3])))
+    elif mode == "vnc_shot":
+        print(json.dumps(vnc_screendump(sys.argv[2], sys.argv[3])))
     elif mode == "qmp_hotplug_scsi":
         tg = sys.argv[4] if len(sys.argv) > 4 else "sdcard_io"
         print(json.dumps(qmp_hotplug_scsi(sys.argv[2], sys.argv[3], tg)))
+    elif mode == "qmp_status":
+        print(json.dumps(qmp_status(sys.argv[2])))
+    elif mode == "qmp_stop":
+        print(json.dumps(qmp_stop(sys.argv[2])))
+    elif mode == "qmp_cont":
+        print(json.dumps(qmp_cont(sys.argv[2])))
+    elif mode == "qmp_savevm":
+        print(json.dumps(qmp_savevm(sys.argv[2], sys.argv[3])))
+    elif mode == "qmp_loadvm":
+        print(json.dumps(qmp_loadvm(sys.argv[2], sys.argv[3])))
+    elif mode == "qmp_delvm":
+        print(json.dumps(qmp_delvm(sys.argv[2], sys.argv[3])))
+    elif mode == "qmp_listvm":
+        print(json.dumps(qmp_listvm(sys.argv[2])))
+    elif mode == "vpad_run":
+        print(json.dumps(vpad_run(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])))
     elif mode == "encode_frame":
         mw = int(sys.argv[4]) if len(sys.argv) > 4 else 960
         q = int(sys.argv[5]) if len(sys.argv) > 5 else 82

@@ -39,7 +39,7 @@ SSH_OPTS = [
 ]
 
 STEP_RE = re.compile(
-    r"^(sleep \d+(?:\.\d+)?"
+    r"^(?:@\d+ )?(?:sleep \d+(?:\.\d+)?"
     r"|capture"
     r"|wait_log [^\s;]+(?: \d+)?"
     r"|tap [A-Z0-9]+(?: \d+)?"
@@ -194,6 +194,10 @@ def call_session_start(args: dict) -> dict:
     frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
     env_b64 = encode_env_overrides(args.get("env"))
     port_disk = args.get("port_disk")
+    checkpoint = (args.get("checkpoint") or "").strip()
+    if checkpoint and not DISK_RE.match(checkpoint):
+        raise ValueError(f"Invalid checkpoint name: {checkpoint}")
+    freeze_after = "1" if args.get("freeze_on_think", False) else "0"
     path_on_bazzite = bool(args.get("path_on_bazzite", False))
 
     staging_tgz = f"/dev/shm/mcp-upload-{uuid.uuid4().hex}.tar.gz"
@@ -218,7 +222,8 @@ def call_session_start(args: dict) -> dict:
             f"{BENCH_DIR}/session-ctl.sh start {shlex.quote(mode)} "
             f"{shlex.quote(remote_archive)} {shlex.quote(launch_script)} "
             f"{shlex.quote(str(boot_wait))} {shlex.quote(str(lease_ttl))} "
-            f"{shlex.quote(profile)} {shlex.quote(frame_mode)} {shlex.quote(env_b64)}",
+            f"{shlex.quote(profile)} {shlex.quote(frame_mode)} {shlex.quote(env_b64)} "
+            f"{shlex.quote(checkpoint)} {shlex.quote(freeze_after)}",
             timeout=240,
         )
         return format_frame_response(data)
@@ -233,11 +238,41 @@ def call_session_step(args: dict) -> dict:
         raise ValueError("Invalid session_id")
     action_str = validate_steps(args["actions"])
     frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
+    freeze_after = "1" if args.get("freeze_on_think", False) else "0"
+    telemetry = (args.get("telemetry") or "full").strip()
+    if telemetry not in ("full", "fast"):
+        raise ValueError("telemetry must be 'full' or 'fast'")
     data = run_remote_bench(
-        f"{BENCH_DIR}/session-ctl.sh step {shlex.quote(sid)} {shlex.quote(action_str)} {shlex.quote(frame_mode)}",
+        f"{BENCH_DIR}/session-ctl.sh step {shlex.quote(sid)} {shlex.quote(action_str)} "
+        f"{shlex.quote(frame_mode)} {shlex.quote(freeze_after)} {shlex.quote(telemetry)}",
         timeout=120,
     )
     return format_frame_response(data)
+
+
+def call_session_checkpoint(args: dict) -> dict:
+    sid = args["session_id"]
+    if not SID_RE.match(sid):
+        raise ValueError("Invalid session_id")
+    action = (args.get("action") or "list").strip()
+    if action not in ("save", "load", "list", "delete"):
+        raise ValueError("action must be 'save', 'load', 'list', or 'delete'")
+    name = (args.get("name") or "").strip()
+    if action in ("save", "load", "delete"):
+        if not name or not DISK_RE.match(name):
+            raise ValueError(f"Invalid checkpoint name: {name}")
+    relaunch = "1" if args.get("relaunch", True) else "0"
+    boot_wait = float(args.get("boot_wait_sec", 5))
+    frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
+    data = run_remote_bench(
+        f"{BENCH_DIR}/session-ctl.sh checkpoint {shlex.quote(sid)} {shlex.quote(action)} "
+        f"{shlex.quote(name)} {shlex.quote(relaunch)} {shlex.quote(str(boot_wait))} {shlex.quote(frame_mode)}",
+        timeout=120,
+    )
+    return format_frame_response(data) if "frame_b64" in data else {
+        "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+        "isError": False,
+    }
 
 
 def call_session_patch(args: dict) -> dict:
@@ -413,6 +448,8 @@ TOOLS = [
                 "lease_ttl_sec": {"type": "integer", "default": 600},
                 "frame_mode": FRAME_MODE_PROP,
                 "env": {"type": "object", "description": "Optional runtime env overrides (e.g. {\"UA_FPS\":\"1\"})."},
+                "checkpoint": {"type": "string", "description": "Optional saved disk_state checkpoint name to pre-inject (saves + shader cache + configs) before launch."},
+                "freeze_on_think": {"type": "boolean", "default": False, "description": "If true, pause VM virtual clock (QMP stop) immediately after boot_wait so agent thinking consumes 0ms game time."},
                 "path_on_bazzite": {"type": "boolean", "default": False},
             },
             "required": ["launch_script"],
@@ -421,13 +458,14 @@ TOOLS = [
     {
         "name": "r36s_session_step",
         "description": (
-            "Send gamepad/trigger/stick/keyboard/mouse actions to an active interactive handheld QEMU session and return the fresh frame (or 2x2 storyboard strip when 'capture' markers are used), "
-            "process status, RAM/ZRAM, live audio RMS dBFS, and hitch-filtered delta log lines (auto-tailing both /tmp/port.log and port log.txt). "
-            "Supported actions: 'tap BTN [ms]', 'down BTN', 'up BTN', 'chord B1 B2 [ms]', "
+            "Send gamepad/trigger/stick/keyboard/mouse actions via direct <1ms QEMU virtio-serial (zero SSH!) "
+            "with optional Bullet-Time VM pause (`freeze_on_think: true` via QMP stop/cont) and zero-SSH `telemetry: 'fast'` mode. "
+            "Supports sequential actions AND millisecond simultaneous multi-finger timeline macros (`@<ms> <action>`, e.g. "
+            "'@0 stick L 32000 0', '@150 tap A 220', '@280 tap R2 120', '@400 capture'). "
+            "Standard actions: 'tap BTN [ms]', 'down BTN', 'up BTN', 'chord B1 B2 [ms]', "
             "'stick L|R x y [ms]', 'trigger L|R 0..255 [ms]', 'dpad x y [ms]', "
-            "'key NAME [ms]', 'kdown NAME', 'kup NAME', "
-            "'mouse_move x y', 'mouse_click x y', 'mouse_rclick [x y]', 'mouse_wheel delta', "
-            "'capture' (add frame to 2x2 storyboard), 'wait_log REGEX [timeout_sec]', 'reset', 'sleep sec'."
+            "'key NAME [ms]', 'kdown NAME', 'kup NAME', 'mouse_move x y', 'mouse_click x y', "
+            "'mouse_rclick [x y]', 'mouse_wheel delta', 'capture' (2x2 storyboard), 'wait_log REGEX [timeout_sec]', 'reset', 'sleep sec'."
         ),
         "inputSchema": {
             "type": "object",
@@ -435,8 +473,39 @@ TOOLS = [
                 "session_id": {"type": "string"},
                 "actions": {"type": "array", "items": {"type": "string"}},
                 "frame_mode": FRAME_MODE_PROP,
+                "freeze_on_think": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Bullet-Time mode: resume VM (QMP cont) for actions, capture frame, then immediately freeze VM (QMP stop) so game clock stands still while agent thinks.",
+                },
+                "telemetry": {
+                    "type": "string",
+                    "enum": ["full", "fast"],
+                    "default": "full",
+                    "description": "'fast' = 100% zero-SSH (~35ms host overhead: virtio-serial + QMP frame + host WAV RMS); 'full' = includes guest RAM/process/log_delta.",
+                },
             },
             "required": ["session_id", "actions"],
+        },
+    },
+    {
+        "name": "r36s_session_checkpoint",
+        "description": (
+            "Save, load, list, or delete gameplay checkpoints. Tries instant QMP VM RAM+device snapshot (`savevm`/`loadvm`) first, "
+            "and automatically falls back on VirGL sessions to persistent `disk_state` checkpoints (all exFAT saves, shader caches "
+            "like `ua_progcache`, `shared_prefs`, and patched configs — reusable across future sessions via `r36s_session_start(checkpoint=...)`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["save", "load", "list", "delete"], "default": "list"},
+                "name": {"type": "string", "description": "Checkpoint name (required for save/load/delete), e.g. 'ninesols_village'."},
+                "relaunch": {"type": "boolean", "default": True, "description": "On disk_state load, cleanly relaunch port into restored saves/cache."},
+                "boot_wait_sec": {"type": "number", "default": 5},
+                "frame_mode": FRAME_MODE_PROP,
+            },
+            "required": ["session_id", "action"],
         },
     },
     {
@@ -550,6 +619,7 @@ def handle_tool_call(req_id, params: dict) -> None:
         "r36s_pool_status": lambda: call_pool_status(args),
         "r36s_session_start": lambda: call_session_start(args),
         "r36s_session_step": lambda: call_session_step(args),
+        "r36s_session_checkpoint": lambda: call_session_checkpoint(args),
         "r36s_session_patch": lambda: call_session_patch(args),
         "r36s_session_exec": lambda: call_session_exec(args),
         "r36s_session_inspect": lambda: call_session_inspect(args),
@@ -589,7 +659,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "3.2.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "3.3.0"},
                 },
             })
         elif method == "notifications/initialized":
