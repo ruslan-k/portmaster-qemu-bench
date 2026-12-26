@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.qcow2
+*.img
+*.img.gz
+*.img.xz
+*.dtb
+*.dts
+*.tar.gz
+*.wav
+*.png
+*.b64
+.DS_Store

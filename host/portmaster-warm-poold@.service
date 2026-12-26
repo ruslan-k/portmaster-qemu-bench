@@ -1,0 +1,13 @@
+[Unit]
+Description=PortMaster QEMU Warm-Pool Daemon (%i)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/distrobox enter r36s-lab -- %h/r36s-bench/warm-poold.sh %i accurate
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

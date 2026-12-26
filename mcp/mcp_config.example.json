@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "r36s-bench": {
+      "command": "python3",
+      "args": [
+        "/path/to/portmaster-qemu-bench/mcp/portmaster_bench_mcp.py"
+      ],
+      "env": {
+        "PM_SSH_TARGET": "aoostar",
+        "PM_DISTROBOX": "r36s-lab",
+        "PM_DEFAULT_PROFILE": "r36s-archr"
+      }
+    }
+  }
+}

@@ -1,0 +1,126 @@
+# Adding New Handhelds & Custom Firmwares (CFW)
+
+This test bench is **profile-driven**: every handheld + CFW pair is defined by a single folder under `profiles/<profile_id>/` containing:
+
+1. `profile.env` — hardware specs, QEMU parameters, display resolution, DTB model string, microSD throttling, guest OS paths, and virtual controller VID/PID.
+2. `build-image.sh` — script that turns an official firmware `.img.gz` (or `.img.xz`) into read-only QEMU golden artifacts (`sys-golden.qcow2`, `ports-golden.qcow2`, `virt-device.dtb`, `Image`, `initramfs.img`) inside `~/r36s-bench/base/<profile_id>/`.
+
+Once those two pieces exist, `start-slot.sh`, `warm-poold.sh`, `session-ctl.sh`, `pool-run-mcp.sh`, and the MCP server automatically discover the new profile with **zero code changes**.
+
+---
+
+## Step-by-Step Workflow to Add Any Device + CFW
+
+### 1. Inspect the Official Firmware Image First
+
+Before writing `build-image.sh`, decompress the official CFW image and inspect its partition layout, init system, glibc version, and Mesa/display stack:
+
+```bash
+parted -s firmware.img unit s print
+LOOP=$(sudo losetup -Pf --show firmware.img)
+sudo mount -o ro "${LOOP}p2" /mnt/root   # or mount p1/SYSTEM squashfs for ROCKNIX/AmberELEC/Knulli
+cat /mnt/root/etc/os-release
+strings /mnt/root/usr/lib/libc.so.6 | grep "^GNU C Library"
+ls -la /mnt/root/usr/lib/dri/ /mnt/root/usr/lib/libmali*
+```
+
+Pay attention to five key differences across handheld CFWs:
+
+| Check | Why It Matters in QEMU |
+|---|---|
+| **Rootfs format** (`ext4` vs `SYSTEM` squashfs) | **Arch-R / ArkOS / muOS** use an `ext4` rootfs partition directly. **ROCKNIX / AmberELEC / Knulli (Batocera)** store the OS in a read-only `SYSTEM` / `batocera` squashfs file on FAT32 p1. Unpack that squashfs onto a 6 GB `ext4` partition (`vda2`) alongside a 2 GB `ext4` `/storage` (`vda3`) so QEMU boots it directly with the universal ALARM kernel! |
+| **`systemd-fstab-generator` presence** | **Arch-R** and **ROCKNIX** strip `systemd-fstab-generator`, so `/etc/fstab` is ignored! Use a `Type=oneshot` early systemd service (`r36s-mounts.service`, `DefaultDependencies=no`, `Before=local-fs.target`) that calls `modprobe exfat` and mounts `/dev/vda3 -> /storage` and `/dev/vdb -> /storage/roms` directly from devtmpfs. |
+| **Mesa `virgl` vs `panfrost` / `libmali`** | Handheld CFWs compile Mesa without `virgl` (e.g. `panfrost` only) or ship proprietary `libmali.so` (which requires real Mali hardware). Replace the DRI/EGL/GBM driver with a glibc-compatible ARM64 Mesa build containing `virtio_gpu_dri.so` (Fedora 41 `aarch64` Mesa 25.0.7 is built against glibc 2.40 — forward-compatible with Arch-R glibc 2.40 and ROCKNIX glibc 2.44!). Hide desktop `/usr/lib/libGL.so.1` so ports missing `gl4es` fail accurately. |
+| **Display server & DRM connector name** | QEMU `virtio-gpu-gl-pci` exposes connector `Virtual-1` (not `DSI-1`, `HDMI-A-1`, or `eDP-1`). Patch `111-sway-init` (Arch-R / ROCKNIX) or Weston/X11/KMS startup scripts to match `*Virtual*` and set `WLR_DRM_DEVICES=/dev/dri/card0` + `WLR_NO_HARDWARE_CURSORS=1`. |
+| **Device Tree model (`/proc/device-tree/model`)** | PortMaster's `device_info.txt` and CFW hardware quirks identify the handheld from `/proc/device-tree/model`. Dump QEMU's DTB (`-M virt,dumpdtb=virt.dtb`), decompile with `dtc`, patch `model = "<Exact Device Model>";`, and recompile to `virt-device.dtb`. |
+
+### 2. Create `profiles/<profile_id>/profile.env`
+
+Pick a unique `SSH_PORT_BASE` (e.g. `2400`, `2500`, `2600` — spaced by 100 so multiple device warm-pools can run concurrently on the same host without port collisions!):
+
+```bash
+mkdir -p profiles/mydevice-mycfw
+cp profiles/templates/rk3566-rocknix.env profiles/mydevice-mycfw/profile.env
+# Edit QEMU_CPU, QEMU_SMP, QEMU_RAM_MB, DISPLAY_WIDTH, DISPLAY_HEIGHT, DTB_MODEL, MALI_CORE, SSH_PORT_BASE, GUEST_*
+```
+
+### 3. Build Golden Images & Enable Warm-Pool
+
+```bash
+# 1. Build ~/r36s-bench/base/<profile_id>/{sys-golden.qcow2,ports-golden.qcow2,virt-device.dtb,Image,initramfs.img}
+./profiles/mydevice-mycfw/build-image.sh /path/to/firmware.img.gz ~/r36s-bench/downloads/ArchLinuxARM-aarch64-latest.tar.gz
+
+# 2. Start its dedicated systemd warm-pool service (runs alongside existing profiles!)
+systemctl --user enable --now portmaster-warm-poold@mydevice-mycfw.service
+
+# 3. Verify via MCP
+# Call r36s_list_profiles -> shows your new profile with golden_images_ready: true and warm_ready_slots > 0
+# Call r36s_session_start with profile: "mydevice-mycfw"
+```
+
+---
+
+## Concrete Recipes for Popular Handhelds & Firmwares
+
+Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/templates/).
+
+### 1. R36S / Powkiddy RGB20S / Anbernic RG351MP — RK3326 (`r36s-archr`, Included & Live-Verified)
+
+- **Hardware:** 4× Cortex-A35, Mali-G31 MP2, 1 GB RAM (`768M` UMA in QEMU + `1G` ZRAM), `640×480` 4:3.
+- **CFW Variants:**
+  - **Arch-R** (`profiles/r36s-archr/`): `ext4` rootfs on p2 + `/storage` on p3, Wayland/Sway 1.11 + PipeWire, `root` user (`HOME=/storage`), PortMaster in `/storage/roms/ports/PortMaster`.
+  - **ArkOS** (Ubuntu 19.10/20.04 `arm64`, glibc 2.30–2.31): Uses `ark` user (UID 1000, `HOME=/home/ark`), `ports` at `/roms/ports` (or `/roms2/ports`), **DRM/KMS (no Sway)**, proprietary `libmali-bifrost`. To virtualize ArkOS in QEMU: install Ubuntu `arm64` `libgl1-mesa-dri` (`virgl`) + `libegl-mesa0` + `libgles2-mesa`, remove `libmali` symlinks, set `GUEST_WAYLAND_DISPLAY=""`, capture screen via QEMU QMP `screendump` (attach a lightweight local VNC reader or `fbgrab` if needed), and set `GUEST_USER="ark"`.
+  - **AmberELEC** (LibreELEC/squashfs fork, `SYSTEM` squashfs on p1): Unpack `SYSTEM` to `ext4` just like ROCKNIX, mask `emustation.service`, swap `libmali` for glibc-matched Mesa `virgl`, set `GUEST_PORTS_DIR="/storage/roms/ports"`.
+
+### 2. Anbernic RG Vita PRO — RK3576 (`rgvitapro-rocknix`, Included & Live-Verified)
+
+- **Hardware:** Rockchip RK3576 (4× Cortex-A72 + 4× Cortex-A53 -> `-cpu cortex-a72 -smp 4`), Mali-G52 MC3, 4 GB LPDDR4X (`3072M` UMA in QEMU + ZRAM), `1920×1080` 16:9 IPS/OLED.
+- **CFW:** Official **ROCKNIX RK3576** (`ROCKNIX-RK3576.aarch64-*.img.gz`).
+- **Key ROCKNIX Details (handled automatically by `profiles/rgvitapro-rocknix/build-image.sh`):**
+  - Unpacks `p1/SYSTEM` squashfs (`glibc 2.44`) to `ext4` `vda2`, mounts `vda3 -> /storage` and `vdb -> /storage/roms` via `r36s-mounts.service` (with `modprobe exfat`).
+  - Masks `essway.service` + `emustation.service` and enables `sway.service` directly in `multi-user.target.wants` so Sway boots standalone at `1920×1080`.
+  - Patches `/usr/lib/autostart/common/111-sway-init` (`DP|HDMI|DSI|eDP` -> `DP|HDMI|DSI|eDP|Virtual`) and sets `DTB_MODEL="Anbernic RG Vita Pro"` (triggers ROCKNIX's real `quirks/devices/Anbernic RG Vita Pro/`).
+  - Sets `VPAD_WIDTH=1920` and `VPAD_HEIGHT=1080` in `r36s-vpad.service` so `mouse_click` maps 1:1 across the Full HD display.
+
+### 3. Powkiddy RGB30 / X55 & Anbernic RG353M/V/P — RK3566 (`profiles/templates/rk3566-rocknix.env`)
+
+- **Hardware:** 4× Cortex-A55 (`-cpu cortex-a55 -smp 4`), Mali-G52, 1 GB RAM (`896M` UMA in QEMU) or 2 GB RAM (X55 -> `1536M`).
+- **Displays:** `720×720` 1:1 (RGB30), `1280×720` 16:9 (X55), `640×480` 4:3 (RG353 series).
+- **CFW:** **ROCKNIX RK3566** (`ROCKNIX-RK3566.aarch64-*-Generic.img.gz`).
+- **How to build:** Identical to `profiles/rgvitapro-rocknix/build-image.sh`! Simply copy `profiles/rgvitapro-rocknix/build-image.sh`, point it at `ROCKNIX-RK3566.aarch64-*-Generic.img.gz`, and set `DTB_MODEL="Powkiddy RGB30"` (or `"Powkiddy x55"` / `"Anbernic RG353M"`), `DISPLAY_WIDTH=720`, `DISPLAY_HEIGHT=720`.
+
+### 4. Anbernic RG35XX Plus / H / SP / RG40XX — Allwinner H700 (`profiles/templates/h700-muos.env`)
+
+- **Hardware:** 4× Cortex-A53 (`-cpu cortex-a53 -smp 4`), Mali-G31 MP2, 1 GB RAM (`896M` UMA), `640×480` 4:3 (`720×720` on RG CubeXX).
+- **CFW Variants:**
+  - **muOS** (`muOS-RG35XX-*.img.gz`): Uses a lightweight Buildroot/BusyBox init (not systemd!), `ext4` rootfs + `exfat` `/mnt/mmc`, DRM/KMS + `libmali` (no Wayland compositor), PortMaster in `/mnt/mmc/ROMS/Ports/` and `/mnt/mmc/MUOS/PortMaster/`.
+    - **QEMU tips:** Start `dropbear`/`sshd` and `/usr/local/bin/r36s-vpad` from `/etc/init.d/S99bench`; replace `libmali` with glibc-matched Mesa `virgl` (`-Dgallium-drivers=virgl` or Debian Bookworm/Trixie `arm64` Mesa depending on muOS glibc); set `GUEST_WAYLAND_DISPLAY=""` and `GUEST_PORTS_DIR="/mnt/mmc/ROMS/Ports"`.
+  - **Knulli (Batocera fork)** (`knulli-h700-*.img.gz`): Stores rootfs in `p1/boot/batocera` squashfs + `ext4`/`exfat` `SHARE` partition (`/userdata/roms/ports`). Unpack `batocera` squashfs to `ext4`, replace `libmali` with Mesa `virgl`, disable `S31emulationstation`, and set `GUEST_PORTS_DIR="/userdata/roms/ports"`.
+
+### 5. TrimUI Smart Pro / Brick — Allwinner A133P (`profiles/templates/a133p-crossmix.env`)
+
+- **Hardware:** 4× Cortex-A53 (`-cpu cortex-a53 -smp 4`), PowerVR GE8300 (GLES 3.2), 1 GB RAM (`896M` UMA), `1280×720` 16:9 (Smart Pro) or `1024×768` 4:3 (Brick).
+- **CFW Variants:**
+  - **CrossMix-OS** (layered on stock Tina Linux / Debian-derived `arm64` userspace, `glibc 2.33–2.36`, `libPVR`/IMG driver, PortMaster at `/mnt/SDCARD/Data/ports`).
+    - **QEMU tips:** Extract stock rootfs (or use **Knulli A133P** `batocera` squashfs for an easier mainline-compatible rootfs!), replace PowerVR `libGLESv2`/`libEGL` with Debian Bookworm (`glibc 2.36`) Mesa `virgl`, and test strictly with `glslangValidator` (note: PowerVR GE8300 is stricter than Mesa on uninitialized `out` variables and GLSL ES precision qualifiers!).
+  - **NextUI / PakUI** (TrimUI Brick): Minimal KMS/SDL2 environment — same Mesa `virgl` substitution applies.
+
+### 6. Retroid Pocket 5 / Mini / Flip 2 / Odin 2 — Snapdragon SM8250 / SM8550 (`profiles/templates/sm8250-rocknix.env`)
+
+- **Hardware:** Octa-core Kryo (`-cpu cortex-a76 -smp 4`), Adreno 650/740 (Freedreno/Turnip in real hardware), 8 GB RAM (`4096M` in QEMU), `1920×1080` 16:9 OLED (`1280×960` on RP Mini).
+- **CFW:** **ROCKNIX SM8250 / SM8550** (`ROCKNIX-SM8250.aarch64-*.img.gz`).
+- **How to build:** Identical to `profiles/rgvitapro-rocknix/build-image.sh`! Unpack `p1/SYSTEM` squashfs, overlay Fedora 41 `aarch64` Mesa `virgl`, patch `111-sway-init` for `Virtual`, set `DTB_MODEL="Retroid Pocket 5"`, `DISPLAY_WIDTH=1920`, `DISPLAY_HEIGHT=1080`, `QEMU_RAM_MB=4096`.
+
+---
+
+## Troubleshooting New Profiles
+
+| Symptom | Root Cause & Fix |
+|---|---|
+| `Job dev-vda3.device/start running (1min 30s)` | Systemd `.mount` unit waits for `udev` before `local-fs.target`. Replace `.mount` units with a `Type=oneshot` `r36s-mounts.service` mounting directly from devtmpfs. |
+| Sway exits with `Failed to open device: '/dev/dri/card'` | CFW's `111-sway-init` only scans `DP|HDMI|DSI|eDP`. Add `Virtual` to the connector filter and set `WLR_DRM_DEVICES=/dev/dri/card0`. |
+| `GL renderer: softpipe` or `No mali devices found` | CFW's Mesa lacks `virgl` or its `libEGL.so.1`/`libGLESv2.so.2` are `libmali` wrapper stubs (as on ROCKNIX RK3576!). Replace `/usr/lib/{libgallium*,libEGL_mesa*,libgbm*,dri/,gbm/}` AND `libglvnd` (`libEGL.so.1`, `libGLESv2.so.2`, `libGLESv1_CM.so.1`, `libGLdispatch.so.0`) with glibc-compatible ARM64 Mesa+libglvnd, and ensure `/usr/lib64 -> lib` exists if built on Fedora. |
+| `mount: unknown filesystem type 'exfat'` | Load the kernel module (`modprobe exfat`) before mounting `/dev/vdb` in `r36s-mounts.service`. |
+| `QMP screendump error: no surface` | Normal for `virtio-gpu-gl-pci` + `egl-headless` when no VNC viewer is attached. Ensure `grim` is present in the guest (Wayland) or attach a local VNC client / `fbgrab` (KMS). |
+| `malioc` not found | Install Arm Performance Studio's `malioc` binary into `/usr/local/bin/malioc` inside `r36s-lab` (optional). Without it, `analyze-media.py` automatically falls back to `glslangValidator`. |
+| SSH drops ~30s after boot on ROCKNIX | `rocknix-autostart.service` stops `sshd.service` unless `ssh.enabled=1` is present in `/storage/.config/system/configs/system.cfg`. Ensure `build-image.sh` writes `ssh.enabled=1` into `p3/.config/system/configs/system.cfg`. |

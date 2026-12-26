@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Profile-aware warm-pool daemon keeping clean pre-booted handheld QEMU slots READY in /dev/shm
+# Usage: warm-poold.sh [profile:r36s-archr] [mode:accurate|smoke] [max_slots]
+set -euo pipefail
+
+BENCH_DIR="${PM_BENCH_DIR:-$HOME/r36s-bench}"
+PROFILE="${1:-${PM_PROFILE:-r36s-archr}}"
+MODE="${2:-accurate}"
+
+PROFILE_FILE="$BENCH_DIR/profiles/${PROFILE}/profile.env"
+if [[ ! -f "$PROFILE_FILE" ]]; then
+  echo "[warm-poold] Unknown profile: $PROFILE (missing $PROFILE_FILE)" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+source "$PROFILE_FILE"
+
+DEFAULT_SLOTS=$([[ "$MODE" == "accurate" ]] && echo "$MAX_SLOTS_ACCURATE" || echo "$MAX_SLOTS_SMOKE")
+MAX_SLOTS="${3:-$DEFAULT_SLOTS}"
+LOCKDIR="/dev/shm/pm-${PROFILE}-locks"
+mkdir -p "$LOCKDIR"
+
+SSH_OPTS=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=3)
+
+while true; do
+  for s in $(seq 1 "$MAX_SLOTS"); do
+    WORKDIR="/dev/shm/pm-${PROFILE}-slot-${s}"
+    SSH_PORT=$((SSH_PORT_BASE + s))
+
+    exec 9>"$LOCKDIR/slot-${s}.lock"
+    if flock -n 9; then
+      if [[ -f "$WORKDIR/READY" && -f "$WORKDIR/qemu.pid" ]] && kill -0 "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null; then
+        exec 9>&-
+        continue
+      fi
+
+      echo "[warm-poold:${PROFILE}] Warming slot $s ($MODE)..." >&2
+      "$BENCH_DIR/start-slot.sh" "$s" "$MODE" "$PROFILE" 9>&- || { exec 9>&-; continue; }
+
+      READY_OK=0
+      for _ in $(seq 1 65); do
+        if ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" root@127.0.0.1 "true" 2>/dev/null; then
+          READY_OK=1
+          break
+        fi
+        sleep 1
+      done
+
+      if (( READY_OK == 1 )); then
+        WAYLAND_OK=1
+        if [[ -n "${GUEST_WAYLAND_DISPLAY:-}" ]]; then
+          WAYLAND_OK=0
+          for _ in $(seq 1 30); do
+            if ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" root@127.0.0.1 \
+              "test -S '${GUEST_XDG_RUNTIME_DIR}/${GUEST_WAYLAND_DISPLAY}'" 2>/dev/null; then
+              WAYLAND_OK=1
+              break
+            fi
+            sleep 1
+          done
+        fi
+        ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" root@127.0.0.1 "
+          [ -n '${GUEST_LAUNCHER_SVC:-}' ] && systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true
+          mkdir -p '${GUEST_PORTS_DIR}'
+        " || true
+        rm -f "$WORKDIR"/shaders/*
+        if (( WAYLAND_OK == 1 )); then
+          touch "$WORKDIR/READY"
+          echo "[warm-poold:${PROFILE}] Slot $s READY!" >&2
+        else
+          echo "[warm-poold:${PROFILE}] Slot $s Wayland compositor timed out" >&2
+          [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+          rm -rf "$WORKDIR"
+        fi
+      else
+        echo "[warm-poold:${PROFILE}] Slot $s SSH boot timed out" >&2
+        [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+        rm -rf "$WORKDIR"
+      fi
+    fi
+    exec 9>&-
+  done
+  sleep 2
+done
