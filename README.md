@@ -40,21 +40,30 @@ flowchart LR
 
 ### Why Full `qemu-system-aarch64` + VirGL (and Native ARM64 KVM) Instead of `qemu-user-static`?
 
-We empirically benchmarked `qemu-aarch64-static` + `bwrap` (real ROCKNIX rootfs) + `virgl_test_server` (`GALLIUM_DRIVER=virpipe`) on the same Ryzen 7 H 255 / Radeon 780M host running the 8 GB **Nine Sols** Unity port:
-- Direct `radeonsi` fails inside `qemu-user` (`amdgpu_query_info` returns `-25 ENOTTY` because `qemu-user` does not translate vendor DRM ioctls), falling back to 1.2 FPS `llvmpipe`.
-- `virpipe` + `virgl_test_server` crashes (`SIGSEGV`) on cross-thread EGL sync fences (`UA_PRESENT_THREAD=1`), and with `UA_PRESENT_THREAD=0` runs at **18.9–20.9 FPS** (`12` hitches/s) due to synchronous socket/SHM pixel copies — **~35% slower** than our 8-vCPU `qemu-system-aarch64` + `virtio-gpu-gl-pci` VM (**24.4–28.6 FPS**, `0` hitches/s, `UA_PRESENT_THREAD=1` stable, full 1:1 kernel/exFAT/uinput/PipeWire fidelity).
-- For true **1:1 60 FPS** execution, `host/start-slot.sh` automatically switches from MTTCG to **`-accel kvm -cpu host`** whenever deployed on an ARM64 Linux host with `/dev/kvm` (e.g. RK3588 SBC, ARM64 server, or Apple Silicon Linux VM).
+We empirically benchmarked the 8 GB **Nine Sols** Unity port (`960×540` → `1080p`, `UA_FRAME_LOCK=0`) on an **AMD Ryzen 7 H 255 / Radeon 780M** worker host across architectures:
+
+| Setup | Animated Title FPS | `p50` Frame Time | Notes |
+|---|---|---|---|
+| `qemu-aarch64-static` + `radeonsi` | `1.2 FPS` (`llvmpipe`) | — | `qemu-user` drops AMDGPU DRM ioctls (`-25 ENOTTY`) |
+| `qemu-aarch64-static` + `virpipe` (`vtest`) | `18.9–20.9 FPS` | `~50 ms` (`12` hitches/s) | `SIGSEGV` with `UA_PRESENT_THREAD=1`; synchronous socket/SHM copies |
+| `qemu-system-aarch64` v3.2 (4 vCPU) | `14–16 FPS` | `~65 ms` | Under-provisioned TCG threads |
+| `qemu-system-aarch64` v3.3 (8 vCPU, SMT-shared) | `24.4–28.6 FPS` | `34.5 ms` (`0` hitches/s) | Better, but TLB/SMT contention |
+| **`qemu-system-aarch64` v4.1 (RK3576 1:1: 2 MiB HugePages + `tb-size=2048` + `EPP=performance` + 1:1 non-SMT A72 cores + DTB `485/1024` + Venus)** | **`52.9–63.9 FPS`** | **`15.5–18.7 ms` (`0` hitches/s)** | **Matches real RG Vita PRO (50–60 FPS) on x86_64 TCG!** |
+| Same v4.1 + `PM_GPU_DPM=low` (Radeon 780M capped to min DPM) | **`35.8–40.1 FPS`** | **`25.0–27.8 ms`** | Strict worst-case Mali-G52 MC3 1080p fillrate stress mode |
+
+For heavy **double-JIT (`box64`/`box86`)** ports or true native speed, `host/start-slot.sh` automatically switches to **`-accel kvm -cpu host`** on ARM64 Linux hosts with `/dev/kvm`, and `profiles/templates/rgvitapro-hardware-ssh.env` documents running final FPS sign-off over Wi-Fi SSH on physical hardware.
 
 ## Included & Verified Device Profiles
 
 | Profile ID | Handheld & SoC | CFW | CPU / RAM (QEMU) | Display | Shader Validator / Exit Hotkey | Status |
 |---|---|---|---|---|---|---|
-| **`rgvitapro-rocknix`** | **Anbernic RG Vita PRO** (RK3576) | **ROCKNIX** | `8× Cortex-A72`, `3072 MiB` UMA (5 dedicated host cores) | `1920×1080` (16:9) | `malioc:Mali-G52` / `SELECT+START` | **Verified live** |
-| **`r36s-archr`** | **R36S** (Rockchip RK3326) | **Arch-R 3.3.1** | `4× Cortex-A35`, `768 MiB` UMA + `1 GiB` ZRAM (cores 0..2) | `640×480` (4:3) | `malioc:Mali-G31` / `SELECT+START` | **Verified live** |
+| **`rgvitapro-rocknix`** | **Anbernic RG Vita PRO** (RK3576) | **ROCKNIX** | `4× A53 (cap 485, cgroup 48%) + 4× A72 (cap 1024, 1:1 exclusive cores)`, `3328 MiB` 2M HugePages, `tb-size=2048`, Venus | `1920×1080` (16:9) | `malioc:Mali-G52` (≤18 cyc 1080p budget) / `SELECT+START` | **Verified live (53–64 FPS Nine Sols)** |
+| **`r36s-archr`** | **R36S** (Rockchip RK3326) | **Arch-R 3.3.1** | `4× Cortex-A35`, `768 MiB` UMA + `1 GiB` ZRAM (cores `0..1`) | `640×480` (4:3) | `malioc:Mali-G31` / `SELECT+START` | **Verified live** |
 | `rk3566-rocknix` *(template)* | Powkiddy RGB30 / X55 / RG353 | ROCKNIX | `4× Cortex-A55`, `896 MiB` | `720×720` / `1280×720` | `malioc:Mali-G52` / `SELECT+START` | Template |
 | `h700-muos` *(template)* | Anbernic RG35XX Plus / H / SP / RG40XX | muOS (`kmsdrm`) | `4× Cortex-A53`, `896 MiB` | `640×480` | `malioc:Mali-G31` / `GUIDE+START` | Template |
 | `a133p-crossmix` *(template)* | TrimUI Smart Pro | CrossMix (`kmsdrm`) | `4× Cortex-A53`, `896 MiB` | `1280×720` | `glslang:es` (PowerVR strict) / `GUIDE+START` | Template |
-| `sm8250-rocknix` *(template)* | Retroid Pocket 5 / Mini / Flip 2 | ROCKNIX | `8× Cortex-A76`, `4096 MiB` | `1920×1080` | `glslang` (Adreno) / `SELECT+START` | Template |
+| `sm8250-rocknix` *(template)* | Retroid Pocket 5 / Mini / Flip 2 | ROCKNIX | `8× Cortex-A76` big.LITTLE, `4096 MiB` HugePages, Venus | `1920×1080` | `glslang` (Adreno) / `SELECT+START` | Template |
+| `rgvitapro-hardware-ssh` *(template)* | Physical RG Vita PRO / RK3576 KVM SBC | ROCKNIX (Hardware) | Native silicon over Wi-Fi SSH (`box64` final FPS checks) | `1920×1080` | `malioc:Mali-G52` (≤18 cyc) / `SELECT+START` | Template |
 
 See **[`docs/ADDING_DEVICES.md`](docs/ADDING_DEVICES.md)** for a complete guide to adding any other handheld or custom firmware.
 
@@ -70,10 +79,14 @@ See **[`docs/ADDING_DEVICES.md`](docs/ADDING_DEVICES.md)** for a complete guide 
 - **Hybrid Checkpoints (`pm_session_checkpoint`):** Tries instant QMP VM RAM+device snapshots (`savevm`/`loadvm`) first, and transparently falls back on VirGL (`virgl is not yet migratable`) to persistent **`disk_state` checkpoints** (`~/pm-bench/checkpoints/<profile>/<name>.tar.gz`) preserving exFAT saves, compiled shader caches (`ua_progcache`, `UnityShaderCache`), and configs across sessions (`pm_session_start(..., checkpoint=...)`).
 - **Instant 0.1s Multi-GB Port Hot-Plug (`host/make-port-disk.sh` + QMP `virtio-scsi-pci`):** Build a read-only exFAT `.qcow2` once on host NVMe and attach a thin CoW overlay via `port_disk: "<name>"` in **< 0.2 seconds** with zero `/dev/shm` bloat (verified live with the **8.0 GB Nine Sols** Unity port on virtual RG Vita PRO!).
 - **Universal Virtual Gamepad + Triggers + Mouse + Keyboard (`guest/pm-vpad.c`):** Static ARM64 `uinput` daemon (`-Wall -Wextra -Werror` clean) supporting **Nintendo (`GO-Super Gamepad`)** and **1:1 Linux `xpad` Xbox 360 (`Microsoft X-Box 360 pad`, `045e:028e`, analog `ABS_Z`/`ABS_RZ` triggers, `ABS_HAT0X`/`Y`, `BTN_MODE` / `GUIDE` / `MENU`)** layouts, plus virtual mouse & keyboard, listening simultaneously on `virtio-serial` (`ping`/`sync`) and `/run/pm-vpad.fifo`.
-- **Profile-Aware Shader Validation & Teardown Audits (`host/analyze-media.py`):**
+- **True Asymmetric big.LITTLE + 2 MiB HugePages + Vulkan Venus (`v4.1.0`):**
+  - Patches `capacity-dmips-mhz` (`485` for `cpu@0..3`, `1024` for `cpu@4..7`) into `virt-device.dtb` so guest Linux EAS scheduling mirrors real RK3576 / SM8250 silicon.
+  - `host/pin-biglittle.sh` queries QMP `query-cpus-fast` to pin big-cluster vCPUs **1:1 onto exclusive physical host cores** (first SMT thread only, no quota) while placing each little-cluster vCPU into its own rootless **threaded cgroup v2 (`little-<n>/cpu.max`)** — exposing real `taskset -c 0` bugs while lifting big-cluster TCG to **53–64 FPS** on Nine Sols.
+  - Auto-enables 2 MiB `memfd` HugePages (`QEMU_USE_HUGEPAGES=1`, run `sudo host/tune-host-zen4.sh`), `tb-size=2048`, optional Vulkan Venus (`blob=true,venus=true`), and optional Radeon DPM fillrate capping (`HOST_GPU_DPM="low"` / `PM_GPU_DPM=low`).
+- **Profile-Aware Shader & 1080p Fillrate Audits (`host/analyze-media.py`):**
   - Live WAV PCM RMS dBFS & peak detection directly from QEMU HDA audio.
   - Native-resolution active bounding-box & 300 ms motion checks (`compact` 960px JPEG previews for LLM speed, lossless native frames for `analyze-media.py`).
-  - Profile-driven `SHADER_VALIDATOR`: Arm `malioc:Mali-G31` / `malioc:Mali-G52`, strict `glslang:es` (catches non-ES desktop headers and PowerVR GE8300 GLSL ES violations), `glslang` (Adreno), or `none`.
+  - Profile-driven `SHADER_VALIDATOR`: Arm `malioc:Mali-G31` / `malioc:Mali-G52` (`--format json` with `fillrate_bottleneck_1080p_risk` when fragment shaders exceed `SHADER_MAX_FRAG_CYCLES`, e.g. 18 cycles on Mali-G52 1080p60, plus `stack_spilling_shaders`), strict `glslang:es` (PowerVR GE8300), `glslang` (Adreno), or `none`.
   - Profile-driven `EXIT_HOTKEY` (`SELECT START` or `GUIDE START`) exit verification + BusyBox-safe teardown audit (zero orphan processes, leftover `.squashfs` mounts, or `$HOME` save leaks).
 
 ## Quick Setup

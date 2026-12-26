@@ -33,6 +33,28 @@ load_profile() {
   mkdir -p "$LOCKDIR"
 }
 
+set_host_gpu_dpm() {
+  local level="${1:-}"
+  [[ -n "$level" ]] || return 0
+  for p in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+    if [[ -w "$p" ]]; then
+      echo "$level" > "$p" 2>/dev/null || true
+    fi
+  done
+}
+
+cleanup_slot_cgroup() {
+  local cg_cmd=(bash -c)
+  local user_cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
+  if [[ ! -w "$user_cg" ]] && command -v distrobox-host-exec >/dev/null 2>&1; then
+    cg_cmd=(distrobox-host-exec bash -c)
+  fi
+  "${cg_cmd[@]}" '
+    cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/pm-$1-slot-$2.slice"
+    rmdir "$cg"/little-* "$cg/little" "$cg" 2>/dev/null || true
+  ' _ "$PROFILE" "$SLOT" 2>/dev/null || true
+}
+
 qmp_shot() {
   local workdir="$1" out_png="$2"
   rm -f "$out_png"
@@ -464,6 +486,13 @@ case "$CMD" in
       CHECKPOINT_LOADED="$CHECKPOINT_ARG"
     fi
 
+    # Optional GPU DPM level throttling (e.g. HOST_GPU_DPM="low" or PM_GPU_DPM="low" to match Mali-G52 fillrate)
+    DPM_REQ="${PM_GPU_DPM:-${HOST_GPU_DPM:-}}"
+    if [[ "$MODE" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
+      set_host_gpu_dpm "$DPM_REQ"
+      echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
+    fi
+
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
     STATE_OUT=$(collect_state_json "$SID" "$FRAME_MODE")
@@ -704,7 +733,14 @@ EOF
           if [[ "$CK_RELAUNCH" == "1" ]]; then
             LAUNCH_SH="$(cat "$WORKDIR/launch_sh.name")"
             ENV_B64="$(cat "$WORKDIR/env.b64" 2>/dev/null || true)"
-            launch_guest_port "$LAUNCH_SH" "$ENV_B64"
+            # Optional GPU DPM level throttling (e.g. HOST_GPU_DPM="low" or PM_GPU_DPM="low" to match Mali-G52 fillrate)
+    DPM_REQ="${PM_GPU_DPM:-${HOST_GPU_DPM:-}}"
+    if [[ "$MODE" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
+      set_host_gpu_dpm "$DPM_REQ"
+      echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
+    fi
+
+    launch_guest_port "$LAUNCH_SH" "$ENV_B64"
             sleep "$CK_BOOT_WAIT"
           fi
           STATE_OUT=$(collect_state_json "$SID" "$CK_FMODE")
@@ -768,6 +804,13 @@ EOF
     fi
     TEARDOWN_MID=$(audit_teardown_json 2>/dev/null || echo '{}')
     echo "$TEARDOWN_MID" | jq empty 2>/dev/null || TEARDOWN_MID='{}'
+
+    # Optional GPU DPM level throttling (e.g. HOST_GPU_DPM="low" or PM_GPU_DPM="low" to match Mali-G52 fillrate)
+    DPM_REQ="${PM_GPU_DPM:-${HOST_GPU_DPM:-}}"
+    if [[ "$MODE" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
+      set_host_gpu_dpm "$DPM_REQ"
+      echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
+    fi
 
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
@@ -891,7 +934,7 @@ EOF
     rm -rf "$WORKDIR/guest-shaders" && mkdir -p "$WORKDIR/guest-shaders"
     "${SSH_CMD[@]}" "tar -C /tmp/port-shaders -cf - . 2>/dev/null" 2>/dev/null | tar -C "$WORKDIR/guest-shaders" -xf - 2>/dev/null || true
     SHADER_SPEC="${SHADER_VALIDATOR:-${MALI_CORE:-none}}"
-    SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$WORKDIR/guest-shaders" "$SHADER_SPEC" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
+    SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$WORKDIR/guest-shaders" "$SHADER_SPEC" "${SHADER_MAX_FRAG_CYCLES:-0}" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
 
     OUT_JSON=$(jq -n \
       --arg sid "$SID" \
@@ -915,9 +958,12 @@ EOF
         frame_b64: $frame
       }')
 
+    [[ -f "$WORKDIR/gpu_dpm.level" ]] && set_host_gpu_dpm "auto"
     rm -f "$WORKDIR/lease.heartbeat"
     [[ -f "$WORKDIR/lease.pid" ]] && kill "$(cat "$WORKDIR/lease.pid")" 2>/dev/null || true
     [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+    sleep 0.2
+    cleanup_slot_cgroup
     rm -rf "$WORKDIR"
     printf '%s\n' "$OUT_JSON"
     ;;

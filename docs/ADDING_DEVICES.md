@@ -76,7 +76,13 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 
 ### 2. Anbernic RG Vita PRO — RK3576 (`rgvitapro-rocknix`, Included & Live-Verified)
 
-- **Hardware:** Rockchip RK3576 (4× Cortex-A72 + 4× Cortex-A53 = 8 cores -> `-cpu cortex-a72 -smp 8` on 5 dedicated host physical cores via `HOST_CORES_PER_SLOT=5`, `HOST_CORE_OFFSET=3`), Mali-G52 MC3, 4 GB LPDDR4X (`3072M` UMA in QEMU + ZRAM), `1920×1080` 16:9 IPS/OLED.
+- **Hardware:** Rockchip RK3576 (4× Cortex-A53 @ 1.8 GHz + 4× Cortex-A72 @ 2.2 GHz), Mali-G52 MC3 @ 950 MHz (~2.85 GPix/s), 4 GB LPDDR4X (`3328M` UMA on 2 MiB HugePages), `1920×1080` 16:9 IPS/OLED.
+- **Asymmetric big.LITTLE & 1:1 Performance Tuning (`v4.1.0`):**
+  - `build-image.sh` patches `capacity-dmips-mhz = <0x1e5>` (485) on `cpu@0..3` and `<0x400>` (1024) on `cpu@4..7` in `virt-device.dtb` so ROCKNIX enables true Linux EAS scheduling (`cat /sys/devices/system/cpu/cpu*/cpu_capacity`).
+  - `host/pin-biglittle.sh` pins `vCPU 4..7` 1:1 to 4 exclusive physical host cores (`4,5,6,7`, first SMT thread only, no quota) and puts each little `vCPU 0..3` in its own rootless threaded cgroup v2 (`cpu.max = 48000 100000`, 48% of A72).
+  - Run `sudo ./host/tune-host-zen4.sh` once per boot on x86_64 hosts to enable 2 MiB HugePages (`QEMU_USE_HUGEPAGES=1`) + `EPP=performance` (boosts Nine Sols on virtual RG Vita PRO from `24–28 FPS` to **`53–64 FPS`**, matching real hardware!).
+  - Enables `QEMU_TB_SIZE_MB="2048"`, Vulkan Venus (`QEMU_VIRGL_VENUS="1"` → `cap set 4`), `SHADER_MAX_FRAG_CYCLES="18"` (`fillrate_bottleneck_1080p_risk` in `malioc --format json`), and optional Radeon fillrate capping via `PM_GPU_DPM=low` (drops Nine Sols to `36–40 FPS` worst-case fillrate mode).
+- **Double-JIT (`box64`/`box86`) Final FPS Sign-Off:** See [`profiles/templates/rgvitapro-hardware-ssh.env`](../profiles/templates/rgvitapro-hardware-ssh.env) for deploying `pm-vpad` onto a Wi-Fi-connected physical RG Vita PRO or RK3576/RK3588 KVM SBC (e.g. Radxa ROCK 4D) when benchmarking x86-on-ARM double-JIT games.
 - **CFW:** Official **ROCKNIX RK3576** (`ROCKNIX-RK3576.aarch64-*.img.gz`).
 - **Key ROCKNIX Details (handled automatically by `profiles/rgvitapro-rocknix/build-image.sh`):**
   - Unpacks `p1/SYSTEM` squashfs (`glibc 2.44`) to `ext4` `vda2`, mounts `vda3 -> /storage` and `vdb -> /storage/roms` via `pm-mounts.service` (with `modprobe exfat`).

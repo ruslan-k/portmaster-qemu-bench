@@ -40,10 +40,31 @@ qemu-img create -q -f qcow2 -b "$BASEDIR/ports-golden.qcow2" -F qcow2 "$WORKDIR/
 export MESA_SHADER_CAPTURE_PATH="$WORKDIR/shaders"
 
 # Auto-enable native ARM64 KVM (1:1 60 FPS!) when running on an aarch64 Linux host with /dev/kvm
+TB_MB="${QEMU_TB_SIZE_MB:-${PM_TCG_TB_MB:-512}}"
 if [[ "$(uname -m)" == "aarch64" && -w /dev/kvm && "${PM_FORCE_TCG:-0}" != "1" ]]; then
   ACCEL_ARGS=(-accel kvm -cpu host)
 else
-  ACCEL_ARGS=(-accel "tcg,thread=multi,tb-size=${PM_TCG_TB_MB:-512}" -cpu "$QEMU_CPU")
+  ACCEL_ARGS=(-accel "tcg,thread=multi,tb-size=${TB_MB}" -cpu "$QEMU_CPU")
+fi
+
+# Auto-enable 2 MiB HugePages (memfd) when requested by heavy profiles and enough free hugepages exist
+MACHINE_ARGS=(-M virt -m "${QEMU_RAM_MB}M")
+if [[ "${QEMU_USE_HUGEPAGES:-0}" == "1" ]]; then
+  NEED_HP=$(( (QEMU_RAM_MB + 1) / 2 ))
+  FREE_HP=$(awk '/^HugePages_Free:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if (( FREE_HP >= NEED_HP )); then
+    MACHINE_ARGS=(
+      -M virt,memory-backend=ram0
+      -m "${QEMU_RAM_MB}M"
+      -object "memory-backend-memfd,id=ram0,size=${QEMU_RAM_MB}M,hugetlb=on,hugetlbsize=2M,prealloc=on"
+    )
+  fi
+fi
+
+# Optional VirGL Vulkan (Venus) pass-through for profiles targeting PanVK / Turnip / Godot 4 Vulkan
+GPU_DEV="virtio-gpu-gl-pci,xres=${DISPLAY_WIDTH},yres=${DISPLAY_HEIGHT}"
+if [[ "${QEMU_VIRGL_VENUS:-0}" == "1" ]]; then
+  GPU_DEV="${GPU_DEV},hostmem=${QEMU_VIRGL_HOSTMEM:-2G},blob=true,venus=true"
 fi
 
 DTB_PATH="$BASEDIR/virt-device.dtb"
@@ -51,10 +72,9 @@ DTB_PATH="$BASEDIR/virt-device.dtb"
 
 QEMU_ARGS=(
   -name "pm-${PROFILE}-slot-${SLOT}"
-  -M virt
+  "${MACHINE_ARGS[@]}"
   "${ACCEL_ARGS[@]}"
   -smp "$QEMU_SMP"
-  -m "${QEMU_RAM_MB}M"
   -dtb "$DTB_PATH"
   -kernel "$BASEDIR/Image"
   -initrd "$BASEDIR/initramfs.img"
@@ -68,7 +88,7 @@ QEMU_ARGS=(
   -device virtio-serial-pci,id=vser0
   -chardev "socket,id=vpad0,path=$WORKDIR/vpad.sock,server=on,wait=off"
   -device virtserialport,bus=vser0.0,chardev=vpad0,name=org.portmaster.vpad
-  -device "virtio-gpu-gl-pci,xres=${DISPLAY_WIDTH},yres=${DISPLAY_HEIGHT}"
+  -device "$GPU_DEV"
   -display "egl-headless,rendernode=${RENDER_NODE}"
   -vnc "unix:$WORKDIR/vnc.sock"
   -qmp "unix:$WORKDIR/qmp.sock,server=on,wait=off"
@@ -82,3 +102,15 @@ QEMU_ARGS=(
 )
 
 taskset -c "$CPUS" qemu-system-aarch64 "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"
+
+# Apply asymmetric big.LITTLE vCPU pinning & rootless per-vCPU little-cluster cgroup throttling when configured
+if [[ -n "${BIGLITTLE_LITTLE_COUNT:-}" && -x "$BENCH_DIR/pin-biglittle.sh" && -f "$WORKDIR/qemu.pid" ]]; then
+  "$BENCH_DIR/pin-biglittle.sh" \
+    "$WORKDIR/qmp.sock" \
+    "$(cat "$WORKDIR/qemu.pid")" \
+    "$BIGLITTLE_LITTLE_COUNT" \
+    "${BIGLITTLE_LITTLE_CORES:-2,3}" \
+    "${BIGLITTLE_BIG_CORES:-4,5,6,7}" \
+    "${LITTLE_VCPU_CPU_MAX:-48000 100000}" \
+    "pm-${PROFILE}-slot-${SLOT}" 2>>"$WORKDIR/qemu.err" || true
+fi

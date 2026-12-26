@@ -203,6 +203,42 @@ class TestAnalyzeMedia(unittest.TestCase):
                 self.assertEqual(res_bad["shaders_checked"], 2)
                 self.assertGreaterEqual(res_bad["shader_errors"], 1)
 
+    def test_malioc_json_fillrate_and_stack_spilling(self):
+        sample_heavy = json.dumps({
+            "shaders": [{
+                "variants": [{
+                    "performance": {
+                        "longest_path_cycles": {"cycle_count": [24.5, 11.2, 8.0]},
+                        "shortest_path_cycles": {"cycle_count": [6.0, 2.0, 1.0]},
+                        "total_cycles": {"cycle_count": [24.5, 11.2, 8.0]},
+                    },
+                    "properties": [
+                        {"name": "has_stack_spilling", "value": True},
+                    ],
+                }]
+            }]
+        })
+        heavy = analyze_media.parse_malioc_json(sample_heavy, "bloom.frag", max_frag_cycles=18.0)
+        self.assertEqual(heavy["longest_path_cycles"], 24.5)
+        self.assertTrue(heavy["has_stack_spilling"])
+        self.assertTrue(heavy["fillrate_risk"])
+
+        # Same cycle count on a vertex shader should NOT trigger fragment 1080p fillrate risk
+        vert = analyze_media.parse_malioc_json(sample_heavy, "mesh.vert", max_frag_cycles=18.0)
+        self.assertFalse(vert["fillrate_risk"])
+
+        sample_light = json.dumps({
+            "shaders": [{
+                "variants": [{
+                    "performance": {"longest_path_cycles": {"cycle_count": [9.0, 4.0]}},
+                    "properties": [{"name": "has_stack_spilling", "value": False}],
+                }]
+            }]
+        })
+        light = analyze_media.parse_malioc_json(sample_light, "sprite.frag", max_frag_cycles=18.0)
+        self.assertFalse(light["fillrate_risk"])
+        self.assertFalse(light["has_stack_spilling"])
+
 
 class TestProfilesConsistency(unittest.TestCase):
     def test_all_profiles_have_required_fields_and_unique_ssh_ports(self):

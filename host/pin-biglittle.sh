@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Asymmetric big.LITTLE vCPU thread pinner + rootless cgroup v2 threaded per-vCPU quota for QEMU MTTCG
+# - Big-cluster vCPUs (e.g. Cortex-A72 vCPU 4..7): pinned 1:1 to exclusive physical host cores
+#   (first SMT thread only, ZERO SMT sibling sharing, NO quota).
+# - Little-cluster vCPUs (e.g. Cortex-A53 vCPU 0..3): pinned to shared lower physical cores AND
+#   each little vCPU gets its own rootless threaded cgroup v2 (`little-<idx>/cpu.max`), so BOTH
+#   single-thread (`taskset -c 0`) and 4-thread little workloads match real big/LITTLE ratios!
+#
+# Usage:
+#   pin-biglittle.sh <qmp_sock> <qemu_pid> <little_count> <little_core_indices> <big_core_indices> [little_vcpu_cpu_max] [cg_name]
+# Example (RK3576 on 8-core Zen 4):
+#   pin-biglittle.sh /dev/shm/.../qmp.sock 12345 4 "2,3" "4,5,6,7" "48000 100000" "pm-rgvitapro-rocknix-slot-1"
+set -euo pipefail
+
+QMP_SOCK="${1:?qmp_sock required}"
+QEMU_PID="${2:?qemu_pid required}"
+LITTLE_COUNT="${3:-4}"
+LITTLE_CORE_IDXS="${4:-2,3}"
+BIG_CORE_IDXS="${5:-4,5,6,7}"
+LITTLE_VCPU_CPU_MAX="${6:-48000 100000}"
+CG_NAME="${7:-pm-biglittle-${QEMU_PID}}"
+
+# Wait briefly for QMP socket to come up after -daemonize
+for _ in $(seq 1 40); do
+  [[ -S "$QMP_SOCK" ]] && break
+  sleep 0.1
+done
+[[ -S "$QMP_SOCK" ]] || { echo "[pin-biglittle] QMP socket missing: $QMP_SOCK" >&2; exit 0; }
+
+# First hardware thread of each physical CPU core (avoids SMT sibling contention)
+mapfile -t FIRST_THREADS < <(
+  for c in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
+    cut -d',' -f1 "$c" | cut -d'-' -f1
+  done 2>/dev/null | sort -nu
+)
+NUM_PHYS="${#FIRST_THREADS[@]}"
+(( NUM_PHYS > 0 )) || exit 0
+
+map_core_list() {
+  local csv="$1" out=() idx
+  IFS=',' read -ra idxs <<< "$csv"
+  for idx in "${idxs[@]}"; do
+    (( idx >= 0 && idx < NUM_PHYS )) && out+=("${FIRST_THREADS[$idx]}")
+  done
+  if (( ${#out[@]} == 0 )); then
+    echo "${FIRST_THREADS[0]}"
+  else
+    IFS=','; echo "${out[*]}"
+  fi
+}
+
+LITTLE_CPUS="$(map_core_list "$LITTLE_CORE_IDXS")"
+IFS=',' read -ra BIG_IDX_ARR <<< "$BIG_CORE_IDXS"
+
+# Query QMP for vCPU thread-ids (retry briefly until all vCPUs are initialized)
+CPUS_JSON=""
+for _ in $(seq 1 20); do
+  CPUS_JSON=$(python3 - "$QMP_SOCK" 2>/dev/null <<'PY' || true
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+s.connect(sys.argv[1])
+f = s.makefile("rwb", buffering=0)
+def rline():
+    while True:
+        ln = f.readline()
+        if not ln:
+            return {}
+        m = json.loads(ln.decode("utf-8", errors="replace"))
+        if "QMP" in m or "return" in m or "error" in m:
+            return m
+rline()
+f.write(b'{"execute":"qmp_capabilities"}\n')
+rline()
+f.write(b'{"execute":"query-cpus-fast"}\n')
+rep = rline()
+print(json.dumps(rep))
+PY
+  )
+  if echo "$CPUS_JSON" | jq -e '.return | length > 0' >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+
+if ! echo "$CPUS_JSON" | jq -e '.return | length > 0' >/dev/null 2>&1; then
+  echo "[pin-biglittle] query-cpus-fast failed; keeping process affinity" >&2
+  exit 0
+fi
+
+# Pin each vCPU thread according to cluster and collect little-cluster (vcpu, tid) pairs
+LITTLE_PAIRS=()
+BIG_POS=0
+while IFS=$'\t' read -r vcpu tid; do
+  [[ -n "$tid" && "$tid" != "null" ]] || continue
+  if (( vcpu < LITTLE_COUNT )); then
+    taskset -pc "$LITTLE_CPUS" "$tid" >/dev/null 2>&1 || true
+    LITTLE_PAIRS+=("${vcpu}:${tid}")
+  else
+    b_idx="${BIG_IDX_ARR[$((BIG_POS % ${#BIG_IDX_ARR[@]}))]}"
+    (( b_idx >= NUM_PHYS )) && b_idx=$((NUM_PHYS - 1))
+    phys_cpu="${FIRST_THREADS[$b_idx]}"
+    taskset -pc "$phys_cpu" "$tid" >/dev/null 2>&1 || true
+    BIG_POS=$((BIG_POS + 1))
+  fi
+done < <(echo "$CPUS_JSON" | jq -r '.return[] | "\(.["cpu-index"])\t\(.["thread-id"])"')
+
+# Apply per-little-vCPU rootless threaded cgroup v2 quota (automatically bridging via distrobox-host-exec if inside container)
+if (( ${#LITTLE_PAIRS[@]} > 0 )) && [[ -n "$LITTLE_VCPU_CPU_MAX" && "$LITTLE_VCPU_CPU_MAX" != "max" ]]; then
+  CG_HELPER=(bash -c)
+  USER_CG="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
+  if [[ ! -w "$USER_CG" ]] && command -v distrobox-host-exec >/dev/null 2>&1; then
+    CG_HELPER=(distrobox-host-exec bash -c)
+  fi
+  PAIRS_STR="${LITTLE_PAIRS[*]}"
+  "${CG_HELPER[@]}" '
+    set -euo pipefail
+    QPID="$1"; CG_NAME="$2"; CPU_MAX="$3"; PAIRS="$4"
+    USER_CG="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
+    [[ -d "$USER_CG" && -w "$USER_CG" ]] || exit 0
+    CG_PARENT="$USER_CG/${CG_NAME}.slice"
+    mkdir -p "$CG_PARENT"
+    echo "$QPID" > "$CG_PARENT/cgroup.procs"
+    echo "+cpu" > "$CG_PARENT/cgroup.subtree_control" 2>/dev/null || true
+    for pair in $PAIRS; do
+      vcpu="${pair%%:*}"
+      tid="${pair##*:}"
+      child="$CG_PARENT/little-${vcpu}"
+      mkdir -p "$child"
+      echo threaded > "$child/cgroup.type" 2>/dev/null || true
+      echo "$CPU_MAX" > "$child/cpu.max" 2>/dev/null || true
+      echo "$tid" > "$child/cgroup.threads" 2>/dev/null || true
+    done
+  ' _ "$QEMU_PID" "$CG_NAME" "$LITTLE_VCPU_CPU_MAX" "$PAIRS_STR" 2>/dev/null || true
+fi

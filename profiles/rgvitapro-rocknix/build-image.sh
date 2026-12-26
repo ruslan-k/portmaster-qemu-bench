@@ -24,10 +24,24 @@ cp "$WORKDIR/alarm/boot/Image" "$BASEDIR/Image"
 cp "$WORKDIR/alarm/boot/initramfs-linux.img" "$BASEDIR/initramfs.img"
 chmod 644 "$BASEDIR/Image" "$BASEDIR/initramfs.img"
 
-echo "[2/6] Generating patched QEMU virt Device Tree ($DTB_MODEL)..."
+echo "[2/6] Generating patched QEMU virt Device Tree ($DTB_MODEL + big.LITTLE capacity-dmips-mhz)..."
 qemu-system-aarch64 -M virt,dumpdtb="$WORKDIR/virt.dtb" -cpu "$QEMU_CPU" -smp "$QEMU_SMP" -m "${QEMU_RAM_MB}M" -nographic >/dev/null 2>&1 || true
 dtc -I dtb -O dts "$WORKDIR/virt.dtb" -o "$WORKDIR/virt.dts"
-sed -i "s/model = \"linux,dummy-virt\";/model = \"${DTB_MODEL}\";/" "$WORKDIR/virt.dts"
+python3 - "$WORKDIR/virt.dts" "$DTB_MODEL" "${BIGLITTLE_LITTLE_COUNT:-4}" <<'PY'
+import re, sys
+from pathlib import Path
+dts_path, model, little_cnt = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+dts = dts_path.read_text()
+dts = dts.replace('model = "linux,dummy-virt";', f'model = "{model}";')
+def patch_cpu(m):
+    idx, body = int(m.group(1)), m.group(2)
+    cap = 485 if idx < little_cnt else 1024
+    if "capacity-dmips-mhz" in body:
+        return m.group(0)
+    return f"cpu@{idx} {{{body}\t\tcapacity-dmips-mhz = <0x{cap:x}>;\n\t}}"
+dts = re.sub(r"cpu@(\d+)\s*\{([^}]*)\}", patch_cpu, dts)
+dts_path.write_text(dts)
+PY
 dtc -I dts -O dtb "$WORKDIR/virt.dts" -o "$BASEDIR/virt-device.dtb"
 
 echo "[3/6] Creating 16G sparse exFAT EASYROMS disk..."

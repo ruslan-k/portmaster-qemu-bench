@@ -135,17 +135,83 @@ def _extract_shader_stages(shader_dir: Path, tmp_dir: Path) -> list[tuple[str, P
     return stages
 
 
-def analyze_shaders(shader_dir_str: str, validator_spec: str = "malioc:Mali-G31") -> dict:
+def parse_malioc_json(raw_json: str, label: str, max_frag_cycles: float = 0.0) -> dict:
+    """Parse `malioc --format json` output for cycle budget, 1080p fillrate bottleneck & stack spilling."""
+    info = {
+        "label": label,
+        "longest_path_cycles": None,
+        "shortest_path_cycles": None,
+        "total_cycles": None,
+        "has_stack_spilling": False,
+        "fillrate_risk": False,
+    }
+    try:
+        doc = json.loads(raw_json)
+    except Exception:
+        return info
+
+    # Walk Mali Offline Compiler schema (supports both v7.x and v8.x JSON layouts)
+    shaders = doc.get("shaders") or []
+    for sh in shaders:
+        variants = sh.get("variants") or [sh]
+        for var in variants:
+            perf = var.get("performance") or {}
+            for key in ("longest_path_cycles", "shortest_path_cycles", "total_cycles"):
+                val = perf.get(key)
+                if isinstance(val, dict):
+                    nums = [float(v) for v in val.get("cycle_count", []) if isinstance(v, (int, float))]
+                    if nums:
+                        val = max(nums)
+                    else:
+                        bound = val.get("total")
+                        val = float(bound) if isinstance(bound, (int, float)) else None
+                if isinstance(val, (int, float)):
+                    cur = info[key]
+                    info[key] = max(cur, float(val)) if cur is not None else float(val)
+
+            props = var.get("properties") or []
+            for prop in props:
+                if prop.get("name") == "has_stack_spilling" and prop.get("value") is True:
+                    info["has_stack_spilling"] = True
+            if var.get("has_stack_spilling") is True:
+                info["has_stack_spilling"] = True
+
+    is_frag = label.endswith(".frag") or label.endswith(":frag")
+    peak_cycles = max(
+        [c for c in (info["longest_path_cycles"], info["total_cycles"]) if c is not None],
+        default=0.0,
+    )
+    if is_frag and max_frag_cycles > 0 and peak_cycles > max_frag_cycles:
+        info["fillrate_risk"] = True
+    return info
+
+
+def analyze_shaders(
+    shader_dir_str: str,
+    validator_spec: str = "malioc:Mali-G31",
+    max_frag_cycles: float = 0.0,
+) -> dict:
     """Validate captured guest GLES shaders according to profile SHADER_VALIDATOR spec:
-    - 'malioc:Mali-G31' / 'malioc:Mali-G52' (uses malioc if installed, else glslangValidator)
+    - 'malioc:Mali-G31' / 'malioc:Mali-G52' (uses malioc --format json when installed, else glslangValidator)
     - 'glslang:es' (strict OpenGL ES check — ideal for PowerVR GE8300 / A133P)
     - 'glslang' (standard glslangValidator — e.g. Adreno / generic)
     - 'none' (skip shader validation)
-    Backwards-compatible with bare Mali core strings like 'Mali-G31' or 'Mali-G52'.
+    Also flags 1080p Mali fillrate bottlenecks (`fillrate_bottleneck_1080p_risk`) when
+    fragment shader longest/total cycles exceed `max_frag_cycles` (e.g. 18 for Mali-G52 1080p60).
     """
     spec = (validator_spec or "none").strip()
     if spec.lower() == "none":
-        return {"validator": "none", "target_core": "", "shaders_checked": 0, "shader_errors": 0, "diagnostics": ""}
+        return {
+            "validator": "none",
+            "validator_spec": spec,
+            "target_core": "",
+            "shaders_checked": 0,
+            "shader_errors": 0,
+            "fillrate_bottleneck_1080p_risk": False,
+            "heavy_fragment_shaders": [],
+            "stack_spilling_shaders": [],
+            "diagnostics": "",
+        }
 
     if ":" in spec:
         kind, target = spec.split(":", 1)
@@ -163,11 +229,23 @@ def analyze_shaders(shader_dir_str: str, validator_spec: str = "malioc:Mali-G31"
     elif kind in ("malioc", "glslang") and glslang:
         validator = "glslangValidator"
     else:
-        return {"validator": "none", "target_core": target, "shaders_checked": 0, "shader_errors": 0, "diagnostics": ""}
+        return {
+            "validator": "none",
+            "validator_spec": spec,
+            "target_core": target,
+            "shaders_checked": 0,
+            "shader_errors": 0,
+            "fillrate_bottleneck_1080p_risk": False,
+            "heavy_fragment_shaders": [],
+            "stack_spilling_shaders": [],
+            "diagnostics": "",
+        }
 
     errors = 0
     checked = 0
     diag_lines: list[str] = []
+    heavy_frags: list[dict] = []
+    spilling: list[str] = []
     with tempfile.TemporaryDirectory(prefix="pm-shdr-") as tmp:
         stages = _extract_shader_stages(shader_dir, Path(tmp))
         for label, spath in stages:
@@ -183,7 +261,7 @@ def analyze_shaders(shader_dir_str: str, validator_spec: str = "malioc:Mali-G31"
                         diag_lines.append(f"[{label}] Non-ES #version {ver_num} {profile_kw} rejected in strict glslang:es mode")
                         continue
             if validator == "malioc":
-                cmd = [malioc, "--core", target or "Mali-G31", str(spath)]
+                cmd = [malioc, "--core", target or "Mali-G31", "--format", "json", str(spath)]
             else:
                 cmd = [glslang, str(spath)]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -191,6 +269,17 @@ def analyze_shaders(shader_dir_str: str, validator_spec: str = "malioc:Mali-G31"
                 errors += 1
                 msg = (res.stdout + "\n" + res.stderr).strip().splitlines()[:6]
                 diag_lines.append(f"[{label}] " + " | ".join(msg))
+            elif validator == "malioc":
+                m_info = parse_malioc_json(res.stdout, label, max_frag_cycles=max_frag_cycles)
+                if m_info["has_stack_spilling"]:
+                    spilling.append(label)
+                if m_info["fillrate_risk"]:
+                    heavy_frags.append({
+                        "shader": label,
+                        "longest_path_cycles": m_info["longest_path_cycles"],
+                        "total_cycles": m_info["total_cycles"],
+                        "budget_cycles": max_frag_cycles,
+                    })
 
     return {
         "validator": validator,
@@ -198,6 +287,9 @@ def analyze_shaders(shader_dir_str: str, validator_spec: str = "malioc:Mali-G31"
         "target_core": target,
         "shaders_checked": checked,
         "shader_errors": errors,
+        "fillrate_bottleneck_1080p_risk": len(heavy_frags) > 0,
+        "heavy_fragment_shaders": heavy_frags[:15],
+        "stack_spilling_shaders": spilling[:15],
         "diagnostics": "\n".join(diag_lines[:20]),
     }
 
@@ -632,8 +724,9 @@ if __name__ == "__main__":
         eh = int(sys.argv[5]) if len(sys.argv) > 5 else 480
         print(json.dumps(analyze_frames(sys.argv[2], b, ew, eh)))
     elif mode == "shaders":
-        core = sys.argv[3] if len(sys.argv) > 3 else "Mali-G31"
-        print(json.dumps(analyze_shaders(sys.argv[2], core)))
+        core = sys.argv[3] if len(sys.argv) > 3 else "malioc:Mali-G31"
+        max_cyc = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+        print(json.dumps(analyze_shaders(sys.argv[2], core, max_cyc)))
     elif mode == "qmp_shot":
         print(json.dumps(qmp_screendump(sys.argv[2], sys.argv[3])))
     elif mode == "vnc_shot":

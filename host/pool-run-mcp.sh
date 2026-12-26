@@ -168,7 +168,7 @@ rm -rf "$WORKDIR/guest-shaders" && mkdir -p "$WORKDIR/guest-shaders"
 SHADER_SRC="$WORKDIR/guest-shaders"
 [[ -z "$(ls -A "$SHADER_SRC" 2>/dev/null)" ]] && SHADER_SRC="$WORKDIR/shaders"
 SHADER_SPEC="${SHADER_VALIDATOR:-${MALI_CORE:-none}}"
-SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$SHADER_SRC" "$SHADER_SPEC" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
+SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$SHADER_SRC" "$SHADER_SPEC" "${SHADER_MAX_FRAG_CYCLES:-0}" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
 
 base64 -w0 "$WORKDIR/01_boot.png" > "$WORKDIR/f1.b64" 2>/dev/null || : > "$WORKDIR/f1.b64"
 base64 -w0 "$WORKDIR/02_ingame.png" > "$WORKDIR/f2.b64" 2>/dev/null || : > "$WORKDIR/f2.b64"
