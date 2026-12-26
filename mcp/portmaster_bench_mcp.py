@@ -170,8 +170,11 @@ def call_list_profiles() -> dict:
 
 
 def call_lint_port(args: dict) -> dict:
-    max_glibc = str(args.get("max_glibc") or "2.36")
-    report = lint_port_dir(args["source_path"], max_glibc=max_glibc)
+    profile = args.get("profile")
+    if profile:
+        profile = validate_profile(profile)
+    max_glibc = args.get("max_glibc")
+    report = lint_port_dir(args["source_path"], max_glibc=str(max_glibc) if max_glibc else None, profile=profile)
     return {"content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}], "isError": False}
 
 
@@ -417,10 +420,13 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "source_path": {"type": "string", "description": "Local directory of the unpacked port."},
+                "profile": {
+                    "type": "string",
+                    "description": "Optional target handheld profile ID (e.g. 'r36s-archr', 'rgvitapro-rocknix', 'a133p-crossmix') to auto-select MAX_GLIBC_VER from profile.env.",
+                },
                 "max_glibc": {
                     "type": "string",
-                    "default": "2.36",
-                    "description": "Optional GLIBC version ceiling to warn against for older CFW compatibility (e.g. '2.36' or '2.38').",
+                    "description": "Optional explicit GLIBC version ceiling overriding profile MAX_GLIBC_VER (default '2.36' when neither profile nor max_glibc is set).",
                 },
             },
             "required": ["source_path"],

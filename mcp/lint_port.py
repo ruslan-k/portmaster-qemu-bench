@@ -57,10 +57,40 @@ def _fmt_ver(ver: tuple[int, ...] | None) -> str | None:
     return ".".join(str(x) for x in ver) if ver else None
 
 
-def lint_port_dir(root_path: str, max_glibc: str = "2.36") -> dict:
+def resolve_profile_max_glibc(profile: str | None) -> str | None:
+    """Resolve MAX_GLIBC_VER from profiles/<profile>/profile.env or profiles/templates/<profile>.env."""
+    if not profile or not re.match(r"^[a-zA-Z0-9._-]+$", profile):
+        return None
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [
+        repo_root / "profiles" / profile / "profile.env",
+        repo_root / "profiles" / "templates" / f"{profile}.env",
+    ]
+    # Also scan templates by PROFILE_ID in case filename differs (e.g. tsp-crossmix in a133p-crossmix.env)
+    tpl_dir = repo_root / "profiles" / "templates"
+    if tpl_dir.is_dir():
+        for f in sorted(tpl_dir.glob("*.env")):
+            if f not in candidates:
+                candidates.append(f)
+    for idx, pfile in enumerate(candidates):
+        if not pfile.is_file():
+            continue
+        txt = pfile.read_text(encoding="utf-8", errors="replace")
+        if idx >= 2:
+            m_id = re.search(r'^PROFILE_ID="([^"]+)"', txt, re.MULTILINE)
+            if not m_id or m_id.group(1) != profile:
+                continue
+        m = re.search(r'^MAX_GLIBC_VER="([^"]+)"', txt, re.MULTILINE)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | None = None) -> dict:
     root = Path(root_path).expanduser().resolve()
     errors, warnings = [], []
-    max_glibc_limit = _parse_ver_tuple(max_glibc) if max_glibc else None
+    resolved_glibc = max_glibc or resolve_profile_max_glibc(profile) or "2.36"
+    max_glibc_limit = _parse_ver_tuple(resolved_glibc) if resolved_glibc else None
 
     if not root.is_dir():
         return {"ok": False, "errors": [f"Not a directory: {root}"], "warnings": []}
@@ -133,7 +163,7 @@ def lint_port_dir(root_path: str, max_glibc: str = "2.36") -> dict:
                         highest_glibc = bin_glibc
                     if max_glibc_limit and bin_glibc > max_glibc_limit:
                         warnings.append(
-                            f"{rel}: requires GLIBC_{_fmt_ver(bin_glibc)} (> {max_glibc}; may fail on older CFWs)"
+                            f"{rel}: requires GLIBC_{_fmt_ver(bin_glibc)} (> {resolved_glibc}; may fail on older CFWs)"
                         )
                 if bin_glibcxx and (highest_glibcxx is None or bin_glibcxx > highest_glibcxx):
                     highest_glibcxx = bin_glibcxx
@@ -220,6 +250,8 @@ def lint_port_dir(root_path: str, max_glibc: str = "2.36") -> dict:
 
     return {
         "ok": len(errors) == 0,
+        "target_profile": profile,
+        "max_glibc_limit": resolved_glibc,
         "launchers": [s.name for s in sh_files],
         "elf_binaries_checked": elf_checked,
         "max_glibc_required": _fmt_ver(highest_glibc),
@@ -231,7 +263,11 @@ def lint_port_dir(root_path: str, max_glibc: str = "2.36") -> dict:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print(json.dumps({"ok": False, "errors": ["Usage: lint_port.py <port_dir> [max_glibc]"]}))
+        print(json.dumps({"ok": False, "errors": ["Usage: lint_port.py <port_dir> [max_glibc_or_profile]"]}))
         sys.exit(1)
-    max_g = sys.argv[2] if len(sys.argv) >= 3 else "2.36"
-    print(json.dumps(lint_port_dir(sys.argv[1], max_glibc=max_g), ensure_ascii=False, indent=2))
+    arg2 = sys.argv[2] if len(sys.argv) >= 3 else None
+    if arg2 and re.match(r"^\d+\.\d+", arg2):
+        res = lint_port_dir(sys.argv[1], max_glibc=arg2)
+    else:
+        res = lint_port_dir(sys.argv[1], profile=arg2)
+    print(json.dumps(res, ensure_ascii=False, indent=2))

@@ -87,6 +87,38 @@ def analyze_wav_live(path: str, tail_sec: float = 3.0) -> dict:
     }
 
 
+def parse_gallium_hud_fps(raw_text: str, tail_n: int = 0) -> dict | None:
+    """Parse numeric FPS samples from Mesa GALLIUM_HUD_DUMP_DIR (`GALLIUM_HUD_VISIBLE=false GALLIUM_HUD=fps`)."""
+    vals: list[float] = []
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
+        if not m:
+            continue
+        try:
+            v = float(m.group(0))
+        except ValueError:
+            continue
+        if 0.1 <= v <= 1000.0:
+            vals.append(v)
+    if tail_n > 0 and len(vals) > tail_n:
+        vals = vals[-tail_n:]
+    if not vals:
+        return None
+    svals = sorted(vals)
+    p1_idx = max(0, min(len(svals) - 1, int(len(svals) * 0.01)))
+    return {
+        "samples": len(vals),
+        "avg": round(sum(vals) / len(vals), 1),
+        "min": round(svals[0], 1),
+        "p1_low": round(svals[p1_idx], 1),
+        "max": round(svals[-1], 1),
+        "last": round(vals[-1], 1),
+    }
+
+
 def analyze_frames(
     img_a_path: str,
     img_b_path: str | None = None,
@@ -786,3 +818,8 @@ if __name__ == "__main__":
         print(json.dumps(encode_frame(sys.argv[2], sys.argv[3], mw, q)))
     elif mode == "make_strip":
         print(json.dumps(make_strip(sys.argv[2], sys.argv[3:])))
+    elif mode == "hud_fps":
+        src = sys.argv[2] if len(sys.argv) > 2 else "-"
+        tail_n = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+        raw = sys.stdin.read() if src == "-" else (Path(src).read_text(encoding="utf-8", errors="replace") if os.path.exists(src) else "")
+        print(json.dumps(parse_gallium_hud_fps(raw, tail_n)))

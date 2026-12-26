@@ -83,9 +83,11 @@ See **[`docs/ADDING_DEVICES.md`](docs/ADDING_DEVICES.md)** for a complete guide 
   - Patches `capacity-dmips-mhz` (`485` for `cpu@0..3`, `1024` for `cpu@4..7`) into `virt-device.dtb` so guest Linux EAS scheduling mirrors real RK3576 / SM8250 silicon.
   - `host/pin-biglittle.sh` queries QMP `query-cpus-fast` to pin big-cluster vCPUs **1:1 onto exclusive physical host cores** (first SMT thread only, no quota) while placing each little-cluster vCPU into its own rootless **threaded cgroup v2 (`little-<n>/cpu.max`)** — exposing real `taskset -c 0` bugs while lifting big-cluster TCG to **53–64 FPS** on Nine Sols.
   - Auto-enables 2 MiB `memfd` HugePages (`QEMU_USE_HUGEPAGES=1`, run `sudo host/tune-host-zen4.sh`), `tb-size=2048`, optional Vulkan Venus (`blob=true,venus=true`), and optional Radeon DPM fillrate capping (`HOST_GPU_DPM="low"` / `PM_GPU_DPM=low`).
-- **Profile-Aware Shader & 1080p Fillrate Audits (`host/analyze-media.py`):**
-  - Live WAV PCM RMS dBFS & peak detection directly from QEMU HDA audio.
+- **Profile-Aware Shader, Audio XRUN & Zero-Overlay FPS Audits (`host/analyze-media.py`):**
+  - Live WAV PCM RMS dBFS, peak detection, and **ALSA XRUN audio dropout detector** (`dropout_events`, `dropout_total_ms`, `audio_underrun_warning` for 2–25 ms zero-gaps inside active audio) directly from QEMU HDA audio.
+  - **Zero-overlay headless Mesa FPS telemetry (`GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD=fps`)**: collects exact guest GLES frame rates (`avg`, `min`, `p1_low`, `max`, `last`, `samples`) into `fps_hud` / `fps_summary` without drawing any HUD bars on screenshots.
   - Native-resolution active bounding-box & 300 ms motion checks (`compact` 960px JPEG previews for LLM speed, lossless native frames for `analyze-media.py`).
+  - Honest microSD I/O testing (`sync && echo 3 > /proc/sys/vm/drop_caches` after `tar` / checkpoint unpack) and refcount-safe `PM_GPU_DPM=low` cleanup across `close`, lease-timeout watchdog, and systemd `ExecStopPost` (with `0664 video` permissions configured in `host/tune-host-zen4.sh`).
   - Profile-driven `SHADER_VALIDATOR`: Arm `malioc:Mali-G31` / `malioc:Mali-G52` (`--format json` with `fillrate_bottleneck_1080p_risk` when fragment shaders exceed `SHADER_MAX_FRAG_CYCLES`, e.g. 18 cycles on Mali-G52 1080p60, plus `stack_spilling_shaders`), strict `glslang:es` (PowerVR GE8300), `glslang` (Adreno), or `none`.
   - Profile-driven `EXIT_HOTKEY` (`SELECT START` or `GUIDE START`) exit verification + BusyBox-safe teardown audit (zero orphan processes, leftover `.squashfs` mounts, or `$HOME` save leaks).
 
@@ -162,22 +164,22 @@ Add `mcp/portmaster_bench_mcp.py` to your MCP config (e.g. `~/.gemini/config/mcp
 }
 ```
 
-## MCP Tools Reference (v4.0.0)
+## MCP Tools Reference (v4.3.0)
 
 | Tool | Description |
 |---|---|
-| `pm_list_profiles` | List all configured device/CFW profiles (`rgvitapro-rocknix`, `r36s-archr`, custom), specs, `SHADER_VALIDATOR`, `EXIT_HOTKEY`, warm slot counts, cached `port_disk` images, and saved checkpoints |
-| `pm_lint_port` | Local pre-flight PortMaster static linter (CRLF, symlinks, `shellcheck -S error`, `control.txt`/`pm_finish`, ELF arch/SONAME, `port.json`, `gameinfo.xml`, screenshot, 90 MB limit) |
+| `pm_list_profiles` | List all configured device/CFW profiles (`rgvitapro-rocknix`, `r36s-archr`, custom), specs, `MAX_GLIBC_VER`, `SHADER_VALIDATOR`, `EXIT_HOTKEY`, warm slot counts, cached `port_disk` images, and saved checkpoints |
+| `pm_lint_port` | Local pre-flight PortMaster static linter (CRLF, symlinks, exFAT↔ext4 case collisions, `shellcheck -S error`, `control.txt`/`pm_finish`, ELF arch/SONAME/`GLIBC` ceiling via `profile` or `max_glibc`, `port.json` `attr.runtime` cross-check, `gameinfo.xml`, screenshot, 90 MB limit) |
 | `pm_pool_status` | Show warm READY slots per profile, active session IDs, and free `/dev/shm` |
-| `pm_session_start` | Claim a warm VM slot (`profile: "rgvitapro-rocknix"`, `"r36s-archr"`, etc.), deploy via tar archive OR 0.1s CoW `port_disk`, optionally pre-inject `checkpoint` & `env` overrides (`{"UA_FPS":"1"}`) and set `freeze_on_think: true` |
+| `pm_session_start` | Claim a warm VM slot (`profile: "rgvitapro-rocknix"`, `"r36s-archr"`, etc.), deploy via tar archive (with `drop_caches`) OR 0.1s CoW `port_disk`, optionally pre-inject `checkpoint` & `env` overrides (`{"UA_FPS":"1"}`) and set `freeze_on_think: true` |
 | `pm_session_step` | Execute sequential OR millisecond `@<ms>` simultaneous timeline macros over direct `<1ms` `virtio-serial` + `vnc.sock` capture, with optional Bullet-Time `freeze_on_think: true` (QMP `stop`/`cont`) and 100% zero-SSH `telemetry: "fast"` mode |
 | `pm_session_checkpoint` | `save` / `load` / `list` / `delete` checkpoints: tries instant QMP VM RAM `savevm`/`loadvm` first, falling back seamlessly on VirGL to persistent `disk_state` checkpoints (exFAT saves + `ua_progcache` shader cache + configs) |
 | `pm_session_patch` | Upload a small changed-file overlay (`.sh`, shaders, `.dll`, `port.env`) into a running session in `< 0.5s` without re-uploading multi-GB assets |
 | `pm_session_exec` | Run a fast diagnostic shell command inside a live guest VM (auto-resumes & re-pauses if VM is in Bullet-Time freeze) |
-| `pm_session_inspect` | Read-only inspection: `ps`, `maps`, `psi`, `log`, `audio` (ALSA + live WAV RMS), `video` (bbox + 300 ms motion), `saves` (exFAT writes + `$HOME` leaks), `input` (`gptokeyb` + `/dev/input/event*` holders) |
+| `pm_session_inspect` | Read-only inspection: `ps`, `maps`, `psi`, `log`, `audio` (ALSA + live WAV RMS + `dropout_events` XRUN detector), `video` (bbox + 300 ms motion + headless Mesa `fps_hud`), `saves` (exFAT writes + `$HOME` leaks), `input` (`gptokeyb` + `/dev/input/event*` holders) |
 | `pm_session_relaunch` | Exit via the profile's `EXIT_HOTKEY`, audit teardown, and relaunch inside the **same** VM & exFAT disk (preserving hot-patches, `env`, and saves) |
-| `pm_session_close` | Final audio check, `EXIT_HOTKEY` exit test, BusyBox-safe teardown audit, guest GLES shader validation (`SHADER_VALIDATOR`), and slot teardown/replenishment |
-| `pm_test_port` | One-shot batch run returning 3 PNG frames (boot, in-game, post-exit), audio RMS, memory/OOM stats, and shader diagnostics |
+| `pm_session_close` | Final audio/XRUN check, headless `fps_summary` (`avg`/`min`/`p1_low`), `EXIT_HOTKEY` exit test, BusyBox-safe teardown audit, guest GLES shader validation (`SHADER_VALIDATOR`), refcount-safe DPM restore, and slot teardown/replenishment |
+| `pm_test_port` | One-shot batch run returning 3 PNG frames (boot, in-game, post-exit), headless `fps_summary`, audio RMS + XRUN dropouts, memory/OOM stats, and shader diagnostics |
 
 ## Multi-GB + Bullet-Time Playtest Workflow (Verified on 8 GB Nine Sols)
 
@@ -201,17 +203,20 @@ Add `mcp/portmaster_bench_mcp.py` to your MCP config (e.g. `~/.gemini/config/mcp
 
 ## Recommended 5-Step Agent Verification Loop
 
-1. **Static Filter (`pm_lint_port`)** — Catch CRLF, symlinks, shellcheck errors, missing `pm_finish`, or wrong ELF arch before booting a VM.
+A ready-to-install Antigravity agent skill playbook is included in **[`docs/AGENT_SKILL.md`](docs/AGENT_SKILL.md)**.
+
+1. **Static Filter (`pm_lint_port`)** — Pass `profile` to check `MAX_GLIBC_VER`, exFAT/ext4 case collisions, `attr.runtime`, CRLF, symlinks, shellcheck errors, missing `pm_finish`, or wrong ELF arch before booting a VM.
 2. **Cold Boot (`pm_session_start`)** — Pick `profile` (`rgvitapro-rocknix`, `r36s-archr`, etc.), verify `port_running == true`, `oom_kills == 0`, and visual boot frame.
-3. **Render, Audio & Input (`pm_session_inspect` + `pm_session_step`)** — Check `video` (`resolution_ok == true`, `viewport_warning == null`), `audio` (`has_audible_signal == true`), `input`, and navigate into gameplay via gamepad or mouse.
+3. **Render, Audio & Input (`pm_session_inspect` + `pm_session_step`)** — Check `video` (`resolution_ok == true`, `viewport_warning == null`, headless `fps_hud`), `audio` (`has_audible_signal == true`, `audio_underrun_warning == false`), `input`, and navigate into gameplay in Zero-SSH `telemetry: "fast"` mode.
 4. **Saves & Idempotency (`pm_session_inspect saves` → `pm_session_relaunch`)** — Confirm saves land on exFAT (zero `$HOME` leaks) and persist across relaunch.
-5. **Teardown & Shaders (`pm_session_close`)** — Confirm `hotkey_exit_ok == true`, empty `orphan_processes`/`leftover_squashfs`, and `shader_errors == 0`.
+5. **Teardown, FPS & Shaders (`pm_session_close`)** — Confirm `hotkey_exit_ok == true`, empty `orphan_processes`/`leftover_squashfs`, `shader_errors == 0`, `audio_underrun_warning == false`, and healthy `fps_summary`.
 
 ## Running Local Checks & Unit Tests
 
 ```bash
 shellcheck -S error host/*.sh profiles/*/build-image.sh
 gcc -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad
+aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad-arm64
 python3 -m unittest discover -s tests -v   # or: pytest -v tests/
 ```
 

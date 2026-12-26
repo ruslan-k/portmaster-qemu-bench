@@ -167,6 +167,18 @@ class TestLintPort(unittest.TestCase):
         self.assertEqual(g, (2, 38))
         self.assertEqual(gx, (3, 4, 30))
 
+    def test_resolve_profile_max_glibc(self):
+        self.assertEqual(lint_port.resolve_profile_max_glibc("r36s-archr"), "2.40")
+        self.assertEqual(lint_port.resolve_profile_max_glibc("rgvitapro-rocknix"), "2.38")
+        self.assertEqual(lint_port.resolve_profile_max_glibc("a133p-crossmix"), "2.33")
+        self.assertEqual(lint_port.resolve_profile_max_glibc("tsp-crossmix"), "2.33")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_valid_port(root)
+            res = lint_port.lint_port_dir(str(root), profile="r36s-archr")
+            self.assertEqual(res["target_profile"], "r36s-archr")
+            self.assertEqual(res["max_glibc_limit"], "2.40")
+
 
 class TestAnalyzeMedia(unittest.TestCase):
     def _write_wav(self, path: Path, freq_hz: float, amp: float, duration_s: float = 1.0) -> None:
@@ -310,6 +322,17 @@ class TestAnalyzeMedia(unittest.TestCase):
         self.assertFalse(light["fillrate_risk"])
         self.assertFalse(light["has_stack_spilling"])
 
+    def test_parse_gallium_hud_fps(self):
+        raw = "0.0\n59.8\n60.1\n58.4\n45.2\n60.0\n59.9\n"
+        res = analyze_media.parse_gallium_hud_fps(raw)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["samples"], 6)
+        self.assertEqual(res["min"], 45.2)
+        self.assertEqual(res["p1_low"], 45.2)
+        self.assertEqual(res["last"], 59.9)
+        self.assertGreater(res["avg"], 55.0)
+        self.assertIsNone(analyze_media.parse_gallium_hud_fps("0.0\n\n"))
+
 
 class TestProfilesConsistency(unittest.TestCase):
     def test_all_profiles_have_required_fields_and_unique_ssh_ports(self):
@@ -321,7 +344,7 @@ class TestProfilesConsistency(unittest.TestCase):
         ports = {}
         for f in env_files:
             txt = f.read_text()
-            for key in ("PROFILE_ID", "QEMU_CPU", "QEMU_SMP", "QEMU_RAM_MB", "SHADER_VALIDATOR", "EXIT_HOTKEY", "SSH_PORT_BASE"):
+            for key in ("PROFILE_ID", "MAX_GLIBC_VER", "QEMU_CPU", "QEMU_SMP", "QEMU_RAM_MB", "SHADER_VALIDATOR", "EXIT_HOTKEY", "SSH_PORT_BASE"):
                 self.assertRegex(txt, re.compile(rf"^{key}=", re.MULTILINE), f"{f.name} missing {key}")
             m = re.search(r'^SSH_PORT_BASE="(\d+)"', txt, re.MULTILINE)
             self.assertIsNotNone(m, f"{f.name} invalid SSH_PORT_BASE")

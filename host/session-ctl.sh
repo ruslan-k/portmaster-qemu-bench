@@ -206,11 +206,16 @@ if [[ "$GUEST_USER" == "root" ]]; then
   export HOME="$GUEST_HOME"
   export XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"
   [[ -n "${WAYLAND_SOCK:-}" ]] && export WAYLAND_DISPLAY="$WAYLAND_SOCK"
+  command -v pw-metadata >/dev/null 2>&1 && pw-metadata -n settings 0 clock.force-quantum 2048 >/dev/null 2>&1 || true
   export MESA_GLES_VERSION_OVERRIDE=3.1
   export LIBGL_DRIVERS_PATH=/usr/lib/dri
   export GBM_BACKENDS_PATH=/usr/lib/gbm
-  rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders
+  rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud
   export MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders
+  export GALLIUM_HUD_VISIBLE=false
+  export GALLIUM_HUD_DUMP_DIR=/tmp/port-hud
+  export GALLIUM_HUD_PERIOD=0.5
+  export GALLIUM_HUD=fps
   if [[ -s /tmp/port.env_override ]]; then
     # shellcheck disable=SC1091
     source /tmp/port.env_override
@@ -221,7 +226,7 @@ if [[ "$GUEST_USER" == "root" ]]; then
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps; rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -315,14 +320,24 @@ if [[ -n "$ext_log" && -f "$ext_log" ]]; then
   fi
 fi
 
+hud_raw=""
+for hf in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do
+  if [[ -s "$hf" ]]; then
+    hud_raw=$(tail -n 20 "$hf" 2>/dev/null || true)
+    break
+  fi
+done
+hud_b64=$(printf '%s' "$hud_raw" | base64 -w0)
 delta=$(printf '%s' "$delta_raw" | base64 -w0)
-printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","delta_b64":"%s"}' \
-  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$delta"
+printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","delta_b64":"%s","hud_b64":"%s"}' \
+  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$delta" "$hud_b64"
 EOF
 )
 
-  local delta_txt audio_json
+  local delta_txt audio_json fps_json
   delta_txt=$(echo "$guest_raw" | jq -r '.delta_b64' | base64 -d 2>/dev/null || true)
+  fps_json=$(echo "$guest_raw" | jq -r '.hud_b64 // ""' | base64 -d 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 20 2>/dev/null || echo 'null')
+  [[ -n "$fps_json" ]] || fps_json="null"
   encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$frame_mode"
   audio_json=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
 
@@ -336,7 +351,8 @@ EOF
     --arg fmime "$FRAME_MIME" \
     --rawfile frame "$WORKDIR/frame.b64" \
     --argjson audio "$audio_json" \
-    'del(.delta_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
+    --argjson fps "$fps_json" \
+    'del(.delta_b64, .hud_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
 }
 
 case "$CMD" in
@@ -357,8 +373,9 @@ case "$CMD" in
         --arg res "${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}" \
         --arg sval "${SHADER_VALIDATOR:-${MALI_CORE:-none}}" \
         --arg ehk "${EXIT_HOTKEY:-SELECT START}" \
+        --arg mglibc "${MAX_GLIBC_VER:-2.36}" \
         --argjson img "$has_img" --argjson ready "$ready" \
-        '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,shader_validator:$sval,exit_hotkey:$ehk,golden_images_ready:$img,warm_ready_slots:$ready}')")
+        '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,max_glibc:$mglibc,shader_validator:$sval,exit_hotkey:$ehk,golden_images_ready:$img,warm_ready_slots:$ready}')")
     done
     disks=$(ls "$BENCH_DIR"/port-disks/*.qcow2 2>/dev/null | xargs -r -n1 basename | sed 's/\.qcow2$//' | jq -R . | jq -s . || echo '[]')
     ckpts=$(find "$BENCH_DIR/checkpoints" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | sed "s|^$BENCH_DIR/checkpoints/||; s|\.tar\.gz$||" | sort | jq -R . | jq -s . || echo '[]')
@@ -849,12 +866,14 @@ EOF
       qmp_shot "$WORKDIR" "$WORKDIR/frame_a.png"
       sleep 0.3
       qmp_shot "$WORKDIR" "$WORKDIR/frame_b.png"
+      FPS_HUD_JSON=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 30 2>/dev/null || echo 'null')
+      [[ -n "$FPS_HUD_JSON" ]] || FPS_HUD_JSON="null"
       (( WAS_PAUSED == 1 )) && vm_pause
       cp -f "$WORKDIR/frame_b.png" "$WORKDIR/frame.png"
       VID_JSON=$("$BENCH_DIR/analyze-media.py" video "$WORKDIR/frame_a.png" "$WORKDIR/frame_b.png" "$DISPLAY_WIDTH" "$DISPLAY_HEIGHT")
       encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "compact"
-      jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson video "$VID_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
-        '{session_id: $sid, profile: $prof, inspect_kind: "video", video_analysis: $video, frame_mime: $fmime, frame_b64: $frame}'
+      jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson video "$VID_JSON" --argjson fps "$FPS_HUD_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+        '{session_id: $sid, profile: $prof, inspect_kind: "video", video_analysis: $video, fps_hud: $fps, frame_mime: $fmime, frame_b64: $frame}'
       exit 0
     fi
 
@@ -933,6 +952,8 @@ EOF
     vm_resume
 
     AUDIO_FINAL=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 4.0 2>/dev/null || echo '{}')
+    FPS_FINAL=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 0 2>/dev/null || echo 'null')
+    [[ -n "$FPS_FINAL" ]] || FPS_FINAL="null"
 
     vpad_send_quick "reset"
     HOTKEY_OK=false
@@ -960,6 +981,7 @@ EOF
       --argjson exit_ok "$HOTKEY_OK" \
       --argjson shaders "$SHADER_JSON" \
       --argjson audio "$AUDIO_FINAL" \
+      --argjson fps "$FPS_FINAL" \
       --argjson teardown "$TEARDOWN_JSON" \
       --arg fmime "$FRAME_MIME" \
       --rawfile frame "$WORKDIR/frame.b64" \
@@ -969,6 +991,7 @@ EOF
         closed: true,
         hotkey_exit_ok: $exit_ok,
         teardown_audit: $teardown,
+        fps_summary: $fps,
         audio_summary: $audio,
         shader_validation: $shaders,
         shader_errors: ($shaders.shader_errors // 0),

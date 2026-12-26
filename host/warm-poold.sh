@@ -66,6 +66,7 @@ while true; do
         fi
         ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" root@127.0.0.1 "
           ${PREP_CMD:-true}
+          XDG_RUNTIME_DIR='${GUEST_XDG_RUNTIME_DIR}' pw-metadata -n settings 0 clock.force-quantum 2048 >/dev/null 2>&1 || true
           mkdir -p '${GUEST_PORTS_DIR}'
         " || true
         rm -f "$WORKDIR"/shaders/*

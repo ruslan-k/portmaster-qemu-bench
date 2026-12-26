@@ -53,8 +53,48 @@ rm -f "$WORKDIR/READY"
 SSH_PORT=$((SSH_PORT_BASE + SLOT))
 SSH_CMD=(ssh "${SSH_BASE[@]}" -p "${SSH_PORT}" root@127.0.0.1)
 
+set_host_gpu_dpm() {
+  local level="${1:-}"
+  [[ -n "$level" ]] || return 0
+  for p in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+    if [[ -w "$p" ]]; then
+      echo "$level" > "$p" 2>/dev/null || true
+    fi
+  done
+}
+
+restore_host_gpu_dpm_if_unused() {
+  [[ -f "$WORKDIR/gpu_dpm.level" ]] || return 0
+  rm -f "$WORKDIR/gpu_dpm.level"
+  local f dir pid
+  for f in /dev/shm/pm-*-slot-*/gpu_dpm.level; do
+    [[ -f "$f" ]] || continue
+    dir=$(dirname "$f")
+    pid=$(cat "$dir/qemu.pid" 2>/dev/null || echo 0)
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  done
+  set_host_gpu_dpm "auto"
+}
+
+cleanup_slot_cgroup() {
+  local cg_cmd=(bash -c)
+  local user_cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
+  if [[ ! -w "$user_cg" ]] && command -v distrobox-host-exec >/dev/null 2>&1; then
+    cg_cmd=(distrobox-host-exec bash -c)
+  fi
+  "${cg_cmd[@]}" '
+    cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/pm-$1-slot-$2.slice"
+    rmdir "$cg"/little-* "$cg/little" "$cg" 2>/dev/null || true
+  ' _ "$PROFILE" "$SLOT" 2>/dev/null || true
+}
+
 cleanup() {
+  restore_host_gpu_dpm_if_unused
   [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+  sleep 0.15
+  cleanup_slot_cgroup
   rm -rf "$WORKDIR"
   exec 9>&- || true
 }
@@ -86,7 +126,13 @@ if (( WARM_HIT == 0 )); then
 fi
 
 rm -f "$WORKDIR"/shaders/*
-cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/') && sync && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"
+
+DPM_REQ="${PM_GPU_DPM:-${HOST_GPU_DPM:-}}"
+if [[ "$MODE" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
+  set_host_gpu_dpm "$DPM_REQ"
+  echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
+fi
 
 LAUNCH_Q=$(printf '%q' "$LAUNCH_SH")
 PORTS_Q=$(printf '%q' "$GUEST_PORTS_DIR")
@@ -116,14 +162,19 @@ chmod +x "${PORTS_DIR}/${LAUNCH_SH}" 2>/dev/null || true
 if [[ "$GUEST_USER" == "root" ]]; then
   export HOME="$GUEST_HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" MESA_GLES_VERSION_OVERRIDE=3.1 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKENDS_PATH=/usr/lib/gbm
   [[ -n "${WAYLAND_SOCK:-}" ]] && export WAYLAND_DISPLAY="$WAYLAND_SOCK"
-  rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders
+  command -v pw-metadata >/dev/null 2>&1 && pw-metadata -n settings 0 clock.force-quantum 2048 >/dev/null 2>&1 || true
+  rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud
   export MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders
+  export GALLIUM_HUD_VISIBLE=false
+  export GALLIUM_HUD_DUMP_DIR=/tmp/port-hud
+  export GALLIUM_HUD_PERIOD=0.5
+  export GALLIUM_HUD=fps
   cd "$PORTS_DIR"
   nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null & echo $! > /tmp/port.pid
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps; rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 
@@ -146,6 +197,8 @@ done
 qmp_shot "$WORKDIR/02_ingame.png"
 
 AUDIO_JSON=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 3.5 2>/dev/null || echo '{}')
+FPS_JSON=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 0 2>/dev/null || echo 'null')
+[[ -n "$FPS_JSON" ]] || FPS_JSON="null"
 GUEST_STATS=$("${SSH_CMD[@]}" "oom=\$(dmesg | grep -c 'Out of memory' || true); \
   mem_avail=\$(awk '/MemAvailable/ {print int(\$2/1024)}' /proc/meminfo); \
   zram_orig=\$(awk '{print int(\$1/1048576)}' /sys/block/zram0/mm_stat 2>/dev/null || echo 0); \
@@ -184,11 +237,13 @@ jq -n \
   --argjson exit_ok "$HOTKEY_OK" \
   --argjson guest "$GUEST_STATS" \
   --argjson audio "$AUDIO_JSON" \
+  --argjson fps "$FPS_JSON" \
   --argjson shaders "$SHADER_JSON" \
   --arg log_tail "$LOG_TAIL" \
   --rawfile f1 "$WORKDIR/f1.b64" --rawfile f2 "$WORKDIR/f2.b64" --rawfile f3 "$WORKDIR/f3.b64" \
   '{
     summary: ($guest + {profile: $prof, device: $dev, cfw: $cfw, mode: $mode, slot: $slot, warm_hit: ($warm == 1), hotkey_exit_ok: $exit_ok, shader_errors: ($shaders.shader_errors // 0)}),
+    fps_summary: $fps,
     audio_summary: $audio,
     shader_validation: $shaders,
     port_log_tail: $log_tail,
