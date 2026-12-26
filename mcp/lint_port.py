@@ -35,9 +35,32 @@ def read_png_jpeg_dims(p: Path):
     return None
 
 
-def lint_port_dir(root_path: str) -> dict:
+def parse_elf_symbol_versions(readelf_v_output: str) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None]:
+    """Return (max_glibc_tuple, max_glibcxx_tuple) from `readelf -V` output."""
+    glibc = [
+        tuple(int(x) for x in m.split("."))
+        for m in re.findall(r"Name:\s+GLIBC_(\d+\.\d+(?:\.\d+)?)", readelf_v_output)
+    ]
+    glibcxx = [
+        tuple(int(x) for x in m.split("."))
+        for m in re.findall(r"Name:\s+GLIBCXX_(\d+\.\d+(?:\.\d+)?)", readelf_v_output)
+    ]
+    return (max(glibc) if glibc else None, max(glibcxx) if glibcxx else None)
+
+
+def _parse_ver_tuple(ver: str) -> tuple[int, ...]:
+    parts = [int(p) for p in re.findall(r"\d+", ver)]
+    return tuple(parts) if parts else (2, 36)
+
+
+def _fmt_ver(ver: tuple[int, ...] | None) -> str | None:
+    return ".".join(str(x) for x in ver) if ver else None
+
+
+def lint_port_dir(root_path: str, max_glibc: str = "2.36") -> dict:
     root = Path(root_path).expanduser().resolve()
     errors, warnings = [], []
+    max_glibc_limit = _parse_ver_tuple(max_glibc) if max_glibc else None
 
     if not root.is_dir():
         return {"ok": False, "errors": [f"Not a directory: {root}"], "warnings": []}
@@ -60,6 +83,9 @@ def lint_port_dir(root_path: str) -> dict:
     text_exts = {".sh", ".gptk", ".ini", ".json", ".xml", ".txt", ".cfg"}
     has_licenses = False
     elf_checked = 0
+    seen_lower: dict[str, Path] = {}
+    highest_glibc: tuple[int, ...] | None = None
+    highest_glibcxx: tuple[int, ...] | None = None
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
@@ -68,6 +94,13 @@ def lint_port_dir(root_path: str) -> dict:
         for name in dirnames + filenames:
             full = dp / name
             rel = full.relative_to(root)
+            rel_lower = rel.as_posix().lower()
+            if rel_lower in seen_lower and seen_lower[rel_lower] != rel:
+                errors.append(
+                    f"Case-insensitive collision (breaks on exFAT vs ext4): '{seen_lower[rel_lower]}' vs '{rel}'"
+                )
+            else:
+                seen_lower[rel_lower] = rel
             if full.is_symlink():
                 errors.append(f"Symlink forbidden (breaks on exFAT/Batocera): {rel}")
                 continue
@@ -87,13 +120,23 @@ def lint_port_dir(root_path: str) -> dict:
                 magic = f.read(4)
             if magic == b"\x7fELF" and shutil.which("readelf"):
                 elf_checked += 1
-                hdr = subprocess.run(["readelf", "-h", "-d", str(full)], capture_output=True, text=True)
+                hdr = subprocess.run(["readelf", "-h", "-d", "-V", str(full)], capture_output=True, text=True)
                 if "X86-64" in hdr.stdout or "Intel 80386" in hdr.stdout:
                     errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel}")
                 if ".so" in name:
                     m = re.search(r"Library soname: \[([^\]]+)\]", hdr.stdout)
                     if m and m.group(1) != name:
                         warnings.append(f"Library filename '{name}' differs from SONAME '{m.group(1)}': {rel}")
+                bin_glibc, bin_glibcxx = parse_elf_symbol_versions(hdr.stdout)
+                if bin_glibc:
+                    if highest_glibc is None or bin_glibc > highest_glibc:
+                        highest_glibc = bin_glibc
+                    if max_glibc_limit and bin_glibc > max_glibc_limit:
+                        warnings.append(
+                            f"{rel}: requires GLIBC_{_fmt_ver(bin_glibc)} (> {max_glibc}; may fail on older CFWs)"
+                        )
+                if bin_glibcxx and (highest_glibcxx is None or bin_glibcxx > highest_glibcxx):
+                    highest_glibcxx = bin_glibcxx
 
     if not has_licenses:
         warnings.append("Missing or empty licenses/ directory inside port folder")
@@ -129,6 +172,25 @@ def lint_port_dir(root_path: str) -> dict:
             for key in ("version", "items", "attr"):
                 if key not in pdata:
                     errors.append(f"port.json missing '{key}'")
+            runtimes = pdata.get("attr", {}).get("runtime")
+            if isinstance(runtimes, str):
+                runtimes = [runtimes] if runtimes.strip() else []
+            elif not isinstance(runtimes, list):
+                runtimes = []
+            for rt in runtimes:
+                if not isinstance(rt, str) or not rt.strip():
+                    continue
+                rt_name = rt.strip()
+                rt_stem = Path(rt_name).stem
+                rt_prefix = re.split(r"[-_]\d", rt_stem, maxsplit=1)[0]
+                if rt_name not in combined_sh_text and rt_stem not in combined_sh_text and rt_prefix not in combined_sh_text:
+                    warnings.append(
+                        f"port.json attr.runtime declares '{rt_name}', but no launch .sh references or mounts it"
+                    )
+                elif rt_name.endswith(".squashfs") and "libs/" not in combined_sh_text:
+                    warnings.append(
+                        f"port.json attr.runtime declares squashfs '{rt_name}', but launch .sh does not reference '$controlfolder/libs/'"
+                    )
         except Exception as exc:
             errors.append(f"Invalid JSON in port.json: {exc}")
 
@@ -160,6 +222,8 @@ def lint_port_dir(root_path: str) -> dict:
         "ok": len(errors) == 0,
         "launchers": [s.name for s in sh_files],
         "elf_binaries_checked": elf_checked,
+        "max_glibc_required": _fmt_ver(highest_glibc),
+        "max_glibcxx_required": _fmt_ver(highest_glibcxx),
         "errors": errors,
         "warnings": warnings,
     }
@@ -167,6 +231,7 @@ def lint_port_dir(root_path: str) -> dict:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print(json.dumps({"ok": False, "errors": ["Usage: lint_port.py <port_dir>"]}))
+        print(json.dumps({"ok": False, "errors": ["Usage: lint_port.py <port_dir> [max_glibc]"]}))
         sys.exit(1)
-    print(json.dumps(lint_port_dir(sys.argv[1]), ensure_ascii=False, indent=2))
+    max_g = sys.argv[2] if len(sys.argv) >= 3 else "2.36"
+    print(json.dumps(lint_port_dir(sys.argv[1], max_glibc=max_g), ensure_ascii=False, indent=2))

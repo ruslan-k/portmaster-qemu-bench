@@ -43,6 +43,22 @@ set_host_gpu_dpm() {
   done
 }
 
+restore_host_gpu_dpm_if_unused() {
+  local cur_workdir="${1:-$WORKDIR}"
+  [[ -f "$cur_workdir/gpu_dpm.level" ]] || return 0
+  rm -f "$cur_workdir/gpu_dpm.level"
+  local f dir pid
+  for f in /dev/shm/pm-*-slot-*/gpu_dpm.level; do
+    [[ -f "$f" ]] || continue
+    dir=$(dirname "$f")
+    pid=$(cat "$dir/qemu.pid" 2>/dev/null || echo 0)
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  done
+  set_host_gpu_dpm "auto"
+}
+
 cleanup_slot_cgroup() {
   local cg_cmd=(bash -c)
   local user_cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
@@ -447,7 +463,9 @@ case "$CMD" in
         (( now - last > LEASE_TTL )) && break
         sleep 5
       done
+      restore_host_gpu_dpm_if_unused "$WORKDIR"
       [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+      cleanup_slot_cgroup
       rm -rf "$WORKDIR"
     ) &
     echo $! > "$WORKDIR/lease.pid"
@@ -471,7 +489,7 @@ case "$CMD" in
         mount -t exfat -o umask=000 /dev/sda /storage/roms
       "
     else
-      cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+      cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/') && sync && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"
     fi
 
     # Optional persistent disk_state checkpoint pre-load (saves + ua_progcache + configs)
@@ -482,7 +500,7 @@ case "$CMD" in
         echo "Checkpoint not found: $CKPT_TAR" >&2
         exit 1
       fi
-      cat "$CKPT_TAR" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+      cat "$CKPT_TAR" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/') && sync && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"
       CHECKPOINT_LOADED="$CHECKPOINT_ARG"
     fi
 
@@ -958,7 +976,7 @@ EOF
         frame_b64: $frame
       }')
 
-    [[ -f "$WORKDIR/gpu_dpm.level" ]] && set_host_gpu_dpm "auto"
+    restore_host_gpu_dpm_if_unused "$WORKDIR"
     rm -f "$WORKDIR/lease.heartbeat"
     [[ -f "$WORKDIR/lease.pid" ]] && kill "$(cat "$WORKDIR/lease.pid")" 2>/dev/null || true
     [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true

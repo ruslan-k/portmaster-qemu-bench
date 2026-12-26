@@ -45,6 +45,33 @@ def analyze_wav_live(path: str, tail_sec: float = 3.0) -> dict:
     rms = math.sqrt(mean_sq) / 32768.0
     rms_dbfs = round(20.0 * math.log10(rms), 2) if rms > 1e-9 else -120.0
 
+    # Detect ALSA XRUN / audio dropouts: short near-zero gaps (2..25 ms) flanked by active audio (> -42 dBFS)
+    ch = max(1, channels)
+    ms_samples = max(ch, (max(8000, sample_rate) // 1000) * ch)
+    ms_peaks: list[int] = []
+    for i in range(0, count - ms_samples + 1, ms_samples):
+        seg = samples[i : i + ms_samples]
+        ms_peaks.append(max(abs(min(seg)), abs(max(seg))))
+
+    dropout_events = 0
+    dropout_total_ms = 0
+    idx = 0
+    n_ms = len(ms_peaks)
+    while idx < n_ms:
+        if ms_peaks[idx] <= 4:
+            start = idx
+            while idx < n_ms and ms_peaks[idx] <= 4:
+                idx += 1
+            gap_ms = idx - start
+            if 2 <= gap_ms <= 25:
+                pre_active = any(p >= 256 for p in ms_peaks[max(0, start - 5) : start])
+                post_active = any(p >= 256 for p in ms_peaks[idx : min(n_ms, idx + 5)])
+                if pre_active and post_active:
+                    dropout_events += 1
+                    dropout_total_ms += gap_ms
+        else:
+            idx += 1
+
     return {
         "wav_exists": True,
         "sample_rate": sample_rate,
@@ -54,6 +81,9 @@ def analyze_wav_live(path: str, tail_sec: float = 3.0) -> dict:
         "tail_peak_norm": round(peak / 32768.0, 4),
         "nonzero_sample_ratio": round(nonzero / count, 4),
         "has_audible_signal": rms_dbfs > -58.0 and (nonzero / count) > 0.01,
+        "dropout_events": dropout_events,
+        "dropout_total_ms": dropout_total_ms,
+        "audio_underrun_warning": dropout_events >= 2,
     }
 
 

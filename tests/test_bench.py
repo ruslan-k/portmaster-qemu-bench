@@ -123,6 +123,50 @@ class TestLintPort(unittest.TestCase):
             self.assertIn("Symlink", joined)
             self.assertIn("pm_finish", joined)
 
+    def test_detects_case_collision_and_runtime_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_valid_port(root)
+            (root / "mygame" / "Assets").mkdir()
+            (root / "mygame" / "assets").mkdir()
+            (root / "mygame" / "Assets" / "Shader.frag").write_text("a\n")
+            (root / "mygame" / "assets" / "shader.frag").write_text("b\n")
+            (root / "mygame" / "port.json").write_text(json.dumps({
+                "version": 3,
+                "items": ["My Game.sh", "mygame"],
+                "attr": {"title": "My Game", "runtime": ["weston_pkg_0.2.squashfs", "dotnet-8.0.12.squashfs"]},
+            }))
+            res = lint_port.lint_port_dir(str(root))
+            self.assertFalse(res["ok"])
+            self.assertIn("Case-insensitive collision", "\n".join(res["errors"]))
+            warns = "\n".join(res["warnings"])
+            self.assertIn("weston_pkg_0.2.squashfs", warns)
+            self.assertIn("dotnet-8.0.12.squashfs", warns)
+
+            # Adding runtime mount references clears runtime warnings
+            (root / "My Game.sh").write_text(
+                "#!/bin/bash\n"
+                "source /opt/inttools/control.txt\n"
+                "get_controls\n"
+                "weston_runtime=\"$controlfolder/libs/weston_pkg_0.2.squashfs\"\n"
+                "dotnet_runtime=\"$controlfolder/libs/dotnet-8.0.12.squashfs\"\n"
+                "pm_finish\n"
+            )
+            shutil.rmtree(root / "mygame" / "assets")
+            res2 = lint_port.lint_port_dir(str(root))
+            self.assertTrue(res2["ok"], f"Unexpected errors: {res2['errors']}")
+            self.assertNotIn("attr.runtime", "\n".join(res2["warnings"]))
+
+    def test_parse_elf_glibc_versions(self):
+        sample = (
+            "  0x0010:   Name: GLIBC_2.17  Flags: none  Version: 2\n"
+            "  0x0020:   Name: GLIBC_2.38  Flags: none  Version: 3\n"
+            "  0x0030:   Name: GLIBCXX_3.4.30  Flags: none  Version: 4\n"
+        )
+        g, gx = lint_port.parse_elf_symbol_versions(sample)
+        self.assertEqual(g, (2, 38))
+        self.assertEqual(gx, (3, 4, 30))
+
 
 class TestAnalyzeMedia(unittest.TestCase):
     def _write_wav(self, path: Path, freq_hz: float, amp: float, duration_s: float = 1.0) -> None:
@@ -148,8 +192,35 @@ class TestAnalyzeMedia(unittest.TestCase):
             r_silent = analyze_media.analyze_wav_live(str(silent_wav), 1.0)
             r_tone = analyze_media.analyze_wav_live(str(tone_wav), 1.0)
             self.assertFalse(r_silent["has_audible_signal"])
+            self.assertEqual(r_silent["dropout_events"], 0)
+            self.assertFalse(r_silent["audio_underrun_warning"])
             self.assertTrue(r_tone["has_audible_signal"])
+            self.assertEqual(r_tone["dropout_events"], 0)
+            self.assertFalse(r_tone["audio_underrun_warning"])
             self.assertGreater(r_tone["tail_rms_dbfs"], -20.0)
+
+    def test_audio_dropout_xrun_detection(self):
+        sr = 44100
+        n = sr  # 1.0 sec stereo
+        # Inject three 8 ms zero-dropouts at 200ms, 500ms, 800ms inside continuous 440 Hz tone
+        drop_ranges = [(int(0.2 * sr), int(0.208 * sr)), (int(0.5 * sr), int(0.508 * sr)), (int(0.8 * sr), int(0.808 * sr))]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "stutter.wav"
+            with wave.open(str(p), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                frames = bytearray()
+                for i in range(n):
+                    in_drop = any(a <= i < b for a, b in drop_ranges)
+                    val = 0 if in_drop else int(0.25 * 32767 * math.sin(2.0 * math.pi * 440.0 * i / sr))
+                    frames.extend(struct.pack("<hh", val, val))
+                wf.writeframes(bytes(frames))
+            res = analyze_media.analyze_wav_live(str(p), 1.0)
+            self.assertTrue(res["has_audible_signal"])
+            self.assertEqual(res["dropout_events"], 3)
+            self.assertGreaterEqual(res["dropout_total_ms"], 18)
+            self.assertTrue(res["audio_underrun_warning"])
 
     def test_video_motion_and_strip(self):
         from PIL import Image, ImageDraw

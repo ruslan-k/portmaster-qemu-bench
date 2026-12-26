@@ -7,6 +7,7 @@ Type=simple
 Environment=PM_DISTROBOX=pm-lab
 Environment=PM_BENCH_DIR=%h/pm-bench
 ExecStart=/usr/bin/distrobox enter ${PM_DISTROBOX} -- ${PM_BENCH_DIR}/warm-poold.sh %i accurate
+ExecStopPost=-/bin/bash -c 'for p in /sys/class/drm/card*/device/power_dpm_force_performance_level; do [ -w "$p" ] && echo auto > "$p" 2>/dev/null || true; done'
 Restart=on-failure
 RestartSec=5
 KillMode=control-group

@@ -170,7 +170,8 @@ def call_list_profiles() -> dict:
 
 
 def call_lint_port(args: dict) -> dict:
-    report = lint_port_dir(args["source_path"])
+    max_glibc = str(args.get("max_glibc") or "2.36")
+    report = lint_port_dir(args["source_path"], max_glibc=max_glibc)
     return {"content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}], "isError": False}
 
 
@@ -409,13 +410,18 @@ TOOLS = [
         "name": "pm_lint_port",
         "description": (
             "Fast local pre-flight PortMaster packaging check before VM boot: CRLF line endings, symlinks, "
-            "shellcheck -S error, control.txt/get_controls/pm_finish, ELF architecture & SONAMEs, port.json, "
-            "gameinfo.xml, screenshot, and 90MB file size limit."
+            "exFAT/ext4 case collisions, shellcheck -S error, control.txt/get_controls/pm_finish, ELF architecture/"
+            "SONAMEs/GLIBC version ceiling, port.json attr.runtime cross-check, gameinfo.xml, screenshot, and 90MB limit."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "source_path": {"type": "string", "description": "Local directory of the unpacked port."},
+                "max_glibc": {
+                    "type": "string",
+                    "default": "2.36",
+                    "description": "Optional GLIBC version ceiling to warn against for older CFW compatibility (e.g. '2.36' or '2.38').",
+                },
             },
             "required": ["source_path"],
         },

@@ -16,16 +16,18 @@ jobs:
       - name: Install build & lint dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck gcc glslang-tools python3-pip
+          sudo apt-get install -y shellcheck gcc gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu glslang-tools python3-pip
           python3 -m pip install --upgrade pillow pytest
 
       - name: ShellCheck host & profile scripts
         run: |
           shellcheck -S error host/*.sh profiles/*/build-image.sh
 
-      - name: Compile guest/pm-vpad.c with strict warnings
+      - name: Compile guest/pm-vpad.c (native x86_64 + static ARM64)
         run: |
           gcc -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad-arm64
+          file /tmp/pm-vpad-arm64 | grep -q "ARM aarch64"
 
       - name: Run Python unit tests
         run: |
