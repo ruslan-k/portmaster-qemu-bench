@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench.
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v3.1.0).
 
-Supports multiple handheld/CFW profiles simultaneously (e.g. r36s-archr, rgvitapro-rocknix,
-or any custom profiles/<id>/profile.env on the worker host). Zero third-party Python dependencies.
+Optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
+- Instant 0.1s CoW QMP SCSI hot-plug for cached multi-GB exFAT port disks (`port_disk`)
+- Fast incremental hot-patching (`r36s_session_patch`) without re-uploading gigabytes
+- Compact JPEG previews (`frame_mode: "compact"`) for fast multi-minute playtesting loops
+- Auto port-log discovery (`$GAMEDIR/log.txt` + `/tmp/port.log`) and ad-hoc guest exec (`r36s_session_exec`)
+- Zero third-party Python dependencies.
 """
+import base64
 import concurrent.futures
 import json
 import os
@@ -35,12 +40,18 @@ SSH_OPTS = [
 
 STEP_RE = re.compile(
     r"^(sleep \d+(?:\.\d+)?"
+    r"|capture"
+    r"|wait_log [^\s;]+(?: \d+)?"
     r"|tap [A-Z0-9]+(?: \d+)?"
     r"|down [A-Z0-9]+"
     r"|up [A-Z0-9]+"
     r"|chord [A-Z0-9]+ [A-Z0-9]+(?: \d+)?"
     r"|stick [LR] -?\d+ -?\d+(?: \d+)?"
+    r"|trigger [LR] \d+(?: \d+)?"
     r"|dpad -?[01] -?[01](?: \d+)?"
+    r"|key [A-Za-z0-9]+(?: \d+)?"
+    r"|kdown [A-Za-z0-9]+"
+    r"|kup [A-Za-z0-9]+"
     r"|mouse_move \d+ \d+"
     r"|mouse_click \d+ \d+"
     r"|mouse_rclick(?: \d+ \d+)?"
@@ -48,7 +59,9 @@ STEP_RE = re.compile(
     r"|reset)$"
 )
 PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+DISK_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 SID_RE = re.compile(r"^(?:[a-z0-9][a-z0-9_-]{1,31}:)?s\d+-[a-f0-9]+$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 write_lock = threading.Lock()
 executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
@@ -68,6 +81,13 @@ def validate_profile(profile: str | None) -> str:
     return p
 
 
+def validate_frame_mode(mode: str | None) -> str:
+    m = (mode or "compact").strip()
+    if m not in ("compact", "full", "none", "strip"):
+        raise ValueError("frame_mode must be 'compact', 'full', 'none', or 'strip'")
+    return m
+
+
 def validate_steps(steps: list[str]) -> str:
     cleaned = []
     for st in steps:
@@ -76,6 +96,17 @@ def validate_steps(steps: list[str]) -> str:
             raise ValueError(f"Unsupported action syntax: {st}")
         cleaned.append(s)
     return "; ".join(cleaned)
+
+
+def encode_env_overrides(env_map: dict | None) -> str:
+    if not env_map:
+        return ""
+    lines = []
+    for k, v in env_map.items():
+        if not ENV_KEY_RE.match(str(k)):
+            raise ValueError(f"Invalid env var name: {k}")
+        lines.append(f"export {k}={shlex.quote(str(v))}")
+    return base64.b64encode(("\n".join(lines) + "\n").encode("utf-8")).decode("ascii")
 
 
 def stream_port_to_host(source_path: str, remote_tgz: str) -> None:
@@ -113,17 +144,15 @@ def stream_port_to_host(source_path: str, remote_tgz: str) -> None:
 
 def format_frame_response(data: dict) -> dict:
     frame_b64 = data.pop("frame_b64", "")
+    frame_mime = data.pop("frame_mime", "image/png")
     content = [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}]
     if frame_b64:
-        content.append({"type": "image", "data": frame_b64, "mimeType": "image/png"})
+        content.append({"type": "image", "data": frame_b64, "mimeType": frame_mime})
     return {"content": content, "isError": False}
 
 
 def run_remote_bench(script_args: str, timeout: int = 180) -> dict:
-    if DISTROBOX:
-        cmd = f"distrobox enter {shlex.quote(DISTROBOX)} -- {script_args}"
-    else:
-        cmd = script_args
+    cmd = f"distrobox enter {shlex.quote(DISTROBOX)} -- {script_args}" if DISTROBOX else script_args
     res = subprocess.run(SSH_OPTS + [cmd], capture_output=True, text=True, timeout=timeout)
     if res.returncode != 0:
         raise RuntimeError(f"Remote error (code {res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
@@ -155,7 +184,6 @@ def call_pool_status(args: dict) -> dict:
 
 
 def call_session_start(args: dict) -> dict:
-    source_path = args["source_path"]
     launch_script = args["launch_script"]
     profile = validate_profile(args.get("profile"))
     mode = args.get("mode", "accurate")
@@ -163,26 +191,39 @@ def call_session_start(args: dict) -> dict:
         raise ValueError("mode must be 'accurate' or 'smoke'")
     boot_wait = float(args.get("boot_wait_sec", 5))
     lease_ttl = int(args.get("lease_ttl_sec", 600))
+    frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
+    env_b64 = encode_env_overrides(args.get("env"))
+    port_disk = args.get("port_disk")
     path_on_bazzite = bool(args.get("path_on_bazzite", False))
 
     staging_tgz = f"/dev/shm/mcp-upload-{uuid.uuid4().hex}.tar.gz"
+    uploaded = False
     try:
-        if path_on_bazzite:
-            remote_archive = source_path
+        if port_disk:
+            if not DISK_RE.match(port_disk):
+                raise ValueError(f"Invalid port_disk name: {port_disk}")
+            remote_archive = f"port_disk:{port_disk}"
         else:
-            stream_port_to_host(source_path, staging_tgz)
-            remote_archive = staging_tgz
+            source_path = args.get("source_path")
+            if not source_path:
+                raise ValueError("Either 'source_path' or 'port_disk' must be provided")
+            if path_on_bazzite:
+                remote_archive = source_path
+            else:
+                stream_port_to_host(source_path, staging_tgz)
+                remote_archive = staging_tgz
+                uploaded = True
 
         data = run_remote_bench(
             f"{BENCH_DIR}/session-ctl.sh start {shlex.quote(mode)} "
             f"{shlex.quote(remote_archive)} {shlex.quote(launch_script)} "
             f"{shlex.quote(str(boot_wait))} {shlex.quote(str(lease_ttl))} "
-            f"{shlex.quote(profile)}",
+            f"{shlex.quote(profile)} {shlex.quote(frame_mode)} {shlex.quote(env_b64)}",
             timeout=240,
         )
         return format_frame_response(data)
     finally:
-        if not path_on_bazzite:
+        if uploaded:
             subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(staging_tgz)}"], capture_output=True)
 
 
@@ -191,11 +232,41 @@ def call_session_step(args: dict) -> dict:
     if not SID_RE.match(sid):
         raise ValueError("Invalid session_id")
     action_str = validate_steps(args["actions"])
+    frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
     data = run_remote_bench(
-        f"{BENCH_DIR}/session-ctl.sh step {shlex.quote(sid)} {shlex.quote(action_str)}",
+        f"{BENCH_DIR}/session-ctl.sh step {shlex.quote(sid)} {shlex.quote(action_str)} {shlex.quote(frame_mode)}",
         timeout=120,
     )
     return format_frame_response(data)
+
+
+def call_session_patch(args: dict) -> dict:
+    sid = args["session_id"]
+    if not SID_RE.match(sid):
+        raise ValueError("Invalid session_id")
+    source_path = args["source_path"]
+    staging_tgz = f"/dev/shm/mcp-patch-{uuid.uuid4().hex}.tar.gz"
+    try:
+        stream_port_to_host(source_path, staging_tgz)
+        data = run_remote_bench(
+            f"{BENCH_DIR}/session-ctl.sh patch {shlex.quote(sid)} {shlex.quote(staging_tgz)}",
+            timeout=90,
+        )
+        return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+    finally:
+        subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(staging_tgz)}"], capture_output=True)
+
+
+def call_session_exec(args: dict) -> dict:
+    sid = args["session_id"]
+    if not SID_RE.match(sid):
+        raise ValueError("Invalid session_id")
+    cmd_b64 = base64.b64encode(args["command"].encode("utf-8")).decode("ascii")
+    data = run_remote_bench(
+        f"{BENCH_DIR}/session-ctl.sh exec {shlex.quote(sid)} {shlex.quote(cmd_b64)}",
+        timeout=60,
+    )
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
 
 
 def call_session_inspect(args: dict) -> dict:
@@ -217,8 +288,9 @@ def call_session_relaunch(args: dict) -> dict:
     if not SID_RE.match(sid):
         raise ValueError("Invalid session_id")
     boot_wait = float(args.get("boot_wait_sec", 5))
+    frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
     data = run_remote_bench(
-        f"{BENCH_DIR}/session-ctl.sh relaunch {shlex.quote(sid)} {shlex.quote(str(boot_wait))}",
+        f"{BENCH_DIR}/session-ctl.sh relaunch {shlex.quote(sid)} {shlex.quote(str(boot_wait))} {shlex.quote(frame_mode)}",
         timeout=120,
     )
     return format_frame_response(data)
@@ -280,12 +352,19 @@ PROFILE_PROP = {
     "default": DEFAULT_PROFILE,
 }
 
+FRAME_MODE_PROP = {
+    "type": "string",
+    "enum": ["compact", "full", "none", "strip"],
+    "default": "compact",
+    "description": "'compact' (960px JPEG ~50KB), 'full' (native lossless PNG), 'strip' (2x2 labeled storyboard contact sheet for compound action macros), or 'none' (skip frame capture).",
+}
+
 TOOLS = [
     {
         "name": "r36s_list_profiles",
         "description": (
             "List all configured handheld/CFW QEMU profiles on the worker host (CPU, RAM, display resolution, "
-            "Mali core, whether golden images are built, and current warm READY slot count)."
+            "Mali core, golden image readiness, warm READY slots) AND cached instant-mount multi-GB port disks."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -317,48 +396,82 @@ TOOLS = [
     {
         "name": "r36s_session_start",
         "description": (
-            "Claim a pre-warmed handheld QEMU + VirGL slot in interactive mode (supports 'r36s-archr' 640x480, "
-            "'rgvitapro-rocknix' 1920x1080, or custom profiles), deploy and launch a PortMaster build on throttled "
-            "exFAT storage, and return session_id + telemetry + initial PNG frame."
+            "Claim a pre-warmed handheld QEMU + VirGL slot in interactive mode ('r36s-archr' 640x480, "
+            "'rgvitapro-rocknix' 1920x1080, or custom profile), deploy via tar archive OR instant 0.1s CoW hot-plug "
+            "`port_disk` (for multi-GB games like Nine Sols), optionally inject `env` overrides (e.g. UA_FPS=1), "
+            "launch the port, and return session_id + telemetry + preview frame."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "source_path": {"type": "string", "description": "Local directory or .tar.gz path of the port."},
-                "launch_script": {"type": "string", "description": "Launcher script filename, e.g. 'Higurashi Ch.1 - Onikakushi.sh'."},
+                "source_path": {"type": "string", "description": "Local directory or .tar.gz path (omit when using port_disk)."},
+                "port_disk": {"type": "string", "description": "Name of cached read-only exFAT port disk on worker host (e.g. 'ninesols-rgvitapro') for 0.1s CoW hot-plug."},
+                "launch_script": {"type": "string", "description": "Launcher script filename, e.g. 'Nine Sols.sh'."},
                 "profile": PROFILE_PROP,
                 "mode": {"type": "string", "enum": ["accurate", "smoke"], "default": "accurate"},
                 "boot_wait_sec": {"type": "number", "default": 5},
                 "lease_ttl_sec": {"type": "integer", "default": 600},
+                "frame_mode": FRAME_MODE_PROP,
+                "env": {"type": "object", "description": "Optional runtime env overrides (e.g. {\"UA_FPS\":\"1\"})."},
                 "path_on_bazzite": {"type": "boolean", "default": False},
             },
-            "required": ["source_path", "launch_script"],
+            "required": ["launch_script"],
         },
     },
     {
         "name": "r36s_session_step",
         "description": (
-            "Send gamepad/stick/mouse actions to an active interactive handheld QEMU session and return the fresh PNG, "
-            "process status, RAM/ZRAM, live audio RMS dBFS, and delta log lines. "
+            "Send gamepad/trigger/stick/keyboard/mouse actions to an active interactive handheld QEMU session and return the fresh frame (or 2x2 storyboard strip when 'capture' markers are used), "
+            "process status, RAM/ZRAM, live audio RMS dBFS, and hitch-filtered delta log lines (auto-tailing both /tmp/port.log and port log.txt). "
             "Supported actions: 'tap BTN [ms]', 'down BTN', 'up BTN', 'chord B1 B2 [ms]', "
-            "'stick L|R x y [ms]', 'dpad x y [ms]', 'mouse_move x y', 'mouse_click x y', "
-            "'mouse_rclick [x y]', 'mouse_wheel delta', 'reset', 'sleep sec'."
+            "'stick L|R x y [ms]', 'trigger L|R 0..255 [ms]', 'dpad x y [ms]', "
+            "'key NAME [ms]', 'kdown NAME', 'kup NAME', "
+            "'mouse_move x y', 'mouse_click x y', 'mouse_rclick [x y]', 'mouse_wheel delta', "
+            "'capture' (add frame to 2x2 storyboard), 'wait_log REGEX [timeout_sec]', 'reset', 'sleep sec'."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
                 "actions": {"type": "array", "items": {"type": "string"}},
+                "frame_mode": FRAME_MODE_PROP,
             },
             "required": ["session_id", "actions"],
+        },
+    },
+    {
+        "name": "r36s_session_patch",
+        "description": (
+            "Hot-patch changed files (directory or .tar.gz overlay relative to /storage/roms/ports) into an active "
+            "session in <0.5s without re-uploading multi-GB assets. Follow with r36s_session_relaunch to test immediately."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "source_path": {"type": "string", "description": "Local patch directory or .tar.gz overlay."},
+            },
+            "required": ["session_id", "source_path"],
+        },
+    },
+    {
+        "name": "r36s_session_exec",
+        "description": "Run a fast diagnostic shell command inside a live session guest VM without capturing a video frame.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "command": {"type": "string"},
+            },
+            "required": ["session_id", "command"],
         },
     },
     {
         "name": "r36s_session_inspect",
         "description": (
             "Inspect a running handheld QEMU session without sending input: "
-            "'ps' (RSS/CPU), 'maps' (.so/gl4es), 'psi' (memory pressure), 'log' (last 100 lines), "
-            "'audio' (ALSA status + live WAV RMS dBFS), 'video' (viewport bbox + 300ms motion vs target resolution), "
+            "'ps' (RSS/CPU), 'maps' (.so/gl4es/unity), 'psi' (memory pressure), 'log' (/tmp/port.log + port log.txt), "
+            "'audio' (ALSA status + live WAV RMS dBFS), 'video' (native resolution bbox + 300ms motion), "
             "'saves' (bind mounts + exFAT writes + $HOME leaks), 'input' (gptokeyb + evdev/uinput holders)."
         ),
         "inputSchema": {
@@ -378,13 +491,14 @@ TOOLS = [
         "name": "r36s_session_relaunch",
         "description": (
             "Exit the running port via SELECT+START, audit teardown (orphans/squashfs/$HOME leaks), and relaunch "
-            "inside the SAME session and exFAT disk to verify save/settings persistence and .installed idempotency."
+            "inside the SAME session and exFAT disk (preserving hot-patches, env overrides, and saves)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
                 "boot_wait_sec": {"type": "number", "default": 5},
+                "frame_mode": FRAME_MODE_PROP,
             },
             "required": ["session_id"],
         },
@@ -436,6 +550,8 @@ def handle_tool_call(req_id, params: dict) -> None:
         "r36s_pool_status": lambda: call_pool_status(args),
         "r36s_session_start": lambda: call_session_start(args),
         "r36s_session_step": lambda: call_session_step(args),
+        "r36s_session_patch": lambda: call_session_patch(args),
+        "r36s_session_exec": lambda: call_session_exec(args),
         "r36s_session_inspect": lambda: call_session_inspect(args),
         "r36s_session_relaunch": lambda: call_session_relaunch(args),
         "r36s_session_close": lambda: call_session_close(args),
@@ -473,7 +589,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "3.0.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "3.2.0"},
                 },
             })
         elif method == "notifications/initialized":

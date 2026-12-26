@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller (runs inside distrobox r36s-lab or Linux QEMU host)
+# Multi-profile interactive session controller (runs inside distrobox r36s-lab or Linux host)
 # Usage:
-#   session-ctl.sh start <mode> <archive> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=r36s-archr]
-#   session-ctl.sh step <session_id> <actions>
+#   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=r36s-archr] [frame_mode=compact] [env_b64=""]
+#   session-ctl.sh step <session_id> <actions> [frame_mode=compact]
 #   session-ctl.sh inspect <session_id> <kind>
-#   session-ctl.sh relaunch <session_id> [boot_wait=5]
+#   session-ctl.sh patch <session_id> <tar_gz_path>
+#   session-ctl.sh exec <session_id> <command_b64>
+#   session-ctl.sh relaunch <session_id> [boot_wait=5] [frame_mode=compact]
 #   session-ctl.sh close <session_id> [test_exit=1]
 #   session-ctl.sh status [profile]
 #   session-ctl.sh profiles
@@ -38,6 +40,28 @@ qmp_shot() {
   "${SSH_CMD[@]}" "XDG_RUNTIME_DIR=${GUEST_XDG_RUNTIME_DIR} WAYLAND_DISPLAY=${GUEST_WAYLAND_DISPLAY} grim -" > "$out_png" 2>/dev/null || true
 }
 
+encode_frame_b64() {
+  local workdir="$1" src_png="$2" mode="${3:-compact}"
+  FRAME_MIME="image/png"
+  : > "$workdir/frame.b64"
+  if [[ "$mode" == "none" ]] || [[ ! -s "$src_png" ]]; then
+    return 0
+  fi
+  if [[ "$mode" == "strip" ]] && [[ -s "$workdir/frame_strip.jpg" ]]; then
+    base64 -w0 "$workdir/frame_strip.jpg" > "$workdir/frame.b64"
+    FRAME_MIME="image/jpeg"
+    return 0
+  fi
+  if [[ "$mode" == "compact" ]] && (( DISPLAY_WIDTH > 800 )); then
+    if "$BENCH_DIR/analyze-media.py" encode_frame "$src_png" "$workdir/frame_preview.jpg" 960 82 >/dev/null 2>&1 && [[ -s "$workdir/frame_preview.jpg" ]]; then
+      base64 -w0 "$workdir/frame_preview.jpg" > "$workdir/frame.b64"
+      FRAME_MIME="image/jpeg"
+      return 0
+    fi
+  fi
+  base64 -w0 "$src_png" > "$workdir/frame.b64" 2>/dev/null || : > "$workdir/frame.b64"
+}
+
 verify_session() {
   local sid="$1"
   if [[ "$sid" =~ ^([a-z0-9_-]+):s([0-9]+)-[a-f0-9]+$ ]]; then
@@ -62,7 +86,8 @@ verify_session() {
 
 launch_guest_port() {
   local launch_sh="$1"
-  local launch_q ports_q user_q uid_q home_q xdg_q wl_q
+  local env_b64="${2:-}"
+  local launch_q ports_q user_q uid_q home_q xdg_q wl_q env_q
   launch_q=$(printf '%q' "$launch_sh")
   ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
   user_q=$(printf '%q' "$GUEST_USER")
@@ -70,12 +95,17 @@ launch_guest_port() {
   home_q=$(printf '%q' "$GUEST_HOME")
   xdg_q=$(printf '%q' "$GUEST_XDG_RUNTIME_DIR")
   wl_q=$(printf '%q' "$GUEST_WAYLAND_DISPLAY")
+  env_q=$(printf '%q' "$env_b64")
 
-  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} bash -s" <<'EOF'
+  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} bash -s" <<'EOF'
 set -euo pipefail
-rm -f /tmp/port.log /tmp/port.log.offset /tmp/port.pid
+rm -f /tmp/port.log /tmp/port.log.offset /tmp/port.extlog.offset /tmp/port.pid /tmp/port.env_override
 touch /tmp/port.start_marker
 [[ -p /run/r36s-vpad.fifo ]] && echo 'reset' > /run/r36s-vpad.fifo || true
+
+if [[ -n "${ENV_B64:-}" ]]; then
+  echo "$ENV_B64" | base64 -d > /tmp/port.env_override 2>/dev/null || true
+fi
 
 if [[ -f /etc/r36s-bench.env ]]; then
   # shellcheck disable=SC1091
@@ -98,11 +128,15 @@ if [[ "$GUEST_USER" == "root" ]]; then
   export GBM_BACKENDS_PATH=/usr/lib/gbm
   rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders
   export MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders
+  if [[ -s /tmp/port.env_override ]]; then
+    # shellcheck disable=SC1091
+    source /tmp/port.env_override
+  fi
   cd "$PORTS_DIR"
   nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null &
   echo $! > /tmp/port.pid
 else
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} WAYLAND_DISPLAY=${WAYLAND_SOCK} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} WAYLAND_DISPLAY=${WAYLAND_SOCK} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -113,25 +147,21 @@ audit_teardown_json() {
   home_q=$(printf '%q' "$GUEST_HOME")
   "${SSH_CMD[@]}" "PORTS_DIR=${ports_q} GUEST_HOME=${home_q} bash -s" <<'EOF'
 [[ -f /etc/r36s-bench.env ]] && source /etc/r36s-bench.env
-orphans=$(ps -eo comm= | grep -E '^(gptokeyb|gptokeyb2|box64|box86|gmloader|gmloadernext|love|godot|frt|higu-native)' | paste -sd ',' - || true)
-ports_procs=$(for exe in /proc/[0-9]*/exe; do
-  t=$(readlink "$exe" 2>/dev/null || true)
-  if [[ "$t" == "${PORTS_DIR}/"* ]]; then
-    p=$(echo "$exe" | cut -d/ -f3)
-    cat "/proc/$p/comm" 2>/dev/null || true
-  fi
-done | sort -u | paste -sd ',' - || true)
+join_csv() { tr '\n' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'; }
+orphans=$(cat /proc/[0-9]*/comm 2>/dev/null | grep -E '^(gptokeyb|gptokeyb2|box64|box86|gmloader|gmloadernext|love|godot|frt|higu-native|ua_host)$' | sort -u | join_csv || true)
+ports_procs=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v pd="$PORTS_DIR/" 'index($0, "-> " pd) { split($0, a, "/"); p=a[3]; cmd=""; getline cmd < ("/proc/" p "/comm"); close("/proc/" p "/comm"); if (cmd != "") print cmd }' | sort -u | join_csv || true)
 if [[ -n "$ports_procs" ]]; then
   if [[ -n "$orphans" ]]; then orphans="${orphans},${ports_procs}"; else orphans="$ports_procs"; fi
 fi
-squash_mounts=$(awk '$3 == "squashfs" && $2 !~ /^\/(usr|lib|var|sysroot|flash)/ {print $2}' /proc/mounts 2>/dev/null | paste -sd ',' - || true)
-snd_holders=$(fuser /dev/snd/* 2>/dev/null | tr '\n\r\t ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//' || true)
+squash_mounts=$(awk '$3 == "squashfs" && $2 !~ /^\/(usr|lib|var|sysroot|flash)/ {print $2}' /proc/mounts 2>/dev/null | join_csv || true)
+snd_holders=$(ls -l /proc/[0-9]*/fd/ 2>/dev/null | awk '/^\/proc\/[0-9]+\/fd\/:/ { split($0,a,"/"); p=a[3]; next } /-> \/dev\/snd\// { print p }' | sort -u | join_csv || true)
 home_leaks=""
 if [[ -d "$GUEST_HOME" && -f /tmp/port.start_marker ]]; then
   home_leaks=$(find "$GUEST_HOME" -xdev -mindepth 1 -newer /tmp/port.start_marker -type f \
     ! -path '*/.cache/*' ! -name '.bash_history' ! -path '*/.local/share/sway*' \
     ! -path '*/.local/state/wireplumber/*' ! -path '*/.config/PortMaster/*' ! -name 'pm_dialog.txt' \
-    2>/dev/null | head -n 20 | paste -sd ',' - || true)
+    ! -name 'device_info_*.txt' ! -path '*/.config/profile.d/*' \
+    2>/dev/null | head -n 20 | join_csv || true)
 fi
 printf '{"orphan_processes":"%s","leftover_squashfs":"%s","audio_dev_holders":"%s","unbound_home_files":"%s"}' \
   "$orphans" "$squash_mounts" "$snd_holders" "$home_leaks"
@@ -139,8 +169,10 @@ EOF
 }
 
 collect_state_json() {
-  local sid="$1"
-  qmp_shot "$WORKDIR" "$WORKDIR/frame.png"
+  local sid="$1" frame_mode="${2:-compact}"
+  if [[ "$frame_mode" != "none" && "$frame_mode" != "strip" ]]; then
+    qmp_shot "$WORKDIR" "$WORKDIR/frame.png"
+  fi
 
   local ports_q guest_raw
   ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
@@ -161,21 +193,46 @@ zram_mb=$(awk '{print int($1/1048576)}' /sys/block/zram0/mm_stat 2>/dev/null || 
 gl4es_proc=$(grep -sl 'gl4es' /proc/[0-9]*/maps 2>/dev/null | wc -l || echo 0)
 alsa_running=$(grep -l 'state: RUNNING' /proc/asound/card*/pcm*p/sub*/status 2>/dev/null | wc -l || echo 0)
 
+# Collect delta from /tmp/port.log AND auto-discovered port log.txt (for ports doing `exec > $GAMEDIR/log.txt`)
+delta_raw=""
 last=$(cat /tmp/port.log.offset 2>/dev/null || echo 0)
 cur=$(stat -c %s /tmp/port.log 2>/dev/null || echo 0)
-delta=''
 if (( cur > last )); then
-  delta=$(tail -c +$((last + 1)) /tmp/port.log | tail -n 60 | base64 -w0)
+  delta_raw+=$(tail -c +$((last + 1)) /tmp/port.log | tail -n 60)
   echo "$cur" > /tmp/port.log.offset
 fi
-printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"delta_b64":"%s"}' \
-  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$delta"
+
+ext_log=""
+if [[ -f /tmp/port.start_marker ]]; then
+  ext_log=$(find "$PORTS_DIR" -maxdepth 3 -newer /tmp/port.start_marker -type f \( -name 'log.txt' -o -name '*.log' \) ! -path '*/PortMaster/*' 2>/dev/null | head -n 1 || true)
+fi
+if [[ -n "$ext_log" && -f "$ext_log" ]]; then
+  el_last=$(cat /tmp/port.extlog.offset 2>/dev/null || echo 0)
+  el_cur=$(stat -c %s "$ext_log" 2>/dev/null || echo 0)
+  if (( el_cur > el_last )); then
+    el_chunk=$(tail -c +$((el_last + 1)) "$ext_log")
+    hitch_cnt=$(printf '%s\n' "$el_chunk" | grep -c '^\[hitch\]' || true)
+    el_clean=$(printf '%s\n' "$el_chunk" | grep -v '^\[hitch\]' | awk '
+      { if ($0 == prev) { cnt++ } else { if (NR > 1) print (cnt > 1 ? prev "  [x" cnt "]" : prev); prev = $0; cnt = 1 } }
+      END { if (NR > 0) print (cnt > 1 ? prev "  [x" cnt "]" : prev) }
+    ' | tail -n 55 || true)
+    [[ -n "$delta_raw" ]] && delta_raw+=$'\n'
+    delta_raw+="[${ext_log}]"
+    (( hitch_cnt > 0 )) && delta_raw+=" (${hitch_cnt} [hitch] lines omitted)"
+    [[ -n "$el_clean" ]] && delta_raw+=$'\n'"$el_clean"
+    echo "$el_cur" > /tmp/port.extlog.offset
+  fi
+fi
+
+delta=$(printf '%s' "$delta_raw" | base64 -w0)
+printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","delta_b64":"%s"}' \
+  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$delta"
 EOF
 )
 
   local delta_txt audio_json
   delta_txt=$(echo "$guest_raw" | jq -r '.delta_b64' | base64 -d 2>/dev/null || true)
-  base64 -w0 "$WORKDIR/frame.png" > "$WORKDIR/frame.b64" 2>/dev/null || : > "$WORKDIR/frame.b64"
+  encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$frame_mode"
   audio_json=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
 
   echo "$guest_raw" | jq \
@@ -185,9 +242,10 @@ EOF
     --arg cfw "$CFW_NAME" \
     --arg slot "$SLOT" \
     --arg log_delta "$delta_txt" \
+    --arg fmime "$FRAME_MIME" \
     --rawfile frame "$WORKDIR/frame.b64" \
     --argjson audio "$audio_json" \
-    'del(.delta_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), audio_live: $audio, log_delta: $log_delta, frame_b64: $frame}'
+    'del(.delta_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
 }
 
 case "$CMD" in
@@ -209,7 +267,8 @@ case "$CMD" in
         --argjson img "$has_img" --argjson ready "$ready" \
         '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,mali_core:$mali,golden_images_ready:$img,warm_ready_slots:$ready}')")
     done
-    printf '%s\n' "${items[@]}" | jq -s '{profiles: .}'
+    disks=$(ls "$BENCH_DIR"/port-disks/*.qcow2 2>/dev/null | xargs -r -n1 basename | sed 's/\.qcow2$//' | jq -R . | jq -s . || echo '[]')
+    printf '%s\n' "${items[@]}" | jq -s --argjson disks "$disks" '{profiles: ., cached_port_disks: $disks}'
     ;;
 
   status)
@@ -244,6 +303,8 @@ case "$CMD" in
     BOOT_WAIT="${4:-5}"
     LEASE_TTL="${5:-600}"
     PROFILE_ARG="${6:-${PM_PROFILE:-r36s-archr}}"
+    FRAME_MODE="${7:-compact}"
+    ENV_B64="${8:-}"
     load_profile "$PROFILE_ARG"
 
     MAX_SLOTS=$([[ "$MODE" == "accurate" ]] && echo "$MAX_SLOTS_ACCURATE" || echo "$MAX_SLOTS_SMOKE")
@@ -290,6 +351,7 @@ case "$CMD" in
     SID="${PROFILE}:s${SLOT}-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     echo "$SID" > "$WORKDIR/session.id"
     echo "$LAUNCH_SH" > "$WORKDIR/launch_sh.name"
+    printf '%s' "$ENV_B64" > "$WORKDIR/env.b64"
     touch "$WORKDIR/lease.heartbeat"
     rm -f "$WORKDIR"/shaders/*
 
@@ -307,38 +369,133 @@ case "$CMD" in
     echo $! > "$WORKDIR/lease.pid"
     exec 9>&-
 
-    cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
-    launch_guest_port "$LAUNCH_SH"
+    # Instant 0.1s CoW hot-plug for cached multi-GB port disks (`port_disk:<name>`), or tar stream for small ports
+    if [[ "$ARCHIVE" == port_disk:* ]]; then
+      DISK_NAME="${ARCHIVE#port_disk:}"
+      BACKING="$BENCH_DIR/port-disks/${DISK_NAME}.qcow2"
+      if [[ ! -f "$BACKING" ]]; then
+        echo "Cached port disk not found: $BACKING" >&2
+        exit 1
+      fi
+      qemu-img create -q -f qcow2 -b "$BACKING" -F qcow2 "$WORKDIR/game.qcow2"
+      "$BENCH_DIR/analyze-media.py" qmp_hotplug_scsi "$WORKDIR/qmp.sock" "$WORKDIR/game.qcow2" sdcard_io >/dev/null
+      "${SSH_CMD[@]}" "
+        for _ in \$(seq 1 30); do [ -b /dev/sda ] && break; sleep 0.1; done
+        modprobe exfat 2>/dev/null || true
+        umount -l /storage/roms 2>/dev/null || true
+        mkdir -p /storage/roms
+        mount -t exfat -o umask=000 /dev/sda /storage/roms
+      "
+    else
+      cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+    fi
+
+    launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
-    collect_state_json "$SID" | jq --argjson warm "$WARM_HIT" --arg mode "$MODE" '. + {warm_hit: ($warm == 1), mode: $mode}'
+    collect_state_json "$SID" "$FRAME_MODE" | jq --argjson warm "$WARM_HIT" --arg mode "$MODE" '. + {warm_hit: ($warm == 1), mode: $mode}'
     ;;
 
   step)
     SID="$1"
     ACTIONS="$2"
+    FRAME_MODE="${3:-compact}"
     verify_session "$SID"
 
-    ACTIONS_Q=$(printf '%q' "$ACTIONS")
-    "${SSH_CMD[@]}" "ACTIONS=${ACTIONS_Q} bash -s" <<'EOF'
-IFS=';' read -ra STEPS <<< "$ACTIONS"
-for raw in "${STEPS[@]}"; do
-  st="$(echo "$raw" | xargs)"
+    rm -f "$WORKDIR"/strip_*.png "$WORKDIR/frame_strip.jpg"
+    STRIP_IDX=0
+    BATCH_CMDS=()
+    HAS_CAPTURE=0
+
+    flush_guest_batch() {
+      (( ${#BATCH_CMDS[@]} == 0 )) && return 0
+      local joined actions_b64 ports_q
+      joined=$(printf '%s\n' "${BATCH_CMDS[@]}")
+      BATCH_CMDS=()
+      actions_b64=$(printf '%s' "$joined" | base64 -w0)
+      ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
+      "${SSH_CMD[@]}" "ACTIONS_B64=${actions_b64} PORTS_DIR=${ports_q} bash -s" <<'EOF'
+while IFS= read -r raw || [[ -n "$raw" ]]; do
+  st="${raw#"${raw%%[![:space:]]*}"}"
+  st="${st%"${st##*[![:space:]]}"}"
   [[ -z "$st" ]] && continue
   if [[ "$st" =~ ^sleep[[:space:]]+([0-9.]+)$ ]]; then
     sleep "${BASH_REMATCH[1]}"
-  elif [[ "$st" =~ ^(tap|down|up|chord|stick|dpad|mouse_move|mouse_click|mouse_rclick|mouse_wheel|reset)([[:space:]][-A-Za-z0-9.]+)*$ ]]; then
+  elif [[ "$st" =~ ^wait_log[[:space:]]+([^[:space:]]+)([[:space:]]+([0-9]+))?$ ]]; then
+    pat="${BASH_REMATCH[1]}"
+    max_s="${BASH_REMATCH[3]:-60}"
+    for ((i=0; i<max_s; i++)); do
+      ext_log=$(find "$PORTS_DIR" -maxdepth 3 -newer /tmp/port.start_marker -type f \( -name 'log.txt' -o -name '*.log' \) ! -path '*/PortMaster/*' 2>/dev/null | head -n 1 || true)
+      if grep -qE "$pat" /tmp/port.log ${ext_log:+"$ext_log"} 2>/dev/null; then
+        break
+      fi
+      pid=$(cat /tmp/port.pid 2>/dev/null || echo 0)
+      if [[ "$pid" -gt 0 ]] && ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+  elif [[ "$st" =~ ^(tap|down|up|chord|stick|dpad|trigger|key|kdown|kup|mouse_move|mouse_click|mouse_rclick|mouse_wheel|reset)([[:space:]][-A-Za-z0-9.]+)*$ ]]; then
     echo "$st" > /run/r36s-vpad.fifo
   fi
-done
+done < <(printf '%s' "$ACTIONS_B64" | base64 -d)
 EOF
-    collect_state_json "$SID"
+    }
+
+    IFS=';' read -ra ALL_STEPS <<< "$ACTIONS"
+    for raw in "${ALL_STEPS[@]}"; do
+      st="${raw#"${raw%%[![:space:]]*}"}"
+      st="${st%"${st##*[![:space:]]}"}"
+      [[ -z "$st" ]] && continue
+      if [[ "$st" == "capture" ]]; then
+        HAS_CAPTURE=1
+        flush_guest_batch
+        if (( STRIP_IDX < 4 )); then
+          STRIP_IDX=$((STRIP_IDX + 1))
+          qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
+        fi
+      else
+        BATCH_CMDS+=("$st")
+      fi
+    done
+    flush_guest_batch
+
+    if (( HAS_CAPTURE == 1 )) || [[ "$FRAME_MODE" == "strip" ]]; then
+      if (( STRIP_IDX < 4 )); then
+        STRIP_IDX=$((STRIP_IDX + 1))
+        qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
+      fi
+      cp -f "$WORKDIR/strip_${STRIP_IDX}.png" "$WORKDIR/frame.png" 2>/dev/null || true
+      "$BENCH_DIR/analyze-media.py" make_strip "$WORKDIR/frame_strip.jpg" "$WORKDIR"/strip_*.png >/dev/null 2>&1 || true
+      collect_state_json "$SID" "strip"
+    else
+      collect_state_json "$SID" "$FRAME_MODE"
+    fi
+    ;;
+
+  patch)
+    SID="$1"
+    PATCH_ARCHIVE="$2"
+    verify_session "$SID"
+    cat "$PATCH_ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/')"
+    jq -n --arg sid "$SID" --arg prof "$PROFILE" '{session_id:$sid,profile:$prof,patched:true}'
+    ;;
+
+  exec)
+    SID="$1"
+    CMD_B64="$2"
+    verify_session "$SID"
+    REMOTE_CMD=$(printf '%s' "$CMD_B64" | base64 -d)
+    OUT=$("${SSH_CMD[@]}" bash -s <<< "$REMOTE_CMD" 2>&1 || true)
+    jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg out "$OUT" '{session_id:$sid,profile:$prof,output:$out}'
     ;;
 
   relaunch)
     SID="$1"
     BOOT_WAIT="${2:-5}"
+    FRAME_MODE="${3:-compact}"
     verify_session "$SID"
     LAUNCH_SH="$(cat "$WORKDIR/launch_sh.name")"
+    ENV_B64="$(cat "$WORKDIR/env.b64" 2>/dev/null || true)"
 
     "${SSH_CMD[@]}" "echo 'chord SELECT START 250' > /run/r36s-vpad.fifo" || true
     sleep 2.5
@@ -349,11 +506,12 @@ EOF
       "${SSH_CMD[@]}" "kill -TERM \$(cat /tmp/port.pid 2>/dev/null) 2>/dev/null || true"
       sleep 1
     fi
-    TEARDOWN_MID=$(audit_teardown_json)
+    TEARDOWN_MID=$(audit_teardown_json 2>/dev/null || echo '{}')
+    echo "$TEARDOWN_MID" | jq empty 2>/dev/null || TEARDOWN_MID='{}'
 
-    launch_guest_port "$LAUNCH_SH"
+    launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
-    STATE_JSON=$(collect_state_json "$SID")
+    STATE_JSON=$(collect_state_json "$SID" "$FRAME_MODE")
     echo "$STATE_JSON" | jq \
       --argjson clean "$FIRST_EXIT_CLEAN" \
       --argjson td "$TEARDOWN_MID" \
@@ -371,20 +529,20 @@ EOF
       qmp_shot "$WORKDIR" "$WORKDIR/frame_b.png"
       cp -f "$WORKDIR/frame_b.png" "$WORKDIR/frame.png"
       VID_JSON=$("$BENCH_DIR/analyze-media.py" video "$WORKDIR/frame_a.png" "$WORKDIR/frame_b.png" "$DISPLAY_WIDTH" "$DISPLAY_HEIGHT")
-      base64 -w0 "$WORKDIR/frame.png" > "$WORKDIR/frame.b64" 2>/dev/null || : > "$WORKDIR/frame.b64"
-      jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson video "$VID_JSON" --rawfile frame "$WORKDIR/frame.b64" \
-        '{session_id: $sid, profile: $prof, inspect_kind: "video", video_analysis: $video, frame_b64: $frame}'
+      encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "compact"
+      jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson video "$VID_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+        '{session_id: $sid, profile: $prof, inspect_kind: "video", video_analysis: $video, frame_mime: $fmime, frame_b64: $frame}'
       exit 0
     fi
 
     qmp_shot "$WORKDIR" "$WORKDIR/frame.png"
-    base64 -w0 "$WORKDIR/frame.png" > "$WORKDIR/frame.b64" 2>/dev/null || : > "$WORKDIR/frame.b64"
+    encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "compact"
 
     if [[ "$KIND" == "audio" ]]; then
       ALSA_TXT=$("${SSH_CMD[@]}" "head -n 30 /proc/asound/card*/pcm*p/sub*/status /proc/asound/card*/pcm*p/sub*/hw_params 2>/dev/null || true")
       WAV_JSON=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 3.0)
-      jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg alsa "$ALSA_TXT" --argjson wav "$WAV_JSON" --rawfile frame "$WORKDIR/frame.b64" \
-        '{session_id: $sid, profile: $prof, inspect_kind: "audio", pcm_signal: $wav, guest_alsa_status: $alsa, frame_b64: $frame}'
+      jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg alsa "$ALSA_TXT" --argjson wav "$WAV_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+        '{session_id: $sid, profile: $prof, inspect_kind: "audio", pcm_signal: $wav, guest_alsa_status: $alsa, frame_mime: $fmime, frame_b64: $frame}'
       exit 0
     fi
 
@@ -410,23 +568,31 @@ case "$KIND" in
     echo '=== INPUT DEVICES (/proc/bus/input/devices) ==='
     grep -E '^(N: Name|H: Handlers)' /proc/bus/input/devices 2>/dev/null || true
     echo '=== PROCESSES HOLDING /dev/input/event* OR /dev/uinput ==='
-    for fd in /proc/[0-9]*/fd/*; do
-      t=$(readlink "$fd" 2>/dev/null || true)
-      if [[ "$t" == /dev/input/* || "$t" == /dev/uinput ]]; then
-        p=$(echo "$fd" | cut -d/ -f3)
-        echo "PID $p ($(cat /proc/$p/comm 2>/dev/null)): $t"
-      fi
-    done | sort -u
+    ls -l /proc/[0-9]*/fd/ 2>/dev/null | awk '
+      /^\/proc\/[0-9]+\/fd\/:/ { split($0, a, "/"); pid=a[3]; next }
+      /-> \/dev\/(input\/|uinput)/ {
+        cmd=""; getline cmd < ("/proc/" pid "/comm"); close("/proc/" pid "/comm");
+        print "PID " pid " (" cmd "): " $NF
+      }
+    ' | sort -u
     ;;
-  maps) grep -E '\.so|gl4es|box64|gmloader' /proc/[0-9]*/maps 2>/dev/null | awk '{print $NF}' | sort -u | head -n 80 ;;
+  maps) grep -E '\.so|gl4es|box64|gmloader|libunity|libmono' /proc/[0-9]*/maps 2>/dev/null | awk '{print $NF}' | sort -u | head -n 80 ;;
   psi)  head -n 20 /proc/pressure/memory /proc/pressure/cpu /proc/meminfo 2>/dev/null ;;
-  log)  tail -n 100 /tmp/port.log 2>/dev/null || echo '(empty)' ;;
+  log)
+    echo '=== /tmp/port.log ==='
+    tail -n 60 /tmp/port.log 2>/dev/null || echo '(empty)'
+    ext_log=$(find "$PORTS_DIR" -maxdepth 3 -newer /tmp/port.start_marker -type f \( -name 'log.txt' -o -name '*.log' \) ! -path '*/PortMaster/*' 2>/dev/null | head -n 1 || true)
+    if [[ -n "$ext_log" && -f "$ext_log" ]]; then
+      echo "=== ${ext_log} ==="
+      tail -n 80 "$ext_log"
+    fi
+    ;;
   *)    ps -eo pid,ppid,rss,pcpu,comm --sort=-rss | head -n 25 ;;
 esac
 EOF
 )
-    jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg kind "$KIND" --arg out "$DIAG" --rawfile frame "$WORKDIR/frame.b64" \
-      '{session_id: $sid, profile: $prof, inspect_kind: $kind, output: $out, frame_b64: $frame}'
+    jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg kind "$KIND" --arg out "$DIAG" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+      '{session_id: $sid, profile: $prof, inspect_kind: $kind, output: $out, frame_mime: $fmime, frame_b64: $frame}'
     ;;
 
   close)
@@ -449,7 +615,7 @@ EOF
     TEARDOWN_JSON=$(audit_teardown_json 2>/dev/null || echo '{}')
     echo "$TEARDOWN_JSON" | jq empty 2>/dev/null || TEARDOWN_JSON='{}'
     qmp_shot "$WORKDIR" "$WORKDIR/final.png" 2>/dev/null || true
-    base64 -w0 "$WORKDIR/final.png" > "$WORKDIR/final.b64" 2>/dev/null || : > "$WORKDIR/final.b64"
+    encode_frame_b64 "$WORKDIR" "$WORKDIR/final.png" "compact"
 
     rm -rf "$WORKDIR/guest-shaders" && mkdir -p "$WORKDIR/guest-shaders"
     "${SSH_CMD[@]}" "tar -C /tmp/port-shaders -cf - . 2>/dev/null" 2>/dev/null | tar -C "$WORKDIR/guest-shaders" -xf - 2>/dev/null || true
@@ -464,7 +630,8 @@ EOF
       --argjson shaders "$SHADER_JSON" \
       --argjson audio "$AUDIO_FINAL" \
       --argjson teardown "$TEARDOWN_JSON" \
-      --rawfile frame "$WORKDIR/final.b64" \
+      --arg fmime "$FRAME_MIME" \
+      --rawfile frame "$WORKDIR/frame.b64" \
       '{
         session_id: $sid,
         profile: $prof,
@@ -474,6 +641,7 @@ EOF
         audio_summary: $audio,
         shader_validation: $shaders,
         mali_shader_errors: ($shaders.shader_errors // 0),
+        frame_mime: $fmime,
         frame_b64: $frame
       }')
 

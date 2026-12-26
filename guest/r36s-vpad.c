@@ -1,20 +1,26 @@
-// guest/r36s-vpad.c — Universal Virtual Gamepad + Absolute Mouse uinput daemon for PortMaster QEMU Bench
+// guest/r36s-vpad.c — Universal Virtual Gamepad + Mouse + Keyboard uinput daemon for PortMaster QEMU Bench (v2)
 // Static ARM64 build: gcc -O2 -static -Wall -o r36s-vpad.aarch64 guest/r36s-vpad.c
 //
 // Configurable via environment variables (defaults match R36S):
-//   VPAD_NAME    (default: "GO-Super Gamepad")
-//   VPAD_VENDOR  (default: "0x484b")
-//   VPAD_PRODUCT (default: "0x1100")
+//   VPAD_NAME    (default: "GO-Super Gamepad"; Xbox profile: "Microsoft X-Box 360 pad")
+//   VPAD_VENDOR  (default: "0x484b"; Xbox profile: "0x045e")
+//   VPAD_PRODUCT (default: "0x1100"; Xbox profile: "0x028e")
+//   VPAD_VERSION (default: "0x0100"; Xbox profile: "0x0114")
+//   VPAD_BUS     ("host" [default] or "usb")
+//   VPAD_LAYOUT  ("nintendo" [default, R36S] or "xbox" [1:1 Linux xpad 11-btn + analog triggers + hat])
 //   VPAD_WIDTH   (default: "640")
 //   VPAD_HEIGHT  (default: "480")
 //
 // Control FIFO: /run/r36s-vpad.fifo
 // Commands:
 //   tap BTN [ms] | down BTN | up BTN | chord B1 B2 [ms]
-//   stick L|R x y [ms] | dpad x y [ms]
+//   stick L|R x y [ms] | dpad x y [ms] | trigger L|R 0..255 [ms]
+//   key NAME [ms] | kdown NAME | kup NAME
 //   mouse_move x y | mouse_click x y | mouse_rclick [x y] | mouse_wheel delta
 //   reset
+#include <ctype.h>
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <linux/uinput.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,11 +30,45 @@
 
 static int g_width = 640;
 static int g_height = 480;
+static int g_xbox_layout = 0;
 
-static const int ALL_BTNS[] = {
+// R36S / Nintendo-style handheld layout (16 digital buttons + sticks + hat)
+static const int NINTENDO_BTNS[] = {
     BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR,
-    BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR,
+    BTN_TL2, BTN_TR2, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR,
     BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT
+};
+
+// Standard Linux xpad Xbox 360 layout (exact 11 buttons + ABS_Z/ABS_RZ triggers + ABS_HAT0X/Y)
+// Matches SDL2 built-in mapping 030000005e0400008e02000014010000 with zero button-index drift!
+static const int XBOX_BTNS[] = {
+    BTN_SOUTH, BTN_EAST, BTN_WEST, BTN_NORTH, BTN_TL, BTN_TR,
+    BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR
+};
+
+typedef struct {
+    const char *name;
+    int code;
+} KeyMap;
+
+static const KeyMap KEY_TABLE[] = {
+    {"ESC", KEY_ESC}, {"ESCAPE", KEY_ESC}, {"ENTER", KEY_ENTER}, {"RETURN", KEY_ENTER},
+    {"SPACE", KEY_SPACE}, {"TAB", KEY_TAB}, {"BACKSPACE", KEY_BACKSPACE},
+    {"UP", KEY_UP}, {"DOWN", KEY_DOWN}, {"LEFT", KEY_LEFT}, {"RIGHT", KEY_RIGHT},
+    {"LSHIFT", KEY_LEFTSHIFT}, {"RSHIFT", KEY_RIGHTSHIFT},
+    {"LCTRL", KEY_LEFTCTRL}, {"RCTRL", KEY_RIGHTCTRL},
+    {"LALT", KEY_LEFTALT}, {"RALT", KEY_RIGHTALT},
+    {"A", KEY_A}, {"B", KEY_B}, {"C", KEY_C}, {"D", KEY_D}, {"E", KEY_E},
+    {"F", KEY_F}, {"G", KEY_G}, {"H", KEY_H}, {"I", KEY_I}, {"J", KEY_J},
+    {"K", KEY_K}, {"L", KEY_L}, {"M", KEY_M}, {"N", KEY_N}, {"O", KEY_O},
+    {"P", KEY_P}, {"Q", KEY_Q}, {"R", KEY_R}, {"S", KEY_S}, {"T", KEY_T},
+    {"U", KEY_U}, {"V", KEY_V}, {"W", KEY_W}, {"X", KEY_X}, {"Y", KEY_Y}, {"Z", KEY_Z},
+    {"0", KEY_0}, {"1", KEY_1}, {"2", KEY_2}, {"3", KEY_3}, {"4", KEY_4},
+    {"5", KEY_5}, {"6", KEY_6}, {"7", KEY_7}, {"8", KEY_8}, {"9", KEY_9},
+    {"F1", KEY_F1}, {"F2", KEY_F2}, {"F3", KEY_F3}, {"F4", KEY_F4},
+    {"F5", KEY_F5}, {"F6", KEY_F6}, {"F7", KEY_F7}, {"F8", KEY_F8},
+    {"F9", KEY_F9}, {"F10", KEY_F10}, {"F11", KEY_F11}, {"F12", KEY_F12},
+    {NULL, -1}
 };
 
 static void emit(int fd, int type, int code, int val) {
@@ -37,26 +77,6 @@ static void emit(int fd, int type, int code, int val) {
 }
 
 static void sync_ev(int fd) { emit(fd, EV_SYN, SYN_REPORT, 0); }
-
-static int map_btn(const char *name) {
-    if (!strcmp(name, "A")) return BTN_EAST;
-    if (!strcmp(name, "B")) return BTN_SOUTH;
-    if (!strcmp(name, "X")) return BTN_NORTH;
-    if (!strcmp(name, "Y")) return BTN_WEST;
-    if (!strcmp(name, "L1")) return BTN_TL;
-    if (!strcmp(name, "R1")) return BTN_TR;
-    if (!strcmp(name, "L2")) return BTN_TL2;
-    if (!strcmp(name, "R2")) return BTN_TR2;
-    if (!strcmp(name, "L3")) return BTN_THUMBL;
-    if (!strcmp(name, "R3")) return BTN_THUMBR;
-    if (!strcmp(name, "SELECT")) return BTN_SELECT;
-    if (!strcmp(name, "START")) return BTN_START;
-    if (!strcmp(name, "UP")) return BTN_DPAD_UP;
-    if (!strcmp(name, "DOWN")) return BTN_DPAD_DOWN;
-    if (!strcmp(name, "LEFT")) return BTN_DPAD_LEFT;
-    if (!strcmp(name, "RIGHT")) return BTN_DPAD_RIGHT;
-    return -1;
-}
 
 static int clamp(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -83,31 +103,103 @@ static int parse_int_env(const char *key, int fallback) {
     return val > 0 ? val : fallback;
 }
 
+static int map_key(const char *name) {
+    char up[32];
+    size_t n = strlen(name);
+    if (n >= sizeof(up)) n = sizeof(up) - 1;
+    for (size_t i = 0; i < n; i++) up[i] = (char)toupper((unsigned char)name[i]);
+    up[n] = '\0';
+    for (size_t i = 0; KEY_TABLE[i].name != NULL; i++) {
+        if (!strcmp(up, KEY_TABLE[i].name)) return KEY_TABLE[i].code;
+    }
+    return -1;
+}
+
+// Logical action emission supporting both digital buttons and xpad hat/trigger axes
+static int emit_pad_action(int gfd, const char *name, int pressed) {
+    if (g_xbox_layout) {
+        if (!strcmp(name, "A")) { emit(gfd, EV_KEY, BTN_SOUTH, pressed); return 1; }
+        if (!strcmp(name, "B")) { emit(gfd, EV_KEY, BTN_EAST, pressed); return 1; }
+        if (!strcmp(name, "X")) { emit(gfd, EV_KEY, BTN_WEST, pressed); return 1; }
+        if (!strcmp(name, "Y")) { emit(gfd, EV_KEY, BTN_NORTH, pressed); return 1; }
+        if (!strcmp(name, "L1") || !strcmp(name, "LB")) { emit(gfd, EV_KEY, BTN_TL, pressed); return 1; }
+        if (!strcmp(name, "R1") || !strcmp(name, "RB")) { emit(gfd, EV_KEY, BTN_TR, pressed); return 1; }
+        if (!strcmp(name, "L2") || !strcmp(name, "LT")) { emit(gfd, EV_ABS, ABS_Z, pressed ? 255 : 0); return 1; }
+        if (!strcmp(name, "R2") || !strcmp(name, "RT")) { emit(gfd, EV_ABS, ABS_RZ, pressed ? 255 : 0); return 1; }
+        if (!strcmp(name, "L3") || !strcmp(name, "LS")) { emit(gfd, EV_KEY, BTN_THUMBL, pressed); return 1; }
+        if (!strcmp(name, "R3") || !strcmp(name, "RS")) { emit(gfd, EV_KEY, BTN_THUMBR, pressed); return 1; }
+        if (!strcmp(name, "SELECT") || !strcmp(name, "BACK")) { emit(gfd, EV_KEY, BTN_SELECT, pressed); return 1; }
+        if (!strcmp(name, "START")) { emit(gfd, EV_KEY, BTN_START, pressed); return 1; }
+        if (!strcmp(name, "GUIDE") || !strcmp(name, "MODE")) { emit(gfd, EV_KEY, BTN_MODE, pressed); return 1; }
+        if (!strcmp(name, "UP"))    { emit(gfd, EV_ABS, ABS_HAT0Y, pressed ? -1 : 0); return 1; }
+        if (!strcmp(name, "DOWN"))  { emit(gfd, EV_ABS, ABS_HAT0Y, pressed ? 1 : 0); return 1; }
+        if (!strcmp(name, "LEFT"))  { emit(gfd, EV_ABS, ABS_HAT0X, pressed ? -1 : 0); return 1; }
+        if (!strcmp(name, "RIGHT")) { emit(gfd, EV_ABS, ABS_HAT0X, pressed ? 1 : 0); return 1; }
+        return 0;
+    }
+
+    // Nintendo / R36S layout
+    if (!strcmp(name, "A")) { emit(gfd, EV_KEY, BTN_EAST, pressed); return 1; }
+    if (!strcmp(name, "B")) { emit(gfd, EV_KEY, BTN_SOUTH, pressed); return 1; }
+    if (!strcmp(name, "X")) { emit(gfd, EV_KEY, BTN_NORTH, pressed); return 1; }
+    if (!strcmp(name, "Y")) { emit(gfd, EV_KEY, BTN_WEST, pressed); return 1; }
+    if (!strcmp(name, "L1") || !strcmp(name, "LB")) { emit(gfd, EV_KEY, BTN_TL, pressed); return 1; }
+    if (!strcmp(name, "R1") || !strcmp(name, "RB")) { emit(gfd, EV_KEY, BTN_TR, pressed); return 1; }
+    if (!strcmp(name, "L2") || !strcmp(name, "LT")) { emit(gfd, EV_KEY, BTN_TL2, pressed); return 1; }
+    if (!strcmp(name, "R2") || !strcmp(name, "RT")) { emit(gfd, EV_KEY, BTN_TR2, pressed); return 1; }
+    if (!strcmp(name, "L3") || !strcmp(name, "LS")) { emit(gfd, EV_KEY, BTN_THUMBL, pressed); return 1; }
+    if (!strcmp(name, "R3") || !strcmp(name, "RS")) { emit(gfd, EV_KEY, BTN_THUMBR, pressed); return 1; }
+    if (!strcmp(name, "SELECT") || !strcmp(name, "BACK")) { emit(gfd, EV_KEY, BTN_SELECT, pressed); return 1; }
+    if (!strcmp(name, "START")) { emit(gfd, EV_KEY, BTN_START, pressed); return 1; }
+    if (!strcmp(name, "GUIDE") || !strcmp(name, "MODE")) { emit(gfd, EV_KEY, BTN_MODE, pressed); return 1; }
+    if (!strcmp(name, "UP"))    { emit(gfd, EV_KEY, BTN_DPAD_UP, pressed); return 1; }
+    if (!strcmp(name, "DOWN"))  { emit(gfd, EV_KEY, BTN_DPAD_DOWN, pressed); return 1; }
+    if (!strcmp(name, "LEFT"))  { emit(gfd, EV_KEY, BTN_DPAD_LEFT, pressed); return 1; }
+    if (!strcmp(name, "RIGHT")) { emit(gfd, EV_KEY, BTN_DPAD_RIGHT, pressed); return 1; }
+    return 0;
+}
+
 static int create_gamepad(void) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) return -1;
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
-    for (size_t i = 0; i < sizeof(ALL_BTNS) / sizeof(ALL_BTNS[0]); i++)
-        ioctl(fd, UI_SET_KEYBIT, ALL_BTNS[i]);
+    if (g_xbox_layout) {
+        for (size_t i = 0; i < sizeof(XBOX_BTNS) / sizeof(XBOX_BTNS[0]); i++)
+            ioctl(fd, UI_SET_KEYBIT, XBOX_BTNS[i]);
+    } else {
+        for (size_t i = 0; i < sizeof(NINTENDO_BTNS) / sizeof(NINTENDO_BTNS[0]); i++)
+            ioctl(fd, UI_SET_KEYBIT, NINTENDO_BTNS[i]);
+    }
 
     ioctl(fd, UI_SET_EVBIT, EV_ABS);
     setup_abs(fd, ABS_X, -32768, 32767);
     setup_abs(fd, ABS_Y, -32768, 32767);
+    if (g_xbox_layout) {
+        setup_abs(fd, ABS_Z, 0, 255);
+    }
     setup_abs(fd, ABS_RX, -32768, 32767);
     setup_abs(fd, ABS_RY, -32768, 32767);
+    if (g_xbox_layout) {
+        setup_abs(fd, ABS_RZ, 0, 255);
+    }
     setup_abs(fd, ABS_HAT0X, -1, 1);
     setup_abs(fd, ABS_HAT0Y, -1, 1);
 
     const char *name = getenv("VPAD_NAME");
-    if (!name || !*name) name = "GO-Super Gamepad";
+    if (!name || !*name) name = g_xbox_layout ? "Microsoft X-Box 360 pad" : "GO-Super Gamepad";
+
+    const char *bus_env = getenv("VPAD_BUS");
+    unsigned short bustype = g_xbox_layout ? BUS_USB : BUS_HOST;
+    if (bus_env && !strcmp(bus_env, "usb")) bustype = BUS_USB;
+    else if (bus_env && !strcmp(bus_env, "host")) bustype = BUS_HOST;
 
     struct uinput_setup usetup = {0};
     snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "%s", name);
-    usetup.id.bustype = BUS_HOST;
-    usetup.id.vendor  = parse_hex_env("VPAD_VENDOR", 0x484b);
-    usetup.id.product = parse_hex_env("VPAD_PRODUCT", 0x1100);
-    usetup.id.version = 0x0100;
+    usetup.id.bustype = bustype;
+    usetup.id.vendor  = parse_hex_env("VPAD_VENDOR", g_xbox_layout ? 0x045e : 0x484b);
+    usetup.id.product = parse_hex_env("VPAD_PRODUCT", g_xbox_layout ? 0x028e : 0x1100);
+    usetup.id.version = parse_hex_env("VPAD_VERSION", g_xbox_layout ? 0x0114 : 0x0100);
     ioctl(fd, UI_DEV_SETUP, &usetup);
     ioctl(fd, UI_DEV_CREATE);
     return fd;
@@ -132,17 +224,43 @@ static int create_mouse(void) {
     struct uinput_setup usetup = {0};
     snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "PortMaster Virtual Mouse");
     usetup.id.bustype = BUS_USB;
-    usetup.id.vendor  = parse_hex_env("VPAD_VENDOR", 0x484b);
-    usetup.id.product = (unsigned short)(parse_hex_env("VPAD_PRODUCT", 0x1100) + 1);
+    usetup.id.vendor  = 0x484b;
+    usetup.id.product = 0x1101;
     usetup.id.version = 0x0100;
     ioctl(fd, UI_DEV_SETUP, &usetup);
     ioctl(fd, UI_DEV_CREATE);
     return fd;
 }
 
-static void reset_all(int gfd, int mfd) {
-    for (size_t i = 0; i < sizeof(ALL_BTNS) / sizeof(ALL_BTNS[0]); i++)
-        emit(gfd, EV_KEY, ALL_BTNS[i], 0);
+static int create_keyboard(void) {
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    for (size_t i = 0; KEY_TABLE[i].name != NULL; i++)
+        ioctl(fd, UI_SET_KEYBIT, KEY_TABLE[i].code);
+
+    struct uinput_setup usetup = {0};
+    snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "PortMaster Virtual Keyboard");
+    usetup.id.bustype = BUS_USB;
+    usetup.id.vendor  = 0x484b;
+    usetup.id.product = 0x1102;
+    usetup.id.version = 0x0100;
+    ioctl(fd, UI_DEV_SETUP, &usetup);
+    ioctl(fd, UI_DEV_CREATE);
+    return fd;
+}
+
+static void reset_all(int gfd, int mfd, int kfd) {
+    if (g_xbox_layout) {
+        for (size_t i = 0; i < sizeof(XBOX_BTNS) / sizeof(XBOX_BTNS[0]); i++)
+            emit(gfd, EV_KEY, XBOX_BTNS[i], 0);
+        emit(gfd, EV_ABS, ABS_Z, 0);
+        emit(gfd, EV_ABS, ABS_RZ, 0);
+    } else {
+        for (size_t i = 0; i < sizeof(NINTENDO_BTNS) / sizeof(NINTENDO_BTNS[0]); i++)
+            emit(gfd, EV_KEY, NINTENDO_BTNS[i], 0);
+    }
     emit(gfd, EV_ABS, ABS_X, 0);
     emit(gfd, EV_ABS, ABS_Y, 0);
     emit(gfd, EV_ABS, ABS_RX, 0);
@@ -156,15 +274,23 @@ static void reset_all(int gfd, int mfd) {
         emit(mfd, EV_KEY, BTN_MIDDLE, 0);
         sync_ev(mfd);
     }
+    if (kfd >= 0) {
+        for (size_t i = 0; KEY_TABLE[i].name != NULL; i++)
+            emit(kfd, EV_KEY, KEY_TABLE[i].code, 0);
+        sync_ev(kfd);
+    }
 }
 
 int main(void) {
     g_width = parse_int_env("VPAD_WIDTH", 640);
     g_height = parse_int_env("VPAD_HEIGHT", 480);
+    const char *layout = getenv("VPAD_LAYOUT");
+    if (layout && !strcmp(layout, "xbox")) g_xbox_layout = 1;
 
     int gfd = create_gamepad();
     if (gfd < 0) return 1;
     int mfd = create_mouse();
+    int kfd = create_keyboard();
 
     unlink("/run/r36s-vpad.fifo");
     mkfifo("/run/r36s-vpad.fifo", 0666);
@@ -172,30 +298,31 @@ int main(void) {
     int fifo = open("/run/r36s-vpad.fifo", O_RDWR);
     FILE *fp = fdopen(fifo, "r");
 
-    char line[128], b1[16], b2[16], side[8];
+    char line[128], b1[24], b2[24], side[8];
     while (fgets(line, sizeof(line), fp)) {
-        int ms = 120, x = 0, y = 0, hold_ms = 0, delta = 0;
+        int ms = 120, x = 0, y = 0, hold_ms = 0, delta = 0, val = 0;
         if (!strncmp(line, "reset", 5)) {
-            reset_all(gfd, mfd);
-        } else if (sscanf(line, "tap %15s %d", b1, &ms) >= 1) {
-            int c = map_btn(b1);
-            if (c >= 0) {
-                emit(gfd, EV_KEY, c, 1); sync_ev(gfd);
+            reset_all(gfd, mfd, kfd);
+        } else if (sscanf(line, "tap %23s %d", b1, &ms) >= 1) {
+            if (emit_pad_action(gfd, b1, 1)) {
+                sync_ev(gfd);
                 usleep(ms * 1000);
-                emit(gfd, EV_KEY, c, 0); sync_ev(gfd);
+                emit_pad_action(gfd, b1, 0);
+                sync_ev(gfd);
             }
-        } else if (sscanf(line, "down %15s", b1) == 1) {
-            int c = map_btn(b1);
-            if (c >= 0) { emit(gfd, EV_KEY, c, 1); sync_ev(gfd); }
-        } else if (sscanf(line, "up %15s", b1) == 1) {
-            int c = map_btn(b1);
-            if (c >= 0) { emit(gfd, EV_KEY, c, 0); sync_ev(gfd); }
-        } else if (sscanf(line, "chord %15s %15s %d", b1, b2, &ms) >= 2) {
-            int c1 = map_btn(b1), c2 = map_btn(b2);
-            if (c1 >= 0 && c2 >= 0) {
-                emit(gfd, EV_KEY, c1, 1); emit(gfd, EV_KEY, c2, 1); sync_ev(gfd);
+        } else if (sscanf(line, "down %23s", b1) == 1) {
+            if (emit_pad_action(gfd, b1, 1)) sync_ev(gfd);
+        } else if (sscanf(line, "up %23s", b1) == 1) {
+            if (emit_pad_action(gfd, b1, 0)) sync_ev(gfd);
+        } else if (sscanf(line, "chord %23s %23s %d", b1, b2, &ms) >= 2) {
+            int ok1 = emit_pad_action(gfd, b1, 1);
+            int ok2 = emit_pad_action(gfd, b2, 1);
+            if (ok1 && ok2) {
+                sync_ev(gfd);
                 usleep(ms * 1000);
-                emit(gfd, EV_KEY, c1, 0); emit(gfd, EV_KEY, c2, 0); sync_ev(gfd);
+                emit_pad_action(gfd, b1, 0);
+                emit_pad_action(gfd, b2, 0);
+                sync_ev(gfd);
             }
         } else if (sscanf(line, "stick %7s %d %d %d", side, &x, &y, &hold_ms) >= 3) {
             int ax = (side[0] == 'R') ? ABS_RX : ABS_X;
@@ -207,6 +334,24 @@ int main(void) {
                 usleep(hold_ms * 1000);
                 emit(gfd, EV_ABS, ax, 0); emit(gfd, EV_ABS, ay, 0); sync_ev(gfd);
             }
+        } else if (sscanf(line, "trigger %7s %d %d", side, &val, &hold_ms) >= 2) {
+            int ax = (side[0] == 'R') ? ABS_RZ : ABS_Z;
+            if (g_xbox_layout) {
+                emit(gfd, EV_ABS, ax, clamp(val, 0, 255));
+                sync_ev(gfd);
+                if (hold_ms > 0) {
+                    usleep(hold_ms * 1000);
+                    emit(gfd, EV_ABS, ax, 0); sync_ev(gfd);
+                }
+            } else {
+                int code = (side[0] == 'R') ? BTN_TR2 : BTN_TL2;
+                emit(gfd, EV_KEY, code, val > 127 ? 1 : 0);
+                sync_ev(gfd);
+                if (hold_ms > 0) {
+                    usleep(hold_ms * 1000);
+                    emit(gfd, EV_KEY, code, 0); sync_ev(gfd);
+                }
+            }
         } else if (sscanf(line, "dpad %d %d %d", &x, &y, &hold_ms) >= 2) {
             emit(gfd, EV_ABS, ABS_HAT0X, clamp(x, -1, 1));
             emit(gfd, EV_ABS, ABS_HAT0Y, clamp(y, -1, 1));
@@ -215,6 +360,19 @@ int main(void) {
                 usleep(hold_ms * 1000);
                 emit(gfd, EV_ABS, ABS_HAT0X, 0); emit(gfd, EV_ABS, ABS_HAT0Y, 0); sync_ev(gfd);
             }
+        } else if (kfd >= 0 && sscanf(line, "key %23s %d", b1, &ms) >= 1) {
+            int kc = map_key(b1);
+            if (kc >= 0) {
+                emit(kfd, EV_KEY, kc, 1); sync_ev(kfd);
+                usleep(ms * 1000);
+                emit(kfd, EV_KEY, kc, 0); sync_ev(kfd);
+            }
+        } else if (kfd >= 0 && sscanf(line, "kdown %23s", b1) == 1) {
+            int kc = map_key(b1);
+            if (kc >= 0) { emit(kfd, EV_KEY, kc, 1); sync_ev(kfd); }
+        } else if (kfd >= 0 && sscanf(line, "kup %23s", b1) == 1) {
+            int kc = map_key(b1);
+            if (kc >= 0) { emit(kfd, EV_KEY, kc, 0); sync_ev(kfd); }
         } else if (mfd >= 0 && sscanf(line, "mouse_move %d %d", &x, &y) == 2) {
             emit(mfd, EV_ABS, ABS_X, clamp(x, 0, g_width));
             emit(mfd, EV_ABS, ABS_Y, clamp(y, 0, g_height));

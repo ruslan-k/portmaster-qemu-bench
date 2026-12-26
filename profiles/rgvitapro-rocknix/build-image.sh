@@ -141,6 +141,9 @@ Type=simple
 Environment="VPAD_NAME=${VPAD_NAME}"
 Environment=VPAD_VENDOR=${VPAD_VENDOR}
 Environment=VPAD_PRODUCT=${VPAD_PRODUCT}
+Environment=VPAD_VERSION=${VPAD_VERSION:-0x0100}
+Environment=VPAD_BUS=${VPAD_BUS:-host}
+Environment=VPAD_LAYOUT=${VPAD_LAYOUT:-nintendo}
 Environment=VPAD_WIDTH=${DISPLAY_WIDTH}
 Environment=VPAD_HEIGHT=${DISPLAY_HEIGHT}
 ExecStart=/usr/local/bin/r36s-vpad
@@ -157,7 +160,8 @@ for svc in essway.service emustation.service; do
   sudo ln -sf /dev/null "$WORKDIR/dst_p2/etc/systemd/system/$svc"
 done
 
-sudo mkdir -p "$WORKDIR/dst_p3/.ssh" "$WORKDIR/dst_p3/roms" "$WORKDIR/dst_p3/.config/modules-load.d" "$WORKDIR/dst_p3/.config/system/configs" "$WORKDIR/dst_p3/.cache/services" "$WORKDIR/dst_p3/.cache/ssh"
+sudo mkdir -p "$WORKDIR/dst_p3/.ssh" "$WORKDIR/dst_p3/roms" "$WORKDIR/dst_p3/.config/modules-load.d" "$WORKDIR/dst_p3/.config/system/configs" "$WORKDIR/dst_p3/.config/PortMaster" "$WORKDIR/dst_p3/.cache/services" "$WORKDIR/dst_p3/.cache/ssh"
+sudo ln -sf /usr/config/SDL-GameControllerDB/gamecontrollerdb.txt "$WORKDIR/dst_p3/.config/PortMaster/gamecontrollerdb.txt"
 cat ~/.ssh/id_ed25519.pub | sudo tee "$WORKDIR/dst_p3/.ssh/authorized_keys" >/dev/null
 sudo chmod 700 "$WORKDIR/dst_p3/.ssh"
 sudo chmod 600 "$WORKDIR/dst_p3/.ssh/authorized_keys"

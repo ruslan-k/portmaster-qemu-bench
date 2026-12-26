@@ -53,6 +53,7 @@ QEMU_ARGS=(
   -device virtio-blk-pci,drive=sysdisk
   -drive "file=$WORKDIR/ports.qcow2,format=qcow2,if=none,id=romsdisk,cache=unsafe,throttling.group=sdcard_io"
   -device virtio-blk-pci,drive=romsdisk
+  -device virtio-scsi-pci,id=scsi0
   -device "virtio-gpu-gl-pci,xres=${DISPLAY_WIDTH},yres=${DISPLAY_HEIGHT}"
   -display "egl-headless,rendernode=${RENDER_NODE}"
   -vnc "unix:$WORKDIR/vnc.sock"

@@ -35,7 +35,13 @@ See **[`docs/ADDING_DEVICES.md`](docs/ADDING_DEVICES.md)** for a complete guide 
 - **True CFW Environments (Not Containers):** Boots real **Arch-R** and **ROCKNIX** userspace (`systemd`, `Sway` Wayland compositor, `PipeWire`, real `PortMaster` `control.txt` / `funcs.txt` / `gptokeyb` / `gptokeyb2`, patched `/proc/device-tree/model`, hidden `/usr/lib/libGL.so.1` to catch missing `gl4es`).
 - **Hardware-Accelerated Headless VirGL:** Renders guest OpenGL ES 2.0/3.1 on the host GPU via `virtio-gpu-gl-pci` + `-display egl-headless,rendernode=/dev/dri/renderD128` — works over headless SSH with no desktop login required.
 - **Instant Warm-Pool & Isolated CoW Slots:** Each VM runs from thin CoW `qcow2` overlays inside `/dev/shm` tmpfs (`~50 MiB` per idle slot), pinned to isolated physical CPU cores (`get-slot-cpus.sh`), with separate throttled exFAT `EASYROMS` virtual microSD (`ports.qcow2`) and lease-holder TTL watchdogs.
-- **Virtual Gamepad + Absolute Mouse (`guest/r36s-vpad.c`):** Native static ARM64 `uinput` daemon exposing both the device gamepad (`GO-Super Gamepad` or custom VID/PID) and a resolution-matched `PortMaster Virtual Mouse` (`mouse_move`, `mouse_click`, `mouse_rclick`, `mouse_wheel`, `tap`, `down`, `up`, `chord`, `stick`, `dpad`, `reset`).
+- **Instant 0.1s Multi-GB Port Hot-Plug (`host/make-port-disk.sh` + QMP `virtio-scsi-pci`):** Build a read-only exFAT `.qcow2` once on host NVMe (`make-port-disk.sh`) and attach a thin CoW overlay via `port_disk: "<name>"` in **< 0.2 seconds** with zero `/dev/shm` bloat (verified live with the **8.0 GB Nine Sols** Unity port on virtual RG Vita PRO!).
+- **Virtual Gamepad + Analog Triggers + Mouse + Keyboard (`guest/r36s-vpad.c` v2):** Native static ARM64 `uinput` daemon supporting both **Nintendo / R36S (`GO-Super Gamepad`)** and **1:1 Linux `xpad` Xbox 360 (`Microsoft X-Box 360 pad`, `045e:028e`, `ABS_Z`/`ABS_RZ` triggers, `ABS_HAT0X`/`Y`, `BTN_MODE`)** layouts, plus `PortMaster Virtual Mouse` and `PortMaster Virtual Keyboard` (`key`/`kdown`/`kup`).
+- **Playtest-Optimized MCP Media & Logs (`v3.2.0`):**
+  - `frame_mode`: `compact` (960px JPEG ~35–55 KB — 40× smaller than 1080p PNG), `full` (native lossless PNG), `strip` (labeled 2×2 storyboard contact sheet via `capture` checkpoints inside compound `step` macros!), or `none`.
+  - Auto port-log discovery (tails both `/tmp/port.log` and `$GAMEDIR/log.txt`) with automatic `[hitch]` suppression and consecutive duplicate line collapsing (`[x20]`).
+  - `wait_log REGEX [timeout_sec]` action inside `step` to block until heavy Unity/Godot scenes finish loading without guesswork.
+  - Hot-patch overlay (`r36s_session_patch`) + `r36s_session_relaunch` + fast ad-hoc guest shell (`r36s_session_exec`) for sub-second iteration cycles on multi-GB games.
 - **Real Media & Teardown Audits (`host/analyze-media.py`):**
   - Live WAV PCM RMS dBFS & peak detection directly from QEMU HDA audio (catches muted/broken PipeWire/ALSA pipelines).
   - Framebuffer resolution, active bounding-box & 300 ms motion checks (catches black screens, freezes, and unscaled quarter-screen viewports).
@@ -114,19 +120,40 @@ Add `mcp/portmaster_bench_mcp.py` to your MCP config (e.g. `~/.gemini/config/mcp
 }
 ```
 
-## MCP Tools Reference
+## MCP Tools Reference (v3.2.0)
 
 | Tool | Description |
 |---|---|
-| `r36s_list_profiles` | List all configured device/CFW profiles (`r36s-archr`, `rgvitapro-rocknix`, custom), specs, image readiness, and warm slot counts |
+| `r36s_list_profiles` | List all configured device/CFW profiles (`r36s-archr`, `rgvitapro-rocknix`, custom), specs, warm slot counts, and cached instant-mount `port_disk` images |
 | `r36s_lint_port` | Local pre-flight PortMaster static linter (CRLF, symlinks, `shellcheck -S error`, `control.txt`/`pm_finish`, ELF arch/SONAME, `port.json`, `gameinfo.xml`, screenshot, 90 MB limit) |
 | `r36s_pool_status` | Show warm READY slots per profile, active session IDs, and free `/dev/shm` |
-| `r36s_session_start` | Claim a warm VM slot (`profile: "r36s-archr"` or `"rgvitapro-rocknix"`), deploy & launch a port, return `session_id`, telemetry & PNG frame |
-| `r36s_session_step` | Send gamepad (`tap`/`chord`/`stick`/`dpad`) and/or mouse (`mouse_move`/`mouse_click`/`mouse_rclick`/`mouse_wheel`) actions, return fresh PNG, audio RMS & delta logs |
+| `r36s_session_start` | Claim a warm VM slot (`profile: "r36s-archr"` or `"rgvitapro-rocknix"`), deploy via tar archive OR 0.1s CoW `port_disk`, optionally inject `env` overrides (`{"UA_FPS":"1"}`), return `session_id`, telemetry & frame (`frame_mode: compact\|full\|none`) |
+| `r36s_session_step` | Execute compound gamepad/trigger/stick/keyboard/mouse macros (`tap`, `down`, `up`, `chord`, `stick`, `trigger`, `dpad`, `key`, `mouse_*`, `capture`, `wait_log`, `sleep`), returning compact JPEG or 2×2 storyboard `strip`, live audio RMS & filtered `log_delta` |
+| `r36s_session_patch` | Upload a small changed-file overlay (`.sh`, shaders, `.dll`, `port.env`) into a running session in `< 0.5s` without re-uploading multi-GB assets |
+| `r36s_session_exec` | Run a fast diagnostic shell command inside a live guest VM without capturing a video frame |
 | `r36s_session_inspect` | Read-only inspection: `ps`, `maps`, `psi`, `log`, `audio` (ALSA + live WAV RMS), `video` (bbox + 300 ms motion), `saves` (exFAT writes + `$HOME` leaks), `input` (`gptokeyb` + `/dev/input/event*` holders) |
-| `r36s_session_relaunch` | Exit via `SELECT+START`, audit teardown, and relaunch inside the **same** VM & exFAT disk to verify save/settings persistence |
-| `r36s_session_close` | Final audio check, `SELECT+START` exit test, teardown audit, guest GLES shader validation, and slot teardown/replenishment |
+| `r36s_session_relaunch` | Exit via `SELECT+START`, audit teardown, and relaunch inside the **same** VM & exFAT disk (preserving hot-patches, `env`, and saves) |
+| `r36s_session_close` | Final audio check, `SELECT+START` exit test, BusyBox-safe teardown audit, guest GLES shader validation, and slot teardown/replenishment |
 | `r36s_test_port` | One-shot batch run returning 3 PNG frames (boot, in-game, post-exit), audio RMS, memory/OOM stats, and shader diagnostics |
+
+## Multi-GB Port Workflow (e.g. Unity / Nine Sols 8 GB)
+
+```bash
+# 1. Stage unpacked port once on worker host and pack reusable read-only exFAT CoW backing disk (~6s on NVMe):
+~/r36s-bench/make-port-disk.sh ~/r36s-bench/test-ports/ninesols-stage ninesols-rgvitapro 16G
+
+# 2. Launch via MCP in 0.1s with CoW hot-plug (zero 8 GB upload, zero /dev/shm bloat!):
+#    r36s_session_start(port_disk="ninesols-rgvitapro", launch_script="Nine Sols.sh",
+#                       profile="rgvitapro-rocknix", frame_mode="compact", env={"UA_FPS":"1"})
+# 3. Play using compound storyboard steps (`capture` -> 2x2 JPEG contact sheet ~50KB per turn).
+# 4. Iterate on scripts/shaders/DLLs in <1s via `r36s_session_patch` + `r36s_session_relaunch`.
+```
+
+## Real-Time Gameplay Roadmap (v3.3 Ideas)
+
+- **Freeze-While-Thinking (`QMP stop`/`cont`)**: Pause virtual guest time during LLM inference so agents achieve 0 ms effective reaction latency during boss parries and tight platforming.
+- **`virtio-serial` Input Channel (`vpad.sock`)**: Replace guest SSH inside `step` with a direct host Unix socket to `/dev/virtio-ports/org.portmaster.vpad` for `< 1 ms` input latency and zero `sshd` CPU overhead.
+- **QMP VM Checkpoints (`savevm`/`loadvm`)**: Boot heavy Unity games once, checkpoint straight inside gameplay/boss rooms, and reload in ~2–3 seconds across shader/code iterations.
 
 ## Recommended 5-Step Agent Verification Loop
 
