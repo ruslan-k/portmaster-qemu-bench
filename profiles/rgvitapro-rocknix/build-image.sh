@@ -5,10 +5,11 @@ set -euo pipefail
 
 ROCKNIX_IMG_GZ="${1:?Path to ROCKNIX-RK3576.aarch64-*.img.gz required}"
 ALARM_TGZ="${2:?Path to ArchLinuxARM-aarch64-latest.tar.gz required}"
-F41_MESA_DIR="${3:-$HOME/r36s-bench/work/f41-mesa}"
+BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
+[[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
+F41_MESA_DIR="${3:-$BENCH_DIR/work/f41-mesa}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BENCH_DIR="${PM_BENCH_DIR:-$HOME/r36s-bench}"
 BASEDIR="$BENCH_DIR/base/rgvitapro-rocknix"
 WORKDIR="$BENCH_DIR/work/build-rgvitapro-rocknix"
 
@@ -64,7 +65,7 @@ sudo mount "${DST_LOOP}p3" "$WORKDIR/dst_p3"
 
 sudo cp -a "$WORKDIR/sys/." "$WORKDIR/dst_p2/"
 
-echo "[5/6] Injecting kernel modules, VirGL Mesa, r36s-vpad (1920x1080), Sway Virtual-1 fix, and SSH key..."
+echo "[5/6] Injecting kernel modules, VirGL Mesa, pm-vpad (1920x1080), Sway Virtual-1 fix, and SSH key..."
 sudo rm -f "$WORKDIR/dst_p2/usr/lib/modules"
 sudo mkdir -p "$WORKDIR/dst_p2/usr/lib/modules"
 sudo cp -a "$WORKDIR/alarm/usr/lib/modules/"* "$WORKDIR/dst_p2/usr/lib/modules/"
@@ -98,7 +99,7 @@ sudo sed -i 's/DP|HDMI|DSI|eDP/DP|HDMI|DSI|eDP|Virtual/' "$WORKDIR/dst_p2/usr/li
 sudo sed -i 's/systemctl unmask essway.service/true # masked by portmaster-qemu-bench/' "$WORKDIR/dst_p2/usr/lib/autostart/common/111-sway-init"
 
 sudo mkdir -p "$WORKDIR/dst_p2/usr/lib/systemd/system/sway.service.d" "$WORKDIR/dst_p2/usr/lib/systemd/system/local-fs.target.wants"
-sudo tee "$WORKDIR/dst_p2/usr/lib/systemd/system/sway.service.d/99-r36s-bench.conf" >/dev/null <<EOF
+sudo tee "$WORKDIR/dst_p2/usr/lib/systemd/system/sway.service.d/99-pm-bench.conf" >/dev/null <<EOF
 [Service]
 Environment=WLR_DRM_DEVICES=/dev/dri/card0
 Environment=WLR_NO_HARDWARE_CURSORS=1
@@ -108,7 +109,7 @@ EOF
 
 sudo ln -sf ../sway.service "$WORKDIR/dst_p2/usr/lib/systemd/system/multi-user.target.wants/sway.service"
 
-sudo tee "$WORKDIR/dst_p2/usr/lib/systemd/system/r36s-mounts.service" >/dev/null <<EOF
+sudo tee "$WORKDIR/dst_p2/usr/lib/systemd/system/pm-mounts.service" >/dev/null <<EOF
 [Unit]
 Description=Mount /storage (vda3) and /storage/roms (vdb exFAT)
 DefaultDependencies=no
@@ -122,15 +123,17 @@ ExecStart=/bin/sh -c "modprobe exfat 2>/dev/null || true; mkdir -p /storage && m
 [Install]
 WantedBy=local-fs.target
 EOF
-sudo ln -sf ../r36s-mounts.service "$WORKDIR/dst_p2/usr/lib/systemd/system/local-fs.target.wants/r36s-mounts.service"
+sudo ln -sf ../pm-mounts.service "$WORKDIR/dst_p2/usr/lib/systemd/system/local-fs.target.wants/pm-mounts.service"
 
-if [[ -f "$BENCH_DIR/r36s-vpad.aarch64" ]]; then
+VPAD_BIN="$BENCH_DIR/pm-vpad.aarch64"
+[[ ! -f "$VPAD_BIN" && -f "$BENCH_DIR/r36s-vpad.aarch64" ]] && VPAD_BIN="$BENCH_DIR/r36s-vpad.aarch64"
+if [[ -f "$VPAD_BIN" ]]; then
   sudo mkdir -p "$WORKDIR/dst_p2/usr/local/bin"
-  sudo cp "$BENCH_DIR/r36s-vpad.aarch64" "$WORKDIR/dst_p2/usr/local/bin/r36s-vpad"
-  sudo chmod 755 "$WORKDIR/dst_p2/usr/local/bin/r36s-vpad"
+  sudo cp "$VPAD_BIN" "$WORKDIR/dst_p2/usr/local/bin/pm-vpad"
+  sudo chmod 755 "$WORKDIR/dst_p2/usr/local/bin/pm-vpad"
 fi
 
-sudo tee "$WORKDIR/dst_p2/usr/lib/systemd/system/r36s-vpad.service" >/dev/null <<EOF
+sudo tee "$WORKDIR/dst_p2/usr/lib/systemd/system/pm-vpad.service" >/dev/null <<EOF
 [Unit]
 Description=PortMaster Virtual Gamepad and Mouse Daemon (${PROFILE_ID})
 After=systemd-modules-load.service
@@ -144,16 +147,17 @@ Environment=VPAD_PRODUCT=${VPAD_PRODUCT}
 Environment=VPAD_VERSION=${VPAD_VERSION:-0x0100}
 Environment=VPAD_BUS=${VPAD_BUS:-host}
 Environment=VPAD_LAYOUT=${VPAD_LAYOUT:-nintendo}
+Environment=VPAD_FIFO=/run/pm-vpad.fifo
 Environment=VPAD_WIDTH=${DISPLAY_WIDTH}
 Environment=VPAD_HEIGHT=${DISPLAY_HEIGHT}
-ExecStart=/usr/local/bin/r36s-vpad
+ExecStart=/usr/local/bin/pm-vpad
 Restart=always
 RestartSec=1
 
 [Install]
 WantedBy=multi-user.target
 EOF
-sudo ln -sf ../r36s-vpad.service "$WORKDIR/dst_p2/usr/lib/systemd/system/multi-user.target.wants/r36s-vpad.service"
+sudo ln -sf ../pm-vpad.service "$WORKDIR/dst_p2/usr/lib/systemd/system/multi-user.target.wants/pm-vpad.service"
 
 sudo mkdir -p "$WORKDIR/dst_p2/etc/systemd/system"
 for svc in essway.service emustation.service; do
@@ -167,7 +171,7 @@ sudo chmod 700 "$WORKDIR/dst_p3/.ssh"
 sudo chmod 600 "$WORKDIR/dst_p3/.ssh/authorized_keys"
 printf 'SSH_ARGS=""\n' | sudo tee "$WORKDIR/dst_p3/.cache/services/sshd.conf" >/dev/null
 printf 'ssh.enabled=1\nsystem.ssh.enabled=1\n' | sudo tee "$WORKDIR/dst_p3/.config/system/configs/system.cfg" >/dev/null
-printf "uinput\nvirtio_gpu\nsnd_hda_intel\nzram\nexfat\n" | sudo tee "$WORKDIR/dst_p3/.config/modules-load.d/r36s-bench.conf" >/dev/null
+printf "uinput\nvirtio_gpu\nsnd_hda_intel\nzram\nexfat\n" | sudo tee "$WORKDIR/dst_p3/.config/modules-load.d/pm-bench.conf" >/dev/null
 
 sync
 sudo umount "$WORKDIR/sys" "$WORKDIR/src_p1" "$WORKDIR/dst_p2" "$WORKDIR/dst_p3"

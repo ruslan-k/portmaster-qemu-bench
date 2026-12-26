@@ -1,20 +1,21 @@
-// guest/r36s-vpad.c — Universal Virtual Gamepad + Mouse + Keyboard uinput daemon (v3: virtio-serial + FIFO)
-// Static ARM64 build: gcc -O2 -static -Wall -Wextra -o r36s-vpad.aarch64 guest/r36s-vpad.c
+// guest/pm-vpad.c — Universal Virtual Gamepad + Mouse + Keyboard uinput daemon (v4: virtio-serial + FIFO)
+// Static ARM64 build: aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -Werror -o pm-vpad.aarch64 guest/pm-vpad.c
 //
-// Configurable via environment variables (defaults match R36S):
-//   VPAD_NAME    (default: "GO-Super Gamepad"; Xbox profile: "Microsoft X-Box 360 pad")
-//   VPAD_VENDOR  (default: "0x484b"; Xbox profile: "0x045e")
-//   VPAD_PRODUCT (default: "0x1100"; Xbox profile: "0x028e")
-//   VPAD_VERSION (default: "0x0100"; Xbox profile: "0x0114")
-//   VPAD_BUS     ("host" [default] or "usb")
-//   VPAD_LAYOUT  ("nintendo" [default, R36S] or "xbox" [1:1 Linux xpad 11-btn + analog triggers + hat])
+// Configurable via environment variables:
+//   VPAD_NAME    (default: "Microsoft X-Box 360 pad" for xbox, "GO-Super Gamepad" for nintendo)
+//   VPAD_VENDOR  (default: "0x045e" for xbox, "0x484b" for nintendo)
+//   VPAD_PRODUCT (default: "0x028e" for xbox, "0x1100" for nintendo)
+//   VPAD_VERSION (default: "0x0114" for xbox, "0x0100" for nintendo)
+//   VPAD_BUS     ("usb" or "host")
+//   VPAD_LAYOUT  ("nintendo" [default] or "xbox" [1:1 Linux xpad 11-btn + analog triggers + hat])
 //   VPAD_WIDTH   (default: "640")
 //   VPAD_HEIGHT  (default: "480")
 //   VPAD_PORT    (default: "org.portmaster.vpad")
+//   VPAD_FIFO    (default: "/run/pm-vpad.fifo")
 //
 // Control transports (both active simultaneously via poll()):
 //   1. Direct <1ms QEMU virtio-serial port: /dev/virtio-ports/org.portmaster.vpad (or /sys/class/virtio-ports scan)
-//   2. Guest FIFO fallback: /run/r36s-vpad.fifo
+//   2. Guest FIFO fallback: /run/pm-vpad.fifo
 //
 // Commands:
 //   ping (replies PONG) | sync (replies OK)
@@ -135,7 +136,7 @@ static int emit_pad_action(int gfd, const char *name, int pressed) {
         if (!strcmp(name, "R3") || !strcmp(name, "RS")) { emit(gfd, EV_KEY, BTN_THUMBR, pressed); return 1; }
         if (!strcmp(name, "SELECT") || !strcmp(name, "BACK")) { emit(gfd, EV_KEY, BTN_SELECT, pressed); return 1; }
         if (!strcmp(name, "START")) { emit(gfd, EV_KEY, BTN_START, pressed); return 1; }
-        if (!strcmp(name, "GUIDE") || !strcmp(name, "MODE")) { emit(gfd, EV_KEY, BTN_MODE, pressed); return 1; }
+        if (!strcmp(name, "GUIDE") || !strcmp(name, "MODE") || !strcmp(name, "MENU")) { emit(gfd, EV_KEY, BTN_MODE, pressed); return 1; }
         if (!strcmp(name, "UP"))    { emit(gfd, EV_ABS, ABS_HAT0Y, pressed ? -1 : 0); return 1; }
         if (!strcmp(name, "DOWN"))  { emit(gfd, EV_ABS, ABS_HAT0Y, pressed ? 1 : 0); return 1; }
         if (!strcmp(name, "LEFT"))  { emit(gfd, EV_ABS, ABS_HAT0X, pressed ? -1 : 0); return 1; }
@@ -155,7 +156,7 @@ static int emit_pad_action(int gfd, const char *name, int pressed) {
     if (!strcmp(name, "R3") || !strcmp(name, "RS")) { emit(gfd, EV_KEY, BTN_THUMBR, pressed); return 1; }
     if (!strcmp(name, "SELECT") || !strcmp(name, "BACK")) { emit(gfd, EV_KEY, BTN_SELECT, pressed); return 1; }
     if (!strcmp(name, "START")) { emit(gfd, EV_KEY, BTN_START, pressed); return 1; }
-    if (!strcmp(name, "GUIDE") || !strcmp(name, "MODE")) { emit(gfd, EV_KEY, BTN_MODE, pressed); return 1; }
+    if (!strcmp(name, "GUIDE") || !strcmp(name, "MODE") || !strcmp(name, "MENU")) { emit(gfd, EV_KEY, BTN_MODE, pressed); return 1; }
     if (!strcmp(name, "UP"))    { emit(gfd, EV_KEY, BTN_DPAD_UP, pressed); return 1; }
     if (!strcmp(name, "DOWN"))  { emit(gfd, EV_KEY, BTN_DPAD_DOWN, pressed); return 1; }
     if (!strcmp(name, "LEFT"))  { emit(gfd, EV_KEY, BTN_DPAD_LEFT, pressed); return 1; }
@@ -281,9 +282,9 @@ static void reset_all(int gfd, int mfd, int kfd) {
     }
 }
 
-// Discover virtio-serial device node by port name (works even without udev symlinks!)
+// Discover virtio-serial device node by port name (works even without udev symlinks)
 static int open_virtio_port(const char *port_name) {
-    char path[256];
+    char path[320];
     snprintf(path, sizeof(path), "/dev/virtio-ports/%s", port_name);
     int fd = open(path, O_RDWR | O_NONBLOCK);
     if (fd >= 0) return fd;
@@ -293,7 +294,7 @@ static int open_virtio_port(const char *port_name) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strncmp(de->d_name, "vport", 5) != 0) continue;
-        char npath[300], buf[128];
+        char npath[320], buf[128];
         snprintf(npath, sizeof(npath), "/sys/class/virtio-ports/%s/name", de->d_name);
         FILE *f = fopen(npath, "r");
         if (!f) continue;
@@ -448,7 +449,7 @@ static int drain_fd(int fd, LineBuf *lb, int gfd, int mfd, int kfd, int reply_fd
                 }
             }
         } else if (n == 0) {
-            return got_data ? 1 : 0; // EOF / host disconnected
+            return got_data ? 1 : 0;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return got_data ? 1 : 2;
             return -1;
@@ -463,16 +464,18 @@ int main(void) {
     if (layout && !strcmp(layout, "xbox")) g_xbox_layout = 1;
     const char *port_name = getenv("VPAD_PORT");
     if (!port_name || !*port_name) port_name = "org.portmaster.vpad";
+    const char *fifo_path = getenv("VPAD_FIFO");
+    if (!fifo_path || !*fifo_path) fifo_path = "/run/pm-vpad.fifo";
 
     int gfd = create_gamepad();
     if (gfd < 0) return 1;
     int mfd = create_mouse();
     int kfd = create_keyboard();
 
-    unlink("/run/r36s-vpad.fifo");
-    mkfifo("/run/r36s-vpad.fifo", 0666);
-    chmod("/run/r36s-vpad.fifo", 0666);
-    int fifo = open("/run/r36s-vpad.fifo", O_RDWR | O_NONBLOCK);
+    unlink(fifo_path);
+    mkfifo(fifo_path, 0666);
+    chmod(fifo_path, 0666);
+    int fifo = open(fifo_path, O_RDWR | O_NONBLOCK);
     int vfd = open_virtio_port(port_name);
 
     LineBuf fifo_lb = {0}, vport_lb = {0};
@@ -497,15 +500,10 @@ int main(void) {
             nfds++;
         }
 
-        // When host is disconnected from vpad.sock, sleep 15ms between checks (0% CPU, <=15ms connect wake)
         int timeout_ms = (vport_idle_backoff || vfd < 0) ? 15 : 500;
         int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
 
-        if (vport_idle_backoff) {
-            vport_idle_backoff = 0;
-            // Re-check vfd next iteration without spinning
-        }
-
+        if (vport_idle_backoff) vport_idle_backoff = 0;
         if (pr <= 0) continue;
 
         if (pfds[0].revents & POLLIN) {
@@ -525,7 +523,6 @@ int main(void) {
                     vport_idle_backoff = 1;
                 }
             } else if (re & (POLLHUP | POLLERR | POLLNVAL)) {
-                // Host not currently connected to vpad.sock; back off 15ms so poll() never busy-spins
                 vport_lb.len = 0;
                 if (re & (POLLERR | POLLNVAL)) {
                     close(vfd);

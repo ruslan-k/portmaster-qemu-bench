@@ -135,13 +135,35 @@ def _extract_shader_stages(shader_dir: Path, tmp_dir: Path) -> list[tuple[str, P
     return stages
 
 
-def analyze_shaders(shader_dir_str: str, mali_core: str = "Mali-G31") -> dict:
+def analyze_shaders(shader_dir_str: str, validator_spec: str = "malioc:Mali-G31") -> dict:
+    """Validate captured guest GLES shaders according to profile SHADER_VALIDATOR spec:
+    - 'malioc:Mali-G31' / 'malioc:Mali-G52' (uses malioc if installed, else glslangValidator)
+    - 'glslang:es' (strict OpenGL ES check — ideal for PowerVR GE8300 / A133P)
+    - 'glslang' (standard glslangValidator — e.g. Adreno / generic)
+    - 'none' (skip shader validation)
+    Backwards-compatible with bare Mali core strings like 'Mali-G31' or 'Mali-G52'.
+    """
+    spec = (validator_spec or "none").strip()
+    if spec.lower() == "none":
+        return {"validator": "none", "target_core": "", "shaders_checked": 0, "shader_errors": 0, "diagnostics": ""}
+
+    if ":" in spec:
+        kind, target = spec.split(":", 1)
+    elif spec.lower().startswith("mali"):
+        kind, target = "malioc", spec
+    else:
+        kind, target = spec.lower(), ""
+
     shader_dir = Path(shader_dir_str)
     malioc = shutil.which("malioc")
     glslang = shutil.which("glslangValidator")
-    validator = "malioc" if malioc else ("glslangValidator" if glslang else "none")
-    if validator == "none":
-        return {"validator": "none", "target_core": mali_core, "shaders_checked": 0, "shader_errors": 0, "diagnostics": ""}
+
+    if kind == "malioc" and malioc:
+        validator = "malioc"
+    elif kind in ("malioc", "glslang") and glslang:
+        validator = "glslangValidator"
+    else:
+        return {"validator": "none", "target_core": target, "shaders_checked": 0, "shader_errors": 0, "diagnostics": ""}
 
     errors = 0
     checked = 0
@@ -150,7 +172,20 @@ def analyze_shaders(shader_dir_str: str, mali_core: str = "Mali-G31") -> dict:
         stages = _extract_shader_stages(shader_dir, Path(tmp))
         for label, spath in stages:
             checked += 1
-            cmd = [malioc, "--core", mali_core, str(spath)] if malioc else [glslang, str(spath)]
+            if kind == "glslang" and target == "es":
+                src_txt = spath.read_text(errors="replace")
+                vm = re.search(r"^\s*#version\s+(\d+)(\s+\w+)?", src_txt, re.MULTILINE)
+                if vm:
+                    ver_num = int(vm.group(1))
+                    profile_kw = (vm.group(2) or "").strip().lower()
+                    if ver_num != 100 and profile_kw != "es":
+                        errors += 1
+                        diag_lines.append(f"[{label}] Non-ES #version {ver_num} {profile_kw} rejected in strict glslang:es mode")
+                        continue
+            if validator == "malioc":
+                cmd = [malioc, "--core", target or "Mali-G31", str(spath)]
+            else:
+                cmd = [glslang, str(spath)]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
             if res.returncode != 0:
                 errors += 1
@@ -159,7 +194,8 @@ def analyze_shaders(shader_dir_str: str, mali_core: str = "Mali-G31") -> dict:
 
     return {
         "validator": validator,
-        "target_core": mali_core,
+        "validator_spec": spec,
+        "target_core": target,
         "shaders_checked": checked,
         "shader_errors": errors,
         "diagnostics": "\n".join(diag_lines[:20]),
@@ -468,7 +504,7 @@ def vpad_run(vpad_sock: str, qmp_sock: str, workdir: str, actions_b64: str) -> d
     actions = [a.strip() for a in actions_raw if a.strip()]
 
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(0.45)
+    s.settimeout(1.5)
     try:
         s.connect(vpad_sock)
         t_ping = time.monotonic()

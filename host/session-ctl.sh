@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller v3.3 (runs inside distrobox r36s-lab or Linux host)
+# Multi-profile interactive session controller v4.0 (runs inside distrobox pm-lab or Linux host)
 # Usage:
-#   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=r36s-archr] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
+#   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
 #   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
 #   session-ctl.sh checkpoint <session_id> <save|load|list|delete> [name=""] [relaunch=1] [boot_wait=5] [frame_mode=compact]
 #   session-ctl.sh inspect <session_id> <kind>
@@ -13,7 +13,8 @@
 #   session-ctl.sh profiles
 set -euo pipefail
 
-BENCH_DIR="${PM_BENCH_DIR:-$HOME/r36s-bench}"
+BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
+[[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
 CMD="${1:?command required}"
 shift
 SSH_BASE=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5)
@@ -68,7 +69,7 @@ vpad_send_quick() {
       return 0
     fi
   fi
-  "${SSH_CMD[@]}" "echo $(printf '%q' "$line") > /run/r36s-vpad.fifo" || true
+  "${SSH_CMD[@]}" "VPAD_FIFO=/run/pm-vpad.fifo; [[ -p /run/pm-vpad.fifo ]] || VPAD_FIFO=/run/r36s-vpad.fifo; [[ -p \"\$VPAD_FIFO\" ]] && echo $(printf '%q' "$line") > \"\$VPAD_FIFO\"" || true
 }
 
 encode_frame_b64() {
@@ -118,31 +119,44 @@ verify_session() {
 launch_guest_port() {
   local launch_sh="$1"
   local env_b64="${2:-}"
-  local launch_q ports_q user_q uid_q home_q xdg_q wl_q env_q
+  local launch_q ports_q user_q uid_q home_q xdg_q wl_q env_q penv_q
   launch_q=$(printf '%q' "$launch_sh")
   ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
   user_q=$(printf '%q' "$GUEST_USER")
   uid_q=$(printf '%q' "$GUEST_UID")
   home_q=$(printf '%q' "$GUEST_HOME")
   xdg_q=$(printf '%q' "$GUEST_XDG_RUNTIME_DIR")
-  wl_q=$(printf '%q' "$GUEST_WAYLAND_DISPLAY")
+  wl_q=$(printf '%q' "${GUEST_WAYLAND_DISPLAY:-}")
   env_q=$(printf '%q' "$env_b64")
+  penv_q=$(printf '%q' "${PROFILE_ENV_VARS:-}")
 
-  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} bash -s" <<'EOF'
+  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} PROFILE_ENV_VARS=${penv_q} bash -s" <<'EOF'
 set -euo pipefail
 rm -f /tmp/port.log /tmp/port.log.offset /tmp/port.extlog.offset /tmp/port.pid /tmp/port.env_override
 touch /tmp/port.start_marker
-[[ -p /run/r36s-vpad.fifo ]] && echo 'reset' > /run/r36s-vpad.fifo || true
+if [[ -p /run/pm-vpad.fifo ]]; then
+  echo 'reset' > /run/pm-vpad.fifo || true
+elif [[ -p /run/r36s-vpad.fifo ]]; then
+  echo 'reset' > /run/r36s-vpad.fifo || true
+fi
 
 if [[ -n "${ENV_B64:-}" ]]; then
   echo "$ENV_B64" | base64 -d > /tmp/port.env_override 2>/dev/null || true
 fi
 
-if [[ -f /etc/r36s-bench.env ]]; then
+if [[ -f /etc/pm-bench.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/pm-bench.env
+elif [[ -f /etc/r36s-bench.env ]]; then
   # shellcheck disable=SC1091
   source /etc/r36s-bench.env
 fi
-if [[ -z "${WAYLAND_SOCK:-}" ]]; then
+if [[ -n "${PROFILE_ENV_VARS:-}" ]]; then
+  for kv in $PROFILE_ENV_VARS; do
+    [[ "$kv" == *=* ]] && export "${kv?}"
+  done
+fi
+if [[ -z "${WAYLAND_SOCK:-}" && "${SDL_VIDEODRIVER:-}" != "kmsdrm" ]]; then
   for s in "${XDG_RUNTIME_DIR}"/wayland-* "/run/user/${GUEST_UID}"/wayland-*; do
     [[ -S "$s" ]] && { XDG_RUNTIME_DIR="$(dirname "$s")"; WAYLAND_SOCK="$(basename "$s")"; break; }
   done
@@ -167,7 +181,9 @@ if [[ "$GUEST_USER" == "root" ]]; then
   nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null &
   echo $! > /tmp/port.pid
 else
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} WAYLAND_DISPLAY=${WAYLAND_SOCK} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  WL_PART=""
+  [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -177,7 +193,13 @@ audit_teardown_json() {
   ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
   home_q=$(printf '%q' "$GUEST_HOME")
   "${SSH_CMD[@]}" "PORTS_DIR=${ports_q} GUEST_HOME=${home_q} bash -s" <<'EOF'
-[[ -f /etc/r36s-bench.env ]] && source /etc/r36s-bench.env
+if [[ -f /etc/pm-bench.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/pm-bench.env
+elif [[ -f /etc/r36s-bench.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/r36s-bench.env
+fi
 join_csv() { tr '\n' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'; }
 orphans=$(cat /proc/[0-9]*/comm 2>/dev/null | grep -E '^(gptokeyb|gptokeyb2|box64|box86|gmloader|gmloadernext|love|godot|frt|higu-native|ua_host)$' | sort -u | join_csv || true)
 ports_procs=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v pd="$PORTS_DIR/" 'index($0, "-> " pd) { split($0, a, "/"); p=a[3]; cmd=""; getline cmd < ("/proc/" p "/comm"); close("/proc/" p "/comm"); if (cmd != "") print cmd }' | sort -u | join_csv || true)
@@ -294,9 +316,11 @@ case "$CMD" in
       items+=("$(jq -n \
         --arg id "$PROFILE_ID" --arg dev "$DEVICE_NAME" --arg cfw "$CFW_NAME" \
         --arg cpu "$QEMU_CPU" --argjson smp "$QEMU_SMP" --argjson ram "$QEMU_RAM_MB" \
-        --arg res "${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}" --arg mali "$MALI_CORE" \
+        --arg res "${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}" \
+        --arg sval "${SHADER_VALIDATOR:-${MALI_CORE:-none}}" \
+        --arg ehk "${EXIT_HOTKEY:-SELECT START}" \
         --argjson img "$has_img" --argjson ready "$ready" \
-        '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,mali_core:$mali,golden_images_ready:$img,warm_ready_slots:$ready}')")
+        '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,shader_validator:$sval,exit_hotkey:$ehk,golden_images_ready:$img,warm_ready_slots:$ready}')")
     done
     disks=$(ls "$BENCH_DIR"/port-disks/*.qcow2 2>/dev/null | xargs -r -n1 basename | sed 's/\.qcow2$//' | jq -R . | jq -s . || echo '[]')
     ckpts=$(find "$BENCH_DIR/checkpoints" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | sed "s|^$BENCH_DIR/checkpoints/||; s|\.tar\.gz$||" | sort | jq -R . | jq -s . || echo '[]')
@@ -334,7 +358,7 @@ case "$CMD" in
     LAUNCH_SH="$3"
     BOOT_WAIT="${4:-5}"
     LEASE_TTL="${5:-600}"
-    PROFILE_ARG="${6:-${PM_PROFILE:-r36s-archr}}"
+    PROFILE_ARG="${6:-${PM_PROFILE:-rgvitapro-rocknix}}"
     FRAME_MODE="${7:-compact}"
     ENV_B64="${8:-}"
     CHECKPOINT_ARG="${9:-}"
@@ -379,7 +403,11 @@ case "$CMD" in
           sleep 1
         done
       fi
-      "${SSH_CMD[@]}" "[ -n '${GUEST_LAUNCHER_SVC:-}' ] && systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true; mkdir -p '${GUEST_PORTS_DIR}'"
+      PREP_CMD="${PROFILE_PREPARE_CMD:-}"
+      if [[ -z "$PREP_CMD" && -n "${GUEST_LAUNCHER_SVC:-}" ]]; then
+        PREP_CMD="systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true"
+      fi
+      "${SSH_CMD[@]}" "${PREP_CMD:-true}; mkdir -p '${GUEST_PORTS_DIR}'"
     fi
 
     SID="${PROFILE}:s${SLOT}-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -523,7 +551,11 @@ while IFS= read -r raw || [[ -n "$raw" ]]; do
       sleep 1
     done
   elif [[ "$st" =~ ^(tap|down|up|chord|stick|dpad|trigger|key|kdown|kup|mouse_move|mouse_click|mouse_rclick|mouse_wheel|reset)([[:space:]][-A-Za-z0-9.]+)*$ ]]; then
-    echo "$st" > /run/r36s-vpad.fifo
+    if [[ -p /run/pm-vpad.fifo ]]; then
+      echo "$st" > /run/pm-vpad.fifo
+    elif [[ -p /run/r36s-vpad.fifo ]]; then
+      echo "$st" > /run/r36s-vpad.fifo
+    fi
   fi
 done < <(printf '%s' "$ACTIONS_B64" | base64 -d)
 EOF
@@ -663,7 +695,7 @@ EOF
           fi
           vm_resume
           if [[ "$CK_RELAUNCH" == "1" ]]; then
-            vpad_send_quick "chord SELECT START 250"
+            vpad_send_quick "chord ${EXIT_HOTKEY:-SELECT START} 250"
             sleep 2.0
             "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -TERM \$pid 2>/dev/null || true"
             sleep 0.5
@@ -725,7 +757,7 @@ EOF
     LAUNCH_SH="$(cat "$WORKDIR/launch_sh.name")"
     ENV_B64="$(cat "$WORKDIR/env.b64" 2>/dev/null || true)"
 
-    vpad_send_quick "chord SELECT START 250"
+    vpad_send_quick "chord ${EXIT_HOTKEY:-SELECT START} 250"
     sleep 2.5
     FIRST_EXIT_CLEAN=false
     if ! "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -0 \$pid 2>/dev/null"; then
@@ -781,7 +813,13 @@ EOF
     HOME_Q=$(printf '%q' "$GUEST_HOME")
     KIND_Q=$(printf '%q' "$KIND")
     DIAG=$("${SSH_CMD[@]}" "KIND=${KIND_Q} PORTS_DIR=${PORTS_Q} GUEST_HOME=${HOME_Q} bash -s" <<'EOF'
-[[ -f /etc/r36s-bench.env ]] && source /etc/r36s-bench.env
+if [[ -f /etc/pm-bench.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/pm-bench.env
+elif [[ -f /etc/r36s-bench.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/r36s-bench.env
+fi
 case "$KIND" in
   saves)
     echo '=== BIND MOUNTS (bind_directories / bind_files) ==='
@@ -838,7 +876,7 @@ EOF
     vpad_send_quick "reset"
     HOTKEY_OK=false
     if [[ "$TEST_EXIT" == "1" ]]; then
-      vpad_send_quick "chord SELECT START 250"
+      vpad_send_quick "chord ${EXIT_HOTKEY:-SELECT START} 250"
       sleep 2.5
       if ! "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -0 \$pid 2>/dev/null"; then
         HOTKEY_OK=true
@@ -852,7 +890,8 @@ EOF
 
     rm -rf "$WORKDIR/guest-shaders" && mkdir -p "$WORKDIR/guest-shaders"
     "${SSH_CMD[@]}" "tar -C /tmp/port-shaders -cf - . 2>/dev/null" 2>/dev/null | tar -C "$WORKDIR/guest-shaders" -xf - 2>/dev/null || true
-    SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$WORKDIR/guest-shaders" "$MALI_CORE" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
+    SHADER_SPEC="${SHADER_VALIDATOR:-${MALI_CORE:-none}}"
+    SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$WORKDIR/guest-shaders" "$SHADER_SPEC" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
 
     OUT_JSON=$(jq -n \
       --arg sid "$SID" \
@@ -871,7 +910,7 @@ EOF
         teardown_audit: $teardown,
         audio_summary: $audio,
         shader_validation: $shaders,
-        mali_shader_errors: ($shaders.shader_errors // 0),
+        shader_errors: ($shaders.shader_errors // 0),
         frame_mime: $fmime,
         frame_b64: $frame
       }')

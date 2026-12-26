@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Multi-profile one-shot batch runner using warm-pool slots
-# Usage: pool-run-mcp.sh <mode> <archive> <launch_sh> [input_script] [profile=r36s-archr]
+# Usage: pool-run-mcp.sh <mode> <archive> <launch_sh> [input_script] [profile=rgvitapro-rocknix]
 set -euo pipefail
 
-BENCH_DIR="${PM_BENCH_DIR:-$HOME/r36s-bench}"
+BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
+[[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
 MODE="${1:-accurate}"
 ARCHIVE="$2"
 LAUNCH_SH="$3"
 INPUT_SCRIPT="${4:-sleep 6; tap START 150; sleep 2; tap A 150; sleep 5}"
-PROFILE="${5:-${PM_PROFILE:-r36s-archr}}"
+PROFILE="${5:-${PM_PROFILE:-rgvitapro-rocknix}}"
 
 PROFILE_FILE="$BENCH_DIR/profiles/${PROFILE}/profile.env"
 if [[ ! -f "$PROFILE_FILE" ]]; then
@@ -77,7 +78,11 @@ if (( WARM_HIT == 0 )); then
       sleep 1
     done
   fi
-  "${SSH_CMD[@]}" "[ -n '${GUEST_LAUNCHER_SVC:-}' ] && systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true; mkdir -p '${GUEST_PORTS_DIR}'"
+  PREP_CMD="${PROFILE_PREPARE_CMD:-}"
+  if [[ -z "$PREP_CMD" && -n "${GUEST_LAUNCHER_SVC:-}" ]]; then
+    PREP_CMD="systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true"
+  fi
+  "${SSH_CMD[@]}" "${PREP_CMD:-true}; mkdir -p '${GUEST_PORTS_DIR}'"
 fi
 
 rm -f "$WORKDIR"/shaders/*
@@ -88,13 +93,25 @@ PORTS_Q=$(printf '%q' "$GUEST_PORTS_DIR")
 USER_Q=$(printf '%q' "$GUEST_USER")
 HOME_Q=$(printf '%q' "$GUEST_HOME")
 XDG_Q=$(printf '%q' "$GUEST_XDG_RUNTIME_DIR")
-WL_Q=$(printf '%q' "$GUEST_WAYLAND_DISPLAY")
+WL_Q=$(printf '%q' "${GUEST_WAYLAND_DISPLAY:-}")
+PENV_Q=$(printf '%q' "${PROFILE_ENV_VARS:-}")
 
-"${SSH_CMD[@]}" "LAUNCH_SH=${LAUNCH_Q} PORTS_DIR=${PORTS_Q} GUEST_USER=${USER_Q} GUEST_HOME=${HOME_Q} XDG_RUNTIME_DIR=${XDG_Q} WAYLAND_SOCK=${WL_Q} bash -s" <<'EOF'
+"${SSH_CMD[@]}" "LAUNCH_SH=${LAUNCH_Q} PORTS_DIR=${PORTS_Q} GUEST_USER=${USER_Q} GUEST_HOME=${HOME_Q} XDG_RUNTIME_DIR=${XDG_Q} WAYLAND_SOCK=${WL_Q} PROFILE_ENV_VARS=${PENV_Q} bash -s" <<'EOF'
 set -euo pipefail
 rm -f /tmp/port.log /tmp/port.pid
 touch /tmp/port.start_marker
-[[ -f /etc/r36s-bench.env ]] && source /etc/r36s-bench.env
+if [[ -f /etc/pm-bench.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/pm-bench.env
+elif [[ -f /etc/r36s-bench.env ]]; then
+  # shellcheck disable=SC1091
+  source /etc/r36s-bench.env
+fi
+if [[ -n "${PROFILE_ENV_VARS:-}" ]]; then
+  for kv in $PROFILE_ENV_VARS; do
+    [[ "$kv" == *=* ]] && export "${kv?}"
+  done
+fi
 chmod +x "${PORTS_DIR}/${LAUNCH_SH}" 2>/dev/null || true
 if [[ "$GUEST_USER" == "root" ]]; then
   export HOME="$GUEST_HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" MESA_GLES_VERSION_OVERRIDE=3.1 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKENDS_PATH=/usr/lib/gbm
@@ -104,7 +121,9 @@ if [[ "$GUEST_USER" == "root" ]]; then
   cd "$PORTS_DIR"
   nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null & echo $! > /tmp/port.pid
 else
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} WAYLAND_DISPLAY=${WAYLAND_SOCK} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  WL_PART=""
+  [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders; rm -rf /tmp/port-shaders && mkdir -p /tmp/port-shaders; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 
@@ -120,7 +139,7 @@ for raw_step in "${STEPS[@]}"; do
       FIRST_SHOT=1
     fi
   else
-    "${SSH_CMD[@]}" "echo '${step}' > /run/r36s-vpad.fifo"
+    "${SSH_CMD[@]}" "VPAD_FIFO=/run/pm-vpad.fifo; [[ -p /run/pm-vpad.fifo ]] || VPAD_FIFO=/run/r36s-vpad.fifo; echo $(printf '%q' "$step") > \"\$VPAD_FIFO\""
   fi
 done
 (( FIRST_SHOT == 0 )) && qmp_shot "$WORKDIR/01_boot.png"
@@ -136,7 +155,7 @@ GUEST_STATS=$("${SSH_CMD[@]}" "oom=\$(dmesg | grep -c 'Out of memory' || true); 
 
 LOG_TAIL=$("${SSH_CMD[@]}" "tail -n 60 /tmp/port.log 2>/dev/null || true")
 
-"${SSH_CMD[@]}" "echo 'chord SELECT START 250' > /run/r36s-vpad.fifo" || true
+"${SSH_CMD[@]}" "VPAD_FIFO=/run/pm-vpad.fifo; [[ -p /run/pm-vpad.fifo ]] || VPAD_FIFO=/run/r36s-vpad.fifo; echo 'chord ${EXIT_HOTKEY:-SELECT START} 250' > \"\$VPAD_FIFO\"" || true
 sleep 2.5
 HOTKEY_OK=false
 if ! "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -0 \$pid 2>/dev/null"; then
@@ -148,7 +167,8 @@ rm -rf "$WORKDIR/guest-shaders" && mkdir -p "$WORKDIR/guest-shaders"
 "${SSH_CMD[@]}" "tar -C /tmp/port-shaders -cf - . 2>/dev/null" 2>/dev/null | tar -C "$WORKDIR/guest-shaders" -xf - 2>/dev/null || true
 SHADER_SRC="$WORKDIR/guest-shaders"
 [[ -z "$(ls -A "$SHADER_SRC" 2>/dev/null)" ]] && SHADER_SRC="$WORKDIR/shaders"
-SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$SHADER_SRC" "$MALI_CORE" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
+SHADER_SPEC="${SHADER_VALIDATOR:-${MALI_CORE:-none}}"
+SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$SHADER_SRC" "$SHADER_SPEC" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
 
 base64 -w0 "$WORKDIR/01_boot.png" > "$WORKDIR/f1.b64" 2>/dev/null || : > "$WORKDIR/f1.b64"
 base64 -w0 "$WORKDIR/02_ingame.png" > "$WORKDIR/f2.b64" 2>/dev/null || : > "$WORKDIR/f2.b64"
@@ -168,7 +188,7 @@ jq -n \
   --arg log_tail "$LOG_TAIL" \
   --rawfile f1 "$WORKDIR/f1.b64" --rawfile f2 "$WORKDIR/f2.b64" --rawfile f3 "$WORKDIR/f3.b64" \
   '{
-    summary: ($guest + {profile: $prof, device: $dev, cfw: $cfw, mode: $mode, slot: $slot, warm_hit: ($warm == 1), hotkey_exit_ok: $exit_ok, mali_shader_errors: ($shaders.shader_errors // 0)}),
+    summary: ($guest + {profile: $prof, device: $dev, cfw: $cfw, mode: $mode, slot: $slot, warm_hit: ($warm == 1), hotkey_exit_ok: $exit_ok, shader_errors: ($shaders.shader_errors // 0)}),
     audio_summary: $audio,
     shader_validation: $shaders,
     port_log_tail: $log_tail,

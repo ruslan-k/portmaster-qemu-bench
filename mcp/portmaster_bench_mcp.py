@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v3.1.0).
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.0.0).
 
-Optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
+Device-agnostic `pm_*` tool suite optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
 - Instant 0.1s CoW QMP SCSI hot-plug for cached multi-GB exFAT port disks (`port_disk`)
-- Fast incremental hot-patching (`r36s_session_patch`) without re-uploading gigabytes
-- Compact JPEG previews (`frame_mode: "compact"`) for fast multi-minute playtesting loops
-- Auto port-log discovery (`$GAMEDIR/log.txt` + `/tmp/port.log`) and ad-hoc guest exec (`r36s_session_exec`)
+- Direct <4ms virtio-serial input + ~6ms local Unix VNC capture + Bullet-Time `freeze_on_think` (QMP stop/cont)
+- Fast incremental hot-patching (`pm_session_patch`) without re-uploading gigabytes
+- Hybrid QMP RAM / persistent `disk_state` checkpoints (`pm_session_checkpoint`)
+- Profile-driven shader validation (`malioc:Mali-G31`, `malioc:Mali-G52`, `glslang:es`, `glslang`) & exit hotkeys
 - Zero third-party Python dependencies.
 """
 import base64
@@ -23,10 +24,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lint_port import lint_port_dir
 
-SSH_TARGET = os.environ.get("PM_SSH_TARGET", os.environ.get("R36S_SSH_TARGET", "aoostar"))
-DISTROBOX = os.environ.get("PM_DISTROBOX", os.environ.get("R36S_DISTROBOX", "r36s-lab"))
-DEFAULT_PROFILE = os.environ.get("PM_DEFAULT_PROFILE", "r36s-archr")
-BENCH_DIR = os.environ.get("PM_BENCH_DIR", "~/r36s-bench")
+SSH_TARGET = os.environ.get("PM_SSH_TARGET", "aoostar")
+DISTROBOX = os.environ.get("PM_DISTROBOX", "pm-lab")
+DEFAULT_PROFILE = os.environ.get("PM_DEFAULT_PROFILE", "rgvitapro-rocknix")
+BENCH_DIR = os.environ.get("PM_BENCH_DIR", "~/pm-bench")
 
 SSH_OPTS = [
     "ssh", "-T",
@@ -198,7 +199,7 @@ def call_session_start(args: dict) -> dict:
     if checkpoint and not DISK_RE.match(checkpoint):
         raise ValueError(f"Invalid checkpoint name: {checkpoint}")
     freeze_after = "1" if args.get("freeze_on_think", False) else "0"
-    path_on_bazzite = bool(args.get("path_on_bazzite", False))
+    path_on_worker = bool(args.get("path_on_worker", False))
 
     staging_tgz = f"/dev/shm/mcp-upload-{uuid.uuid4().hex}.tar.gz"
     uploaded = False
@@ -211,7 +212,7 @@ def call_session_start(args: dict) -> dict:
             source_path = args.get("source_path")
             if not source_path:
                 raise ValueError("Either 'source_path' or 'port_disk' must be provided")
-            if path_on_bazzite:
+            if path_on_worker:
                 remote_archive = source_path
             else:
                 stream_port_to_host(source_path, staging_tgz)
@@ -350,15 +351,15 @@ def call_batch_test(args: dict) -> dict:
     mode = args.get("mode", "accurate")
     if mode not in ("accurate", "smoke"):
         raise ValueError("mode must be 'accurate' or 'smoke'")
-    path_on_bazzite = bool(args.get("path_on_bazzite", False))
+    path_on_worker = bool(args.get("path_on_worker", False))
     steps = args.get("input_sequence") or [
         "sleep 6", "tap START 150", "sleep 2", "tap A 150", "sleep 5"
     ]
     input_script = validate_steps(steps)
     staging_tgz = f"/dev/shm/mcp-upload-{uuid.uuid4().hex}.tar.gz"
     try:
-        remote_archive = source_path if path_on_bazzite else staging_tgz
-        if not path_on_bazzite:
+        remote_archive = source_path if path_on_worker else staging_tgz
+        if not path_on_worker:
             stream_port_to_host(source_path, staging_tgz)
         data = run_remote_bench(
             f"{BENCH_DIR}/pool-run-mcp.sh {shlex.quote(mode)} "
@@ -373,7 +374,7 @@ def call_batch_test(args: dict) -> dict:
                 content.append({"type": "image", "data": b64_img, "mimeType": "image/png"})
         return {"content": content, "isError": False}
     finally:
-        if not path_on_bazzite:
+        if not path_on_worker:
             subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(staging_tgz)}"], capture_output=True)
 
 
@@ -396,15 +397,16 @@ FRAME_MODE_PROP = {
 
 TOOLS = [
     {
-        "name": "r36s_list_profiles",
+        "name": "pm_list_profiles",
         "description": (
             "List all configured handheld/CFW QEMU profiles on the worker host (CPU, RAM, display resolution, "
-            "Mali core, golden image readiness, warm READY slots) AND cached instant-mount multi-GB port disks."
+            "shader validator, exit hotkey, golden image readiness, warm READY slots), cached instant-mount "
+            "multi-GB port disks, and saved checkpoints."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
-        "name": "r36s_lint_port",
+        "name": "pm_lint_port",
         "description": (
             "Fast local pre-flight PortMaster packaging check before VM boot: CRLF line endings, symlinks, "
             "shellcheck -S error, control.txt/get_controls/pm_finish, ELF architecture & SONAMEs, port.json, "
@@ -419,7 +421,7 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_pool_status",
+        "name": "pm_pool_status",
         "description": "Show warm ready QEMU slots across all device profiles (or a single profile), active session IDs, and free /dev/shm.",
         "inputSchema": {
             "type": "object",
@@ -429,11 +431,11 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_session_start",
+        "name": "pm_session_start",
         "description": (
-            "Claim a pre-warmed handheld QEMU + VirGL slot in interactive mode ('r36s-archr' 640x480, "
-            "'rgvitapro-rocknix' 1920x1080, or custom profile), deploy via tar archive OR instant 0.1s CoW hot-plug "
-            "`port_disk` (for multi-GB games like Nine Sols), optionally inject `env` overrides (e.g. UA_FPS=1), "
+            "Claim a pre-warmed handheld QEMU + VirGL slot in interactive mode (e.g. 'rgvitapro-rocknix' 1920x1080, "
+            "'r36s-archr' 640x480, or any custom profile), deploy via tar archive OR instant 0.1s CoW hot-plug "
+            "`port_disk` (for multi-GB games), optionally inject `env` overrides (e.g. UA_FPS=1) or a saved `checkpoint`, "
             "launch the port, and return session_id + telemetry + preview frame."
         ),
         "inputSchema": {
@@ -450,13 +452,13 @@ TOOLS = [
                 "env": {"type": "object", "description": "Optional runtime env overrides (e.g. {\"UA_FPS\":\"1\"})."},
                 "checkpoint": {"type": "string", "description": "Optional saved disk_state checkpoint name to pre-inject (saves + shader cache + configs) before launch."},
                 "freeze_on_think": {"type": "boolean", "default": False, "description": "If true, pause VM virtual clock (QMP stop) immediately after boot_wait so agent thinking consumes 0ms game time."},
-                "path_on_bazzite": {"type": "boolean", "default": False},
+                "path_on_worker": {"type": "boolean", "default": False, "description": "If true, `source_path` refers to an archive path already residing on the worker host."},
             },
             "required": ["launch_script"],
         },
     },
     {
-        "name": "r36s_session_step",
+        "name": "pm_session_step",
         "description": (
             "Send gamepad/trigger/stick/keyboard/mouse actions via direct <1ms QEMU virtio-serial (zero SSH!) "
             "with optional Bullet-Time VM pause (`freeze_on_think: true` via QMP stop/cont) and zero-SSH `telemetry: 'fast'` mode. "
@@ -482,18 +484,18 @@ TOOLS = [
                     "type": "string",
                     "enum": ["full", "fast"],
                     "default": "full",
-                    "description": "'fast' = 100% zero-SSH (~35ms host overhead: virtio-serial + QMP frame + host WAV RMS); 'full' = includes guest RAM/process/log_delta.",
+                    "description": "'fast' = 100% zero-SSH (~35ms host overhead: virtio-serial + VNC frame + host WAV RMS); 'full' = includes guest RAM/process/log_delta.",
                 },
             },
             "required": ["session_id", "actions"],
         },
     },
     {
-        "name": "r36s_session_checkpoint",
+        "name": "pm_session_checkpoint",
         "description": (
             "Save, load, list, or delete gameplay checkpoints. Tries instant QMP VM RAM+device snapshot (`savevm`/`loadvm`) first, "
             "and automatically falls back on VirGL sessions to persistent `disk_state` checkpoints (all exFAT saves, shader caches "
-            "like `ua_progcache`, `shared_prefs`, and patched configs — reusable across future sessions via `r36s_session_start(checkpoint=...)`)."
+            "like `ua_progcache`, `shared_prefs`, and patched configs — reusable across future sessions via `pm_session_start(checkpoint=...)`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -509,10 +511,10 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_session_patch",
+        "name": "pm_session_patch",
         "description": (
-            "Hot-patch changed files (directory or .tar.gz overlay relative to /storage/roms/ports) into an active "
-            "session in <0.5s without re-uploading multi-GB assets. Follow with r36s_session_relaunch to test immediately."
+            "Hot-patch changed files (directory or .tar.gz overlay relative to the profile's ports directory) into an active "
+            "session in <0.5s without re-uploading multi-GB assets. Follow with pm_session_relaunch to test immediately."
         ),
         "inputSchema": {
             "type": "object",
@@ -524,7 +526,7 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_session_exec",
+        "name": "pm_session_exec",
         "description": "Run a fast diagnostic shell command inside a live session guest VM without capturing a video frame.",
         "inputSchema": {
             "type": "object",
@@ -536,7 +538,7 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_session_inspect",
+        "name": "pm_session_inspect",
         "description": (
             "Inspect a running handheld QEMU session without sending input: "
             "'ps' (RSS/CPU), 'maps' (.so/gl4es/unity), 'psi' (memory pressure), 'log' (/tmp/port.log + port log.txt), "
@@ -557,10 +559,11 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_session_relaunch",
+        "name": "pm_session_relaunch",
         "description": (
-            "Exit the running port via SELECT+START, audit teardown (orphans/squashfs/$HOME leaks), and relaunch "
-            "inside the SAME session and exFAT disk (preserving hot-patches, env overrides, and saves)."
+            "Exit the running port via the profile's EXIT_HOTKEY (e.g. SELECT+START or GUIDE+START), audit teardown "
+            "(orphans/squashfs/$HOME leaks), and relaunch inside the SAME session and exFAT disk (preserving hot-patches, "
+            "env overrides, and saves)."
         ),
         "inputSchema": {
             "type": "object",
@@ -573,11 +576,11 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_session_close",
+        "name": "pm_session_close",
         "description": (
-            "Close an interactive handheld QEMU session: measure final live audio, test SELECT+START exit, "
-            "run teardown audit, validate captured guest GLES shaders (malioc / glslangValidator), and destroy the VM "
-            "so warm-poold automatically replenishes the slot."
+            "Close an interactive handheld QEMU session: measure final live audio, test EXIT_HOTKEY exit, "
+            "run teardown audit, validate captured guest GLES shaders via the profile's SHADER_VALIDATOR "
+            "(malioc / glslangValidator), and destroy the VM so warm-poold automatically replenishes the slot."
         ),
         "inputSchema": {
             "type": "object",
@@ -589,10 +592,10 @@ TOOLS = [
         },
     },
     {
-        "name": "r36s_test_port",
+        "name": "pm_test_port",
         "description": (
             "One-shot batch test on a warm handheld QEMU slot: deploy port, execute input_sequence, capture 3 PNGs "
-            "(boot, ingame, after SELECT+START exit), audio RMS, memory/OOM stats, and GLES shader diagnostics."
+            "(boot, ingame, after EXIT_HOTKEY exit), audio RMS, memory/OOM stats, and GLES shader diagnostics."
         ),
         "inputSchema": {
             "type": "object",
@@ -602,7 +605,7 @@ TOOLS = [
                 "profile": PROFILE_PROP,
                 "mode": {"type": "string", "enum": ["accurate", "smoke"], "default": "accurate"},
                 "input_sequence": {"type": "array", "items": {"type": "string"}},
-                "path_on_bazzite": {"type": "boolean", "default": False},
+                "path_on_worker": {"type": "boolean", "default": False},
             },
             "required": ["source_path", "launch_script"],
         },
@@ -614,18 +617,18 @@ def handle_tool_call(req_id, params: dict) -> None:
     name = params.get("name")
     args = params.get("arguments") or {}
     dispatch = {
-        "r36s_list_profiles": lambda: call_list_profiles(),
-        "r36s_lint_port": lambda: call_lint_port(args),
-        "r36s_pool_status": lambda: call_pool_status(args),
-        "r36s_session_start": lambda: call_session_start(args),
-        "r36s_session_step": lambda: call_session_step(args),
-        "r36s_session_checkpoint": lambda: call_session_checkpoint(args),
-        "r36s_session_patch": lambda: call_session_patch(args),
-        "r36s_session_exec": lambda: call_session_exec(args),
-        "r36s_session_inspect": lambda: call_session_inspect(args),
-        "r36s_session_relaunch": lambda: call_session_relaunch(args),
-        "r36s_session_close": lambda: call_session_close(args),
-        "r36s_test_port": lambda: call_batch_test(args),
+        "pm_list_profiles": lambda: call_list_profiles(),
+        "pm_lint_port": lambda: call_lint_port(args),
+        "pm_pool_status": lambda: call_pool_status(args),
+        "pm_session_start": lambda: call_session_start(args),
+        "pm_session_step": lambda: call_session_step(args),
+        "pm_session_checkpoint": lambda: call_session_checkpoint(args),
+        "pm_session_patch": lambda: call_session_patch(args),
+        "pm_session_exec": lambda: call_session_exec(args),
+        "pm_session_inspect": lambda: call_session_inspect(args),
+        "pm_session_relaunch": lambda: call_session_relaunch(args),
+        "pm_session_close": lambda: call_session_close(args),
+        "pm_test_port": lambda: call_batch_test(args),
     }
     try:
         if name not in dispatch:
@@ -659,7 +662,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "3.3.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.0.0"},
                 },
             })
         elif method == "notifications/initialized":

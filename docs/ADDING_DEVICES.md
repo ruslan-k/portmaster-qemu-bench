@@ -2,8 +2,8 @@
 
 This test bench is **profile-driven**: every handheld + CFW pair is defined by a single folder under `profiles/<profile_id>/` containing:
 
-1. `profile.env` — hardware specs, QEMU parameters, display resolution, DTB model string, microSD throttling, guest OS paths, and virtual controller VID/PID.
-2. `build-image.sh` — script that turns an official firmware `.img.gz` (or `.img.xz`) into read-only QEMU golden artifacts (`sys-golden.qcow2`, `ports-golden.qcow2`, `virt-device.dtb`, `Image`, `initramfs.img`) inside `~/r36s-bench/base/<profile_id>/`.
+1. `profile.env` — hardware specs, QEMU parameters, display resolution, DTB model string, microSD throttling, `SHADER_VALIDATOR`, `EXIT_HOTKEY`, `PROFILE_PREPARE_CMD` / `PROFILE_ENV_VARS`, guest OS paths, and virtual controller VID/PID.
+2. `build-image.sh` — script that turns an official firmware `.img.gz` (or `.img.xz`) into read-only QEMU golden artifacts (`sys-golden.qcow2`, `ports-golden.qcow2`, `virt-device.dtb`, `Image`, `initramfs.img`) inside `~/pm-bench/base/<profile_id>/`.
 
 Once those two pieces exist, `start-slot.sh`, `warm-poold.sh`, `session-ctl.sh`, `pool-run-mcp.sh`, and the MCP server automatically discover the new profile with **zero code changes**.
 
@@ -29,9 +29,10 @@ Pay attention to five key differences across handheld CFWs:
 | Check | Why It Matters in QEMU |
 |---|---|
 | **Rootfs format** (`ext4` vs `SYSTEM` squashfs) | **Arch-R / ArkOS / muOS** use an `ext4` rootfs partition directly. **ROCKNIX / AmberELEC / Knulli (Batocera)** store the OS in a read-only `SYSTEM` / `batocera` squashfs file on FAT32 p1. Unpack that squashfs onto a 6 GB `ext4` partition (`vda2`) alongside a 2 GB `ext4` `/storage` (`vda3`) so QEMU boots it directly with the universal ALARM kernel! |
-| **`systemd-fstab-generator` presence** | **Arch-R** and **ROCKNIX** strip `systemd-fstab-generator`, so `/etc/fstab` is ignored! Use a `Type=oneshot` early systemd service (`r36s-mounts.service`, `DefaultDependencies=no`, `Before=local-fs.target`) that calls `modprobe exfat` and mounts `/dev/vda3 -> /storage` and `/dev/vdb -> /storage/roms` directly from devtmpfs. |
+| **`systemd-fstab-generator` presence** | **Arch-R** and **ROCKNIX** strip `systemd-fstab-generator`, so `/etc/fstab` is ignored! Use a `Type=oneshot` early systemd service (`pm-mounts.service`, `DefaultDependencies=no`, `Before=local-fs.target`) that calls `modprobe exfat` and mounts `/dev/vda3 -> /storage` and `/dev/vdb -> /storage/roms` directly from devtmpfs. |
 | **Mesa `virgl` vs `panfrost` / `libmali`** | Handheld CFWs compile Mesa without `virgl` (e.g. `panfrost` only) or ship proprietary `libmali.so` (which requires real Mali hardware). Replace the DRI/EGL/GBM driver with a glibc-compatible ARM64 Mesa build containing `virtio_gpu_dri.so` (Fedora 41 `aarch64` Mesa 25.0.7 is built against glibc 2.40 — forward-compatible with Arch-R glibc 2.40 and ROCKNIX glibc 2.44!). Hide desktop `/usr/lib/libGL.so.1` so ports missing `gl4es` fail accurately. |
-| **Display server & DRM connector name** | QEMU `virtio-gpu-gl-pci` exposes connector `Virtual-1` (not `DSI-1`, `HDMI-A-1`, or `eDP-1`). Patch `111-sway-init` (Arch-R / ROCKNIX) or Weston/X11/KMS startup scripts to match `*Virtual*` and set `WLR_DRM_DEVICES=/dev/dri/card0` + `WLR_NO_HARDWARE_CURSORS=1`. |
+| **Display server, init & hotkeys** | QEMU `virtio-gpu-gl-pci` exposes connector `Virtual-1`. Wayland CFWs (Arch-R / ROCKNIX) patch `111-sway-init` to match `*Virtual*` and set `WLR_DRM_DEVICES=/dev/dri/card0`. Direct KMS/DRM or BusyBox CFWs (muOS / CrossMix / ArkOS) set `GUEST_WAYLAND_DISPLAY=""`, `PROFILE_ENV_VARS="SDL_VIDEODRIVER=kmsdrm"`, `PROFILE_PREPARE_CMD="killall frontend ..."`, and `EXIT_HOTKEY="GUIDE START"` in `profile.env`. |
+| **GPU Shader Validator (`SHADER_VALIDATOR`)** | Set `SHADER_VALIDATOR="malioc:Mali-G31"` / `"malioc:Mali-G52"` for Mali SoCs, `"glslang:es"` for strict PowerVR GE8300 GLSL ES validation (A133P), `"glslang"` for Adreno (SM8250), or `"none"` to skip. |
 | **Device Tree model (`/proc/device-tree/model`)** | PortMaster's `device_info.txt` and CFW hardware quirks identify the handheld from `/proc/device-tree/model`. Dump QEMU's DTB (`-M virt,dumpdtb=virt.dtb`), decompile with `dtc`, patch `model = "<Exact Device Model>";`, and recompile to `virt-device.dtb`. |
 
 ### 2. Create `profiles/<profile_id>/profile.env`
@@ -41,21 +42,22 @@ Pick a unique `SSH_PORT_BASE` (e.g. `2400`, `2500`, `2600` — spaced by 100 so 
 ```bash
 mkdir -p profiles/mydevice-mycfw
 cp profiles/templates/rk3566-rocknix.env profiles/mydevice-mycfw/profile.env
-# Edit QEMU_CPU, QEMU_SMP, QEMU_RAM_MB, DISPLAY_WIDTH, DISPLAY_HEIGHT, DTB_MODEL, MALI_CORE, SSH_PORT_BASE, GUEST_*
+# Edit QEMU_CPU, QEMU_SMP, QEMU_RAM_MB, HOST_CORES_PER_SLOT, HOST_CORE_OFFSET,
+# DISPLAY_WIDTH, DISPLAY_HEIGHT, DTB_MODEL, SHADER_VALIDATOR, EXIT_HOTKEY, SSH_PORT_BASE, GUEST_*
 ```
 
 ### 3. Build Golden Images & Enable Warm-Pool
 
 ```bash
-# 1. Build ~/r36s-bench/base/<profile_id>/{sys-golden.qcow2,ports-golden.qcow2,virt-device.dtb,Image,initramfs.img}
-./profiles/mydevice-mycfw/build-image.sh /path/to/firmware.img.gz ~/r36s-bench/downloads/ArchLinuxARM-aarch64-latest.tar.gz
+# 1. Build ~/pm-bench/base/<profile_id>/{sys-golden.qcow2,ports-golden.qcow2,virt-device.dtb,Image,initramfs.img}
+./profiles/mydevice-mycfw/build-image.sh /path/to/firmware.img.gz ~/pm-bench/downloads/ArchLinuxARM-aarch64-latest.tar.gz
 
 # 2. Start its dedicated systemd warm-pool service (runs alongside existing profiles!)
 systemctl --user enable --now portmaster-warm-poold@mydevice-mycfw.service
 
 # 3. Verify via MCP
-# Call r36s_list_profiles -> shows your new profile with golden_images_ready: true and warm_ready_slots > 0
-# Call r36s_session_start with profile: "mydevice-mycfw"
+# Call pm_list_profiles -> shows your new profile with golden_images_ready: true and warm_ready_slots > 0
+# Call pm_session_start with profile: "mydevice-mycfw"
 ```
 
 ---
@@ -77,10 +79,10 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 - **Hardware:** Rockchip RK3576 (4× Cortex-A72 + 4× Cortex-A53 = 8 cores -> `-cpu cortex-a72 -smp 8` on 5 dedicated host physical cores via `HOST_CORES_PER_SLOT=5`, `HOST_CORE_OFFSET=3`), Mali-G52 MC3, 4 GB LPDDR4X (`3072M` UMA in QEMU + ZRAM), `1920×1080` 16:9 IPS/OLED.
 - **CFW:** Official **ROCKNIX RK3576** (`ROCKNIX-RK3576.aarch64-*.img.gz`).
 - **Key ROCKNIX Details (handled automatically by `profiles/rgvitapro-rocknix/build-image.sh`):**
-  - Unpacks `p1/SYSTEM` squashfs (`glibc 2.44`) to `ext4` `vda2`, mounts `vda3 -> /storage` and `vdb -> /storage/roms` via `r36s-mounts.service` (with `modprobe exfat`).
+  - Unpacks `p1/SYSTEM` squashfs (`glibc 2.44`) to `ext4` `vda2`, mounts `vda3 -> /storage` and `vdb -> /storage/roms` via `pm-mounts.service` (with `modprobe exfat`).
   - Masks `essway.service` + `emustation.service` and enables `sway.service` directly in `multi-user.target.wants` so Sway boots standalone at `1920×1080`.
   - Patches `/usr/lib/autostart/common/111-sway-init` (`DP|HDMI|DSI|eDP` -> `DP|HDMI|DSI|eDP|Virtual`) and sets `DTB_MODEL="Anbernic RG Vita Pro"` (triggers ROCKNIX's real `quirks/devices/Anbernic RG Vita Pro/`).
-  - Configures `r36s-vpad` v3 as a 1:1 USB **Xbox 360 Controller** (`VPAD_LAYOUT=xbox`, `VPAD_BUS=usb`, `045e:028e`, analog `ABS_Z`/`ABS_RZ` triggers, `VPAD_WIDTH=1920`, `VPAD_HEIGHT=1080`, direct `virtio-serial` `org.portmaster.vpad` + FIFO) and symlinks `/storage/.config/PortMaster/gamecontrollerdb.txt -> /usr/config/SDL-GameControllerDB/gamecontrollerdb.txt`.
+  - Configures `pm-vpad` as a 1:1 USB **Xbox 360 Controller** (`VPAD_LAYOUT=xbox`, `VPAD_BUS=usb`, `045e:028e`, analog `ABS_Z`/`ABS_RZ` triggers, `BTN_MODE`/`GUIDE`, `VPAD_WIDTH=1920`, `VPAD_HEIGHT=1080`, direct `virtio-serial` `org.portmaster.vpad` + `/run/pm-vpad.fifo`) and symlinks `/storage/.config/PortMaster/gamecontrollerdb.txt -> /usr/config/SDL-GameControllerDB/gamecontrollerdb.txt`.
   - Enables `ssh.enabled=1` in `/storage/.config/system/configs/system.cfg` for control-plane ops (`start`, `patch`, `exec`, `inspect`, `checkpoint`, `teardown_audit`); active gameplay (`step` with `telemetry="fast"`) runs 100% Zero-SSH via `virtio-serial` + `vnc.sock` + `qmp.sock` + `audio.wav`.
 
 ### 3. Powkiddy RGB30 / X55 & Anbernic RG353M/V/P — RK3566 (`profiles/templates/rk3566-rocknix.env`)
@@ -95,7 +97,7 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 - **Hardware:** 4× Cortex-A53 (`-cpu cortex-a53 -smp 4`), Mali-G31 MP2, 1 GB RAM (`896M` UMA), `640×480` 4:3 (`720×720` on RG CubeXX).
 - **CFW Variants:**
   - **muOS** (`muOS-RG35XX-*.img.gz`): Uses a lightweight Buildroot/BusyBox init (not systemd!), `ext4` rootfs + `exfat` `/mnt/mmc`, DRM/KMS + `libmali` (no Wayland compositor), PortMaster in `/mnt/mmc/ROMS/Ports/` and `/mnt/mmc/MUOS/PortMaster/`.
-    - **QEMU tips:** Start `dropbear`/`sshd` and `/usr/local/bin/r36s-vpad` from `/etc/init.d/S99bench`; replace `libmali` with glibc-matched Mesa `virgl` (`-Dgallium-drivers=virgl` or Debian Bookworm/Trixie `arm64` Mesa depending on muOS glibc); set `GUEST_WAYLAND_DISPLAY=""` and `GUEST_PORTS_DIR="/mnt/mmc/ROMS/Ports"`.
+    - **QEMU tips:** Start `dropbear`/`sshd` and `/usr/local/bin/pm-vpad` from `/etc/init.d/S99bench`; replace `libmali` with glibc-matched Mesa `virgl` (`-Dgallium-drivers=virgl` or Debian Bookworm/Trixie `arm64` Mesa depending on muOS glibc); set `GUEST_WAYLAND_DISPLAY=""`, `PROFILE_ENV_VARS="SDL_VIDEODRIVER=kmsdrm"`, `EXIT_HOTKEY="GUIDE START"`, and `GUEST_PORTS_DIR="/mnt/mmc/ROMS/Ports"`.
   - **Knulli (Batocera fork)** (`knulli-h700-*.img.gz`): Stores rootfs in `p1/boot/batocera` squashfs + `ext4`/`exfat` `SHARE` partition (`/userdata/roms/ports`). Unpack `batocera` squashfs to `ext4`, replace `libmali` with Mesa `virgl`, disable `S31emulationstation`, and set `GUEST_PORTS_DIR="/userdata/roms/ports"`.
 
 ### 5. TrimUI Smart Pro / Brick — Allwinner A133P (`profiles/templates/a133p-crossmix.env`)
@@ -108,7 +110,7 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 
 ### 6. Retroid Pocket 5 / Mini / Flip 2 / Odin 2 — Snapdragon SM8250 / SM8550 (`profiles/templates/sm8250-rocknix.env`)
 
-- **Hardware:** Octa-core Kryo (`-cpu cortex-a76 -smp 4`), Adreno 650/740 (Freedreno/Turnip in real hardware), 8 GB RAM (`4096M` in QEMU), `1920×1080` 16:9 OLED (`1280×960` on RP Mini).
+- **Hardware:** Octa-core Kryo (`-cpu cortex-a76 -smp 8`, or `-cpu max,pauth=off,sve=off` for ARMv8.2+ without software QARMA5 Pointer Authentication overhead), Adreno 650/740 (`SHADER_VALIDATOR="glslang"`), 8 GB RAM (`4096M` in QEMU), `1920×1080` 16:9 OLED (`1280×960` on RP Mini).
 - **CFW:** **ROCKNIX SM8250 / SM8550** (`ROCKNIX-SM8250.aarch64-*.img.gz`).
 - **How to build:** Identical to `profiles/rgvitapro-rocknix/build-image.sh`! Unpack `p1/SYSTEM` squashfs, overlay Fedora 41 `aarch64` Mesa `virgl`, patch `111-sway-init` for `Virtual`, set `DTB_MODEL="Retroid Pocket 5"`, `DISPLAY_WIDTH=1920`, `DISPLAY_HEIGHT=1080`, `QEMU_RAM_MB=4096`.
 
@@ -118,11 +120,11 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 
 | Symptom | Root Cause & Fix |
 |---|---|
-| `Job dev-vda3.device/start running (1min 30s)` | Systemd `.mount` unit waits for `udev` before `local-fs.target`. Replace `.mount` units with a `Type=oneshot` `r36s-mounts.service` mounting directly from devtmpfs. |
+| `Job dev-vda3.device/start running (1min 30s)` | Systemd `.mount` unit waits for `udev` before `local-fs.target`. Replace `.mount` units with a `Type=oneshot` `pm-mounts.service` mounting directly from devtmpfs. |
 | Sway exits with `Failed to open device: '/dev/dri/card'` | CFW's `111-sway-init` only scans `DP|HDMI|DSI|eDP`. Add `Virtual` to the connector filter and set `WLR_DRM_DEVICES=/dev/dri/card0`. |
 | `GL renderer: softpipe` or `No mali devices found` | CFW's Mesa lacks `virgl` or its `libEGL.so.1`/`libGLESv2.so.2` are `libmali` wrapper stubs (as on ROCKNIX RK3576!). Replace `/usr/lib/{libgallium*,libEGL_mesa*,libgbm*,dri/,gbm/}` AND `libglvnd` (`libEGL.so.1`, `libGLESv2.so.2`, `libGLESv1_CM.so.1`, `libGLdispatch.so.0`) with glibc-compatible ARM64 Mesa+libglvnd, and ensure `/usr/lib64 -> lib` exists if built on Fedora. |
-| `mount: unknown filesystem type 'exfat'` | Load the kernel module (`modprobe exfat`) before mounting `/dev/vdb` in `r36s-mounts.service`. |
-| `QMP screendump error: no surface` | Normal for `virtio-gpu-gl-pci` + `egl-headless` on Wayland direct scanout. Since v3.3.0, `analyze-media.py` reads the framebuffer directly from QEMU's host-local `-vnc unix:$WORKDIR/vnc.sock` (~6–20 ms, zero SSH, works on both Wayland & KMS and even while paused!). |
-| `input_transport: "ssh-fifo"` instead of `"virtio-serial"` | Ensure the guest runs `r36s-vpad` v3 (listening on `/dev/virtio-ports/org.portmaster.vpad` or `/dev/vport*`) and kernel has `virtio_console` (built-in on Arch Linux ARM `Image`). |
-| `malioc` not found | Install Arm Performance Studio's `malioc` binary into `/usr/local/bin/malioc` inside `r36s-lab` (optional). Without it, `analyze-media.py` automatically falls back to `glslangValidator`. |
+| `mount: unknown filesystem type 'exfat'` | Load the kernel module (`modprobe exfat`) before mounting `/dev/vdb` in `pm-mounts.service`. |
+| `QMP screendump error: no surface` | Normal for `virtio-gpu-gl-pci` + `egl-headless` on Wayland direct scanout. `analyze-media.py` reads the framebuffer directly from QEMU's host-local `-vnc unix:$WORKDIR/vnc.sock` (~6–20 ms, zero SSH, works on both Wayland & KMS and even while paused!). |
+| `input_transport: "ssh-fifo"` instead of `"virtio-serial"` | Ensure the guest runs `pm-vpad` (listening on `/dev/virtio-ports/org.portmaster.vpad` or `/dev/vport*`) and kernel has `virtio_console` (built-in on Arch Linux ARM `Image`). |
+| `malioc` not found | Install Arm Performance Studio's `malioc` binary into `/usr/local/bin/malioc` inside `pm-lab` (optional). Without it, `analyze-media.py` automatically falls back to `glslangValidator`. |
 | Control-plane SSH drops ~30s after boot on ROCKNIX | `rocknix-autostart.service` stops `sshd.service` unless `ssh.enabled=1` is present in `/storage/.config/system/configs/system.cfg`. Ensure `build-image.sh` writes `ssh.enabled=1` into `p3/.config/system/configs/system.cfg` (needed for control-plane ops like `patch`/`inspect`/`checkpoint`; active gameplay itself uses zero guest SSH). |

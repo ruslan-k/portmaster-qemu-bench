@@ -4,7 +4,9 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/distrobox enter r36s-lab -- %h/r36s-bench/warm-poold.sh %i accurate
+Environment=PM_DISTROBOX=pm-lab
+Environment=PM_BENCH_DIR=%h/pm-bench
+ExecStart=/usr/bin/distrobox enter ${PM_DISTROBOX} -- ${PM_BENCH_DIR}/warm-poold.sh %i accurate
 Restart=on-failure
 RestartSec=5
 KillMode=control-group

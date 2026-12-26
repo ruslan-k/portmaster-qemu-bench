@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build & lint dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck gcc glslang-tools python3-pip
+          python3 -m pip install --upgrade pillow pytest
+
+      - name: ShellCheck host & profile scripts
+        run: |
+          shellcheck -S error host/*.sh profiles/*/build-image.sh
+
+      - name: Compile guest/pm-vpad.c with strict warnings
+        run: |
+          gcc -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad
+
+      - name: Run Python unit tests
+        run: |
+          pytest -v tests/

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Profile-aware QEMU + VirGL egl-headless slot launcher (runs inside r36s-lab distrobox or Linux host)
-# Usage: start-slot.sh <slot> [mode:accurate|smoke] [profile:r36s-archr]
+# Profile-aware QEMU + VirGL egl-headless slot launcher (auto-enables native ARM64 KVM when available)
+# Usage: start-slot.sh <slot> [mode:accurate|smoke] [profile:rgvitapro-rocknix]
 set -euo pipefail
 
-BENCH_DIR="${PM_BENCH_DIR:-$HOME/r36s-bench}"
+BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
+[[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
 SLOT="${1:-1}"
 MODE="${2:-accurate}"
 PROFILE="${3:-${PM_PROFILE:-r36s-archr}}"
@@ -38,13 +39,23 @@ qemu-img create -q -f qcow2 -b "$BASEDIR/ports-golden.qcow2" -F qcow2 "$WORKDIR/
 
 export MESA_SHADER_CAPTURE_PATH="$WORKDIR/shaders"
 
+# Auto-enable native ARM64 KVM (1:1 60 FPS!) when running on an aarch64 Linux host with /dev/kvm
+if [[ "$(uname -m)" == "aarch64" && -w /dev/kvm && "${PM_FORCE_TCG:-0}" != "1" ]]; then
+  ACCEL_ARGS=(-accel kvm -cpu host)
+else
+  ACCEL_ARGS=(-accel "tcg,thread=multi,tb-size=${PM_TCG_TB_MB:-512}" -cpu "$QEMU_CPU")
+fi
+
+DTB_PATH="$BASEDIR/virt-device.dtb"
+[[ ! -f "$DTB_PATH" && -f "$BASEDIR/virt-r36s.dtb" ]] && DTB_PATH="$BASEDIR/virt-r36s.dtb"
+
 QEMU_ARGS=(
   -name "pm-${PROFILE}-slot-${SLOT}"
   -M virt
-  -accel tcg,thread=multi,tb-size=512
-  -cpu "$QEMU_CPU" -smp "$QEMU_SMP"
+  "${ACCEL_ARGS[@]}"
+  -smp "$QEMU_SMP"
   -m "${QEMU_RAM_MB}M"
-  -dtb "$BASEDIR/virt-device.dtb"
+  -dtb "$DTB_PATH"
   -kernel "$BASEDIR/Image"
   -initrd "$BASEDIR/initramfs.img"
   -append "$KERNEL_APPEND"
@@ -69,14 +80,5 @@ QEMU_ARGS=(
   -daemonize
   -pidfile "$WORKDIR/qemu.pid"
 )
-
-# Backwards compatibility with legacy virt-r36s.dtb filename
-if [[ ! -f "$BASEDIR/virt-device.dtb" && -f "$BASEDIR/virt-r36s.dtb" ]]; then
-  for i in "${!QEMU_ARGS[@]}"; do
-    if [[ "${QEMU_ARGS[$i]}" == "$BASEDIR/virt-device.dtb" ]]; then
-      QEMU_ARGS[$i]="$BASEDIR/virt-r36s.dtb"
-    fi
-  done
-fi
 
 taskset -c "$CPUS" qemu-system-aarch64 "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"

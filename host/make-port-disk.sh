@@ -4,9 +4,10 @@
 # Usage: make-port-disk.sh <profile> <disk_name> <port_stage_dir> [size_gb=16]
 set -euo pipefail
 
-BENCH_DIR="${PM_BENCH_DIR:-$HOME/r36s-bench}"
+BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
+[[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
 PROFILE="${1:?profile required (e.g. rgvitapro-rocknix)}"
-DISK_NAME="${2:?disk_name required (e.g. ninesols)}"
+DISK_NAME="${2:?disk_name required (e.g. ninesols-rgvitapro)}"
 SRC_DIR="${3:?path to unpacked port dir required}"
 SIZE_GB="${4:-16}"
 
@@ -31,7 +32,7 @@ trap cleanup EXIT
 
 QEMU_IMG=(qemu-img)
 if ! command -v qemu-img >/dev/null 2>&1; then
-  QEMU_IMG=(distrobox enter "${PM_DISTROBOX:-r36s-lab}" -- qemu-img)
+  QEMU_IMG=(distrobox enter "${PM_DISTROBOX:-pm-lab}" -- qemu-img)
 fi
 
 echo "[make-port-disk] Converting base $BASE_PORTS -> raw ($SIZE_GB GB)..."

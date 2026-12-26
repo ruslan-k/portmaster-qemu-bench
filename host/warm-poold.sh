@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Profile-aware warm-pool daemon keeping clean pre-booted handheld QEMU slots READY in /dev/shm
-# Usage: warm-poold.sh [profile:r36s-archr] [mode:accurate|smoke] [max_slots]
+# Usage: warm-poold.sh <profile> [mode:accurate|smoke] [max_slots]
 set -euo pipefail
 
-BENCH_DIR="${PM_BENCH_DIR:-$HOME/r36s-bench}"
+BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
+[[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
 PROFILE="${1:-${PM_PROFILE:-r36s-archr}}"
 MODE="${2:-accurate}"
 
@@ -59,8 +60,12 @@ while true; do
             sleep 1
           done
         fi
+        PREP_CMD="${PROFILE_PREPARE_CMD:-}"
+        if [[ -z "$PREP_CMD" && -n "${GUEST_LAUNCHER_SVC:-}" ]]; then
+          PREP_CMD="systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true"
+        fi
         ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" root@127.0.0.1 "
-          [ -n '${GUEST_LAUNCHER_SVC:-}' ] && systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true
+          ${PREP_CMD:-true}
           mkdir -p '${GUEST_PORTS_DIR}'
         " || true
         rm -f "$WORKDIR"/shaders/*
