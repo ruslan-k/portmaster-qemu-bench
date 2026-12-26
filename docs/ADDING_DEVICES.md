@@ -69,18 +69,19 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 - **Hardware:** 4× Cortex-A35, Mali-G31 MP2, 1 GB RAM (`768M` UMA in QEMU + `1G` ZRAM), `640×480` 4:3.
 - **CFW Variants:**
   - **Arch-R** (`profiles/r36s-archr/`): `ext4` rootfs on p2 + `/storage` on p3, Wayland/Sway 1.11 + PipeWire, `root` user (`HOME=/storage`), PortMaster in `/storage/roms/ports/PortMaster`.
-  - **ArkOS** (Ubuntu 19.10/20.04 `arm64`, glibc 2.30–2.31): Uses `ark` user (UID 1000, `HOME=/home/ark`), `ports` at `/roms/ports` (or `/roms2/ports`), **DRM/KMS (no Sway)**, proprietary `libmali-bifrost`. To virtualize ArkOS in QEMU: install Ubuntu `arm64` `libgl1-mesa-dri` (`virgl`) + `libegl-mesa0` + `libgles2-mesa`, remove `libmali` symlinks, set `GUEST_WAYLAND_DISPLAY=""`, capture screen via QEMU QMP `screendump` (attach a lightweight local VNC reader or `fbgrab` if needed), and set `GUEST_USER="ark"`.
+  - **ArkOS** (Ubuntu 19.10/20.04 `arm64`, glibc 2.30–2.31): Uses `ark` user (UID 1000, `HOME=/home/ark`), `ports` at `/roms/ports` (or `/roms2/ports`), **DRM/KMS (no Sway)**, proprietary `libmali-bifrost`. To virtualize ArkOS in QEMU: install Ubuntu `arm64` `libgl1-mesa-dri` (`virgl`) + `libegl-mesa0` + `libgles2-mesa`, remove `libmali` symlinks, set `GUEST_WAYLAND_DISPLAY=""`, and set `GUEST_USER="ark"` (screen capture works out-of-the-box on KMS via host-local `vnc.sock` with zero SSH or `fbgrab` needed!).
   - **AmberELEC** (LibreELEC/squashfs fork, `SYSTEM` squashfs on p1): Unpack `SYSTEM` to `ext4` just like ROCKNIX, mask `emustation.service`, swap `libmali` for glibc-matched Mesa `virgl`, set `GUEST_PORTS_DIR="/storage/roms/ports"`.
 
 ### 2. Anbernic RG Vita PRO — RK3576 (`rgvitapro-rocknix`, Included & Live-Verified)
 
-- **Hardware:** Rockchip RK3576 (4× Cortex-A72 + 4× Cortex-A53 -> `-cpu cortex-a72 -smp 4`), Mali-G52 MC3, 4 GB LPDDR4X (`3072M` UMA in QEMU + ZRAM), `1920×1080` 16:9 IPS/OLED.
+- **Hardware:** Rockchip RK3576 (4× Cortex-A72 + 4× Cortex-A53 = 8 cores -> `-cpu cortex-a72 -smp 8` on 5 dedicated host physical cores via `HOST_CORES_PER_SLOT=5`, `HOST_CORE_OFFSET=3`), Mali-G52 MC3, 4 GB LPDDR4X (`3072M` UMA in QEMU + ZRAM), `1920×1080` 16:9 IPS/OLED.
 - **CFW:** Official **ROCKNIX RK3576** (`ROCKNIX-RK3576.aarch64-*.img.gz`).
 - **Key ROCKNIX Details (handled automatically by `profiles/rgvitapro-rocknix/build-image.sh`):**
   - Unpacks `p1/SYSTEM` squashfs (`glibc 2.44`) to `ext4` `vda2`, mounts `vda3 -> /storage` and `vdb -> /storage/roms` via `r36s-mounts.service` (with `modprobe exfat`).
   - Masks `essway.service` + `emustation.service` and enables `sway.service` directly in `multi-user.target.wants` so Sway boots standalone at `1920×1080`.
   - Patches `/usr/lib/autostart/common/111-sway-init` (`DP|HDMI|DSI|eDP` -> `DP|HDMI|DSI|eDP|Virtual`) and sets `DTB_MODEL="Anbernic RG Vita Pro"` (triggers ROCKNIX's real `quirks/devices/Anbernic RG Vita Pro/`).
-  - Sets `VPAD_WIDTH=1920` and `VPAD_HEIGHT=1080` in `r36s-vpad.service` so `mouse_click` maps 1:1 across the Full HD display.
+  - Configures `r36s-vpad` v3 as a 1:1 USB **Xbox 360 Controller** (`VPAD_LAYOUT=xbox`, `VPAD_BUS=usb`, `045e:028e`, analog `ABS_Z`/`ABS_RZ` triggers, `VPAD_WIDTH=1920`, `VPAD_HEIGHT=1080`, direct `virtio-serial` `org.portmaster.vpad` + FIFO) and symlinks `/storage/.config/PortMaster/gamecontrollerdb.txt -> /usr/config/SDL-GameControllerDB/gamecontrollerdb.txt`.
+  - Enables `ssh.enabled=1` in `/storage/.config/system/configs/system.cfg` for control-plane ops (`start`, `patch`, `exec`, `inspect`, `checkpoint`, `teardown_audit`); active gameplay (`step` with `telemetry="fast"`) runs 100% Zero-SSH via `virtio-serial` + `vnc.sock` + `qmp.sock` + `audio.wav`.
 
 ### 3. Powkiddy RGB30 / X55 & Anbernic RG353M/V/P — RK3566 (`profiles/templates/rk3566-rocknix.env`)
 
@@ -121,6 +122,7 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 | Sway exits with `Failed to open device: '/dev/dri/card'` | CFW's `111-sway-init` only scans `DP|HDMI|DSI|eDP`. Add `Virtual` to the connector filter and set `WLR_DRM_DEVICES=/dev/dri/card0`. |
 | `GL renderer: softpipe` or `No mali devices found` | CFW's Mesa lacks `virgl` or its `libEGL.so.1`/`libGLESv2.so.2` are `libmali` wrapper stubs (as on ROCKNIX RK3576!). Replace `/usr/lib/{libgallium*,libEGL_mesa*,libgbm*,dri/,gbm/}` AND `libglvnd` (`libEGL.so.1`, `libGLESv2.so.2`, `libGLESv1_CM.so.1`, `libGLdispatch.so.0`) with glibc-compatible ARM64 Mesa+libglvnd, and ensure `/usr/lib64 -> lib` exists if built on Fedora. |
 | `mount: unknown filesystem type 'exfat'` | Load the kernel module (`modprobe exfat`) before mounting `/dev/vdb` in `r36s-mounts.service`. |
-| `QMP screendump error: no surface` | Normal for `virtio-gpu-gl-pci` + `egl-headless` when no VNC viewer is attached. Ensure `grim` is present in the guest (Wayland) or attach a local VNC client / `fbgrab` (KMS). |
+| `QMP screendump error: no surface` | Normal for `virtio-gpu-gl-pci` + `egl-headless` on Wayland direct scanout. Since v3.3.0, `analyze-media.py` reads the framebuffer directly from QEMU's host-local `-vnc unix:$WORKDIR/vnc.sock` (~6–20 ms, zero SSH, works on both Wayland & KMS and even while paused!). |
+| `input_transport: "ssh-fifo"` instead of `"virtio-serial"` | Ensure the guest runs `r36s-vpad` v3 (listening on `/dev/virtio-ports/org.portmaster.vpad` or `/dev/vport*`) and kernel has `virtio_console` (built-in on Arch Linux ARM `Image`). |
 | `malioc` not found | Install Arm Performance Studio's `malioc` binary into `/usr/local/bin/malioc` inside `r36s-lab` (optional). Without it, `analyze-media.py` automatically falls back to `glslangValidator`. |
-| SSH drops ~30s after boot on ROCKNIX | `rocknix-autostart.service` stops `sshd.service` unless `ssh.enabled=1` is present in `/storage/.config/system/configs/system.cfg`. Ensure `build-image.sh` writes `ssh.enabled=1` into `p3/.config/system/configs/system.cfg`. |
+| Control-plane SSH drops ~30s after boot on ROCKNIX | `rocknix-autostart.service` stops `sshd.service` unless `ssh.enabled=1` is present in `/storage/.config/system/configs/system.cfg`. Ensure `build-image.sh` writes `ssh.enabled=1` into `p3/.config/system/configs/system.cfg` (needed for control-plane ops like `patch`/`inspect`/`checkpoint`; active gameplay itself uses zero guest SSH). |

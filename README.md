@@ -4,18 +4,37 @@ A **1:1 headless QEMU + VirGL + Warm-Pool + MCP** testing framework for **PortMa
 
 ## Architecture
 
+The bench cleanly separates the **Zero-SSH Real-Time Data Plane** (used on every interactive `step` during gameplay) from the **Control Plane** (used only for session setup, hot-patching, inspection, and checkpoints):
+
 ```mermaid
 flowchart LR
   Agent["AI Agent / CLI (Antigravity / MCP)"] -->|"stdio JSON-RPC"| MCP["portmaster_bench_mcp.py\n(multi-threaded + lint_port.py)"]
-  MCP -->|"SSH ControlMaster"| Host["Worker Host (Bazzite / Linux + GPU)\ndistrobox r36s-lab"]
-  Host --> Pool["warm-poold.sh\n(systemd template per profile)"]
-  Pool --> Slot1["/dev/shm CoW Slot 1\nR36S / Arch-R (640x480)"]
-  Pool --> Slot2["/dev/shm CoW Slot 2\nRG Vita PRO / ROCKNIX (1920x1080)"]
-  Slot1 -->|"egl-headless VirGL"| GPU["Host GPU (/dev/dri/renderD128)"]
-  Slot2 -->|"egl-headless VirGL"| GPU
-  Slot1 -->|"HDA WAV + grim/QMP + uinput FIFO"| Media["analyze-media.py\n(PCM RMS + Viewport + Shaders)"]
-  Slot2 -->|"HDA WAV + grim/QMP + uinput FIFO"| Media
+  MCP -->|"SSH ControlMaster (remote worker)"| Host["Worker Host (Bazzite / Linux + GPU)\ndistrobox r36s-lab"]
+
+  subgraph Worker["Worker Host (/dev/shm tmpfs + NVMe CoW Cache)"]
+    Host --> Ctl["session-ctl.sh + analyze-media.py\n(VNC capture, WAV RMS, QMP, Shaders)"]
+    Host --> Pool["warm-poold.sh\n(systemd template per profile)"]
+    Disks["NVMe Read-Only Cache\nport-disks/*.qcow2 & checkpoints/"] -.->|"0.1s CoW QMP SCSI hot-plug"| Slot1
+    Disks -.->|"0.1s CoW QMP SCSI hot-plug"| Slot2
+    Pool --> Slot1["/dev/shm CoW Slot\nR36S / Arch-R (640x480, cores 0..2)"]
+    Pool --> Slot2["/dev/shm CoW Slot\nRG Vita PRO / ROCKNIX (1920x1080, 8 vCPU, cores 3..7)"]
+    Slot1 -->|"egl-headless VirGL"| GPU["Host GPU (/dev/dri/renderD128)"]
+    Slot2 -->|"egl-headless VirGL"| GPU
+    Ctl <-->|"Zero-SSH Data Plane:\nvpad.sock (virtio-serial <4ms)\nvnc.sock (1080p frame ~6ms)\nqmp.sock (stop/cont 0.5ms)\naudio.wav (live HDA PCM)"| Slot2
+    Ctl -.->|"Control Plane (SSH port 220x/230x):\nstart/patch/exec/inspect/checkpoint/teardown"| Slot2
+  end
 ```
+
+### Transport Breakdown (Where SSH Is vs. Isn't Used)
+
+| Path | Transport | Latency / Overhead | When Used |
+|---|---|---|---|
+| **Gameplay Input** (Host → Guest) | **`virtio-serial`** (`vpad.sock` ↔ `/dev/virtio-ports/org.portmaster.vpad`) | **~1–4 ms**, **Zero SSH** | Every `r36s_session_step`, `relaunch`, `close` (`ping`/`sync` verified; auto-falls back to SSH FIFO only for `wait_log` or legacy images) |
+| **Screen Capture** (Guest → Host) | **Local Unix VNC** (`vnc.sock` direct VirGL readback) | **~6–20 ms**, **Zero SSH** | Every `capture` / storyboard `strip` / `compact` / `full` frame — works even while VM is paused! |
+| **Bullet-Time & Hot-Plug** (Host ↔ QEMU) | **QMP Unix socket** (`qmp.sock`) | **0.3–0.5 ms** (`stop`/`cont`), **0.1 s** (`port_disk` SCSI) | `freeze_on_think`, `port_disk`, `savevm`/`loadvm` |
+| **Live Audio PCM** (Guest → Host) | **Host `/dev/shm` WAV file** (`audio.wav`) | **~2 ms**, **Zero SSH** | Every `step`, `inspect audio`, `close` |
+| **Guest Control Plane** (Host → Guest) | Guest `sshd` (`127.0.0.1:220x` / `230x`) | ~150–300 ms | **Skipped completely** in `step(..., telemetry="fast")`; used only for `start`, `patch`, `exec`, `inspect`, `disk_state` checkpoints, `wait_log`, and `teardown_audit` |
+| **MCP Client → Worker Host** | Host SSH `ControlMaster` (persistent mux) | ~5–15 ms | Remote worker topology (e.g. local workstation → `aoostar` GPU host) |
 
 ## Included & Verified Device Profiles
 
