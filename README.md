@@ -164,12 +164,13 @@ Add `mcp/portmaster_bench_mcp.py` to your MCP config (e.g. `~/.gemini/config/mcp
 }
 ```
 
-## MCP Tools Reference (v4.3.0)
+## MCP Tools Reference (v4.4.0)
 
 | Tool | Description |
 |---|---|
-| `pm_list_profiles` | List all configured device/CFW profiles (`rgvitapro-rocknix`, `r36s-archr`, custom), specs, `MAX_GLIBC_VER`, `SHADER_VALIDATOR`, `EXIT_HOTKEY`, warm slot counts, cached `port_disk` images, and saved checkpoints |
-| `pm_lint_port` | Local pre-flight PortMaster static linter (CRLF, symlinks, exFAT↔ext4 case collisions, `shellcheck -S error`, `control.txt`/`pm_finish`, ELF arch/SONAME/`GLIBC` ceiling via `profile` or `max_glibc`, `port.json` `attr.runtime` cross-check, `gameinfo.xml`, screenshot, 90 MB limit) |
+| `pm_list_profiles` | List all configured device/CFW profiles (`rgvitapro-rocknix`, `r36s-archr`, custom), specs, `MAX_GLIBC_VER`, `SHADER_VALIDATOR`, `EXIT_HOTKEY`, local `calibration` fidelity status, warm slot counts, cached `port_disk` images, and saved checkpoints |
+| `pm_calibrate_profile` | Closed-loop Hardware-Twin auto-calibrator (`host/calibrate-slot.py`): aligns sub-frame `8ms` cgroup v2 `cpu.max` quotas per cluster, auto-computes `-m` RAM minus UMA VRAM tax, tunes microSD `throttle-group`, writes host-local `~/.cache/portmaster-bench/<host-id>/<profile>.cal.env`, and reports `calibration_fidelity` |
+| `pm_lint_port` | Local pre-flight PortMaster static linter (CRLF, symlinks, exFAT↔ext4 case collisions, `shellcheck -S error`, `control.txt`/`pm_finish`, ELF arch/SONAME/`GLIBC` ceiling via `profile`/`fingerprint.json` or `max_glibc`, `port.json` `attr.runtime` cross-check, `gameinfo.xml`, screenshot, 90 MB limit) |
 | `pm_pool_status` | Show warm READY slots per profile, active session IDs, and free `/dev/shm` |
 | `pm_session_start` | Claim a warm VM slot (`profile: "rgvitapro-rocknix"`, `"r36s-archr"`, etc.), deploy via tar archive (with `drop_caches`) OR 0.1s CoW `port_disk`, optionally pre-inject `checkpoint` & `env` overrides (`{"UA_FPS":"1"}`) and set `freeze_on_think: true` |
 | `pm_session_step` | Execute sequential OR millisecond `@<ms>` simultaneous timeline macros over direct `<1ms` `virtio-serial` + `vnc.sock` capture, with optional Bullet-Time `freeze_on_think: true` (QMP `stop`/`cont`) and 100% zero-SSH `telemetry: "fast"` mode |
@@ -219,6 +220,18 @@ gcc -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad
 aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad-arm64
 python3 -m unittest discover -s tests -v   # or: pytest -v tests/
 ```
+
+## Hardware-Twin Auto-Calibration & Roadmap (`v4.4`+)
+
+To keep virtual handheld profiles portable across different worker CPUs and QEMU/kernel upgrades, immutable physical device passports (`profiles/<device>/fingerprint.json`, committed in Git) are decoupled from host-specific tuning overlays (`~/.cache/portmaster-bench/<host-id>/<profile>.cal.env`):
+
+- [x] **Universal Zero-Dependency Fingerprinter (`guest/pm-probe.c`)**: static ARM64 binary measuring per-cluster CPU (`INT ALU`, `ARM NEON SIMD`, `L2/DRAM bandwidth`), idle `MemAvailable`/ZRAM, microSD sequential & 4K IOPS (`POSIX_FADV_DONTNEED`), system ABI (`GLIBC_`, `PAGESIZE`, `compat_armhf`), display & gamepad identity — capturable via SSH (`host/capture-fingerprint.sh`) OR offline via microSD PortMaster zip (`host/build-probe-port.sh`).
+- [x] **Closed-Loop Auto-Calibrator (`host/calibrate-slot.py` + `pm_calibrate_profile`)**:
+  - Sub-frame **8 ms (`8000 µs`)** cgroup v2 `cpu.max` period (eliminates 100 ms systemd freeze hitches & audio dropouts).
+  - Weighted engine presets (`balanced`, `vector_heavy`, `logic_heavy`) + damped secant quota solver (`Q_{k+1} = Q_k * (0.3 + 0.7 * S_target / S_guest)`).
+  - Automatic `QEMU_RAM_MB` calculation from live idle `MemAvailable` minus resolution-scaled `UMA_VRAM_TAX_MB`, plus microSD `throttle-group` derivation.
+  - **`calibration_fidelity` (`η = S_unthrottled / S_target`)** surfaced in `pm_list_profiles` / `pm_session_start` whenever TCG hits host single-thread ceiling (recommending `hardware-ssh` if `η < 0.75`).
+- [ ] **Verified Physical Fingerprint Database**: capture and commit real `fingerprint.json` passports on physical hardware (`r36s-archr`, `rgvitapro-rocknix`, `h700-muos`, `a133p-crossmix`, `rk3566-rocknix`, `sm8250-rocknix`) and validate with `./host/calibrate-slot.py --profile <id> --verify`.
 
 ## Adding Your Own Device / CFW
 

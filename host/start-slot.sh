@@ -17,6 +17,15 @@ fi
 # shellcheck disable=SC1090
 source "$PROFILE_FILE"
 
+# Auto-source host-specific Hardware-Twin calibration overlay (~/.cache/portmaster-bench/<host-id>/<profile>.cal.env)
+if [[ "${PM_SKIP_CAL_ENV:-0}" != "1" && -x "$BENCH_DIR/calibrate-slot.py" ]]; then
+  CAL_FILE=$("$BENCH_DIR/calibrate-slot.py" --profile "$PROFILE" --print-cal-path 2>/dev/null || true)
+  if [[ -n "$CAL_FILE" && -f "$CAL_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$CAL_FILE"
+  fi
+fi
+
 BASEDIR="$BENCH_DIR/base/${PROFILE}"
 if [[ ! -d "$BASEDIR" && "$PROFILE" == "r36s-archr" && -d "$BENCH_DIR/base" ]]; then
   BASEDIR="$BENCH_DIR/base"
@@ -103,14 +112,19 @@ QEMU_ARGS=(
 
 taskset -c "$CPUS" qemu-system-aarch64 "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"
 
-# Apply asymmetric big.LITTLE vCPU pinning & rootless per-vCPU little-cluster cgroup throttling when configured
-if [[ -n "${BIGLITTLE_LITTLE_COUNT:-}" && -x "$BENCH_DIR/pin-biglittle.sh" && -f "$WORKDIR/qemu.pid" ]]; then
+# Apply asymmetric big.LITTLE vCPU pinning &/or sub-frame 8ms rootless per-vCPU cgroup throttling
+if [[ -x "$BENCH_DIR/pin-biglittle.sh" && -f "$WORKDIR/qemu.pid" ]] && \
+   { [[ -n "${BIGLITTLE_LITTLE_COUNT:-}" ]] || \
+     [[ -n "${UNIFORM_VCPU_CPU_MAX:-}" && "${UNIFORM_VCPU_CPU_MAX}" != "max" ]] || \
+     [[ -n "${BIG_VCPU_CPU_MAX:-}" && "${BIG_VCPU_CPU_MAX}" != "max" ]]; }; then
+  BIG_VCPU_CPU_MAX="${BIG_VCPU_CPU_MAX:-max}" \
+  UNIFORM_VCPU_CPU_MAX="${UNIFORM_VCPU_CPU_MAX:-max}" \
   "$BENCH_DIR/pin-biglittle.sh" \
     "$WORKDIR/qmp.sock" \
     "$(cat "$WORKDIR/qemu.pid")" \
-    "$BIGLITTLE_LITTLE_COUNT" \
+    "${BIGLITTLE_LITTLE_COUNT:-0}" \
     "${BIGLITTLE_LITTLE_CORES:-2,3}" \
     "${BIGLITTLE_BIG_CORES:-4,5,6,7}" \
-    "${LITTLE_VCPU_CPU_MAX:-48000 100000}" \
+    "${LITTLE_VCPU_CPU_MAX:-3840 8000}" \
     "pm-${PROFILE}-slot-${SLOT}" 2>>"$WORKDIR/qemu.err" || true
 fi

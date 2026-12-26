@@ -63,6 +63,61 @@ systemctl --user enable --now portmaster-warm-poold@mydevice-mycfw.service
 
 ---
 
+## Hardware-Twin Fingerprinting & Host Auto-Calibration
+
+> **Configuration separation rule:** commit only immutable physical device specs into Git (`profiles/<device>/fingerprint.json`, `profile.env`, `build-image.sh`). Host-specific CPU quotas (`cpu.max`) and adjusted `QEMU_RAM_MB` are generated locally in `~/.cache/portmaster-bench/<host-id>/<device>.cal.env` and automatically sourced by `host/start-slot.sh`.
+
+### Step A: Capture `fingerprint.json` from the Physical Handheld
+
+Ensure the handheld is charged, cool (not thermal-throttling), running its standard performance governor, with its normal exFAT microSD card inserted.
+
+**Option 1 — Handheld with Wi-Fi / USB SSH (e.g. RG Vita PRO, ROCKNIX, muOS):**
+```bash
+# Compiles static ARM64 guest/pm-probe.c, pauses the CFW frontend briefly (~15-20s),
+# captures CPU clusters, idle RAM/ZRAM, microSD I/O, ABI/GLIBC & gamepad, and restores frontend.
+./host/capture-fingerprint.sh \
+  --ssh root@192.168.1.50 \
+  --out profiles/<device>/fingerprint.json
+```
+
+**Option 2 — Offline Handheld without Wi-Fi (e.g. stock R36S):**
+```bash
+# 1. Build a standalone offline PortMaster zip:
+./host/build-probe-port.sh /tmp/PMProbe.zip
+
+# 2. Unpack PMProbe.sh + pmprobe/ into /roms/ports/ on the handheld microSD.
+# 3. Launch "PMProbe" from PortMaster (~15-20s), then copy ports/pmprobe/fingerprint.json
+#    into profiles/<device>/fingerprint.json.
+```
+
+### Step B: Run Closed-Loop Calibration on Your Worker Host
+
+```bash
+# Solves sub-frame 8ms (8000 us) per-cluster cgroup v2 cpu.max quotas via damped secant
+# iterations, auto-computes QEMU -m minus UMA_VRAM_TAX_MB, sets microSD throttle-group,
+# writes ~/.cache/portmaster-bench/<host-id>/<device>.cal.env, and verifies tolerances:
+./host/calibrate-slot.py --profile <device> --preset balanced --verify
+
+# Or invoke directly from an AI agent via MCP:
+# pm_calibrate_profile(profile="<device>", preset="balanced", verify=True)
+```
+
+Available workload presets:
+- `balanced` (`0.50 INT / 0.30 NEON / 0.20 MEM`) — default general-purpose calibration.
+- `vector_heavy` (`0.25 INT / 0.55 NEON / 0.20 MEM`) — software renderers, audio mixers, SIMD-heavy games.
+- `logic_heavy` (`0.70 INT / 0.15 NEON / 0.15 MEM`) — GML, Lua, Mono, and script-heavy VMs.
+
+### Step C: Calibration Verification Criteria (`--verify`)
+
+| Check | Target Tolerance | Notes |
+|---|---|---|
+| **CPU cluster score** | Within **±7%** of physical `fingerprint.json` (or `fidelity_ratio >= 0.85`) | If host TCG is slower than the physical core (`S_unthrottled < S_target`), quota stays `max` and `calibration_fidelity` (`η`) is surfaced in MCP responses (`recommend_hardware_ssh: true` when `η < 0.75`). |
+| **Idle `MemAvailable`** | Within **±16 MiB** of `target_mem_avail_idle_mb - UMA_VRAM_TAX_MB` | `UMA_VRAM_TAX_MB` defaults to ~`200` (480p), `350` (720p), or `700` (1080p) and can be overridden in `profile.env`. |
+| **microSD exFAT I/O** | Within **±12%** of `storage_ports` after `drop_caches` | Derived directly from `seq_read_bps`, `seq_write_bps`, and `rand_4k_iops`. |
+| **Static GLIBC lint** | `pm_lint_port(source_path, profile="<device>")` | Automatically reads `abi.max_glibc` from `fingerprint.json` (falling back to `MAX_GLIBC_VER` in `profile.env`). |
+
+---
+
 ## Concrete Recipes for Popular Handhelds & Firmwares
 
 Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/templates/).

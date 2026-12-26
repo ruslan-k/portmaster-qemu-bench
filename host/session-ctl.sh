@@ -67,8 +67,28 @@ cleanup_slot_cgroup() {
   fi
   "${cg_cmd[@]}" '
     cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/pm-$1-slot-$2.slice"
-    rmdir "$cg"/little-* "$cg/little" "$cg" 2>/dev/null || true
+    rmdir "$cg"/little-* "$cg"/big-* "$cg/little" "$cg" 2>/dev/null || true
   ' _ "$PROFILE" "$SLOT" 2>/dev/null || true
+}
+
+read_cal_fidelity_json() {
+  local prof="${1:-$PROFILE}"
+  if [[ -x "$BENCH_DIR/calibrate-slot.py" ]]; then
+    local cf
+    cf=$("$BENCH_DIR/calibrate-slot.py" --profile "$prof" --print-cal-path 2>/dev/null || true)
+    if [[ -n "$cf" && -f "$cf" ]]; then
+      local fid ver preset
+      fid=$(awk -F'"' '/^PM_CPU_FIDELITY=/{print $2}' "$cf" 2>/dev/null || true)
+      ver=$(awk -F'"' '/^PM_CAL_VERIFIED=/{print $2}' "$cf" 2>/dev/null || echo "0")
+      preset=$(awk -F'"' '/^PM_CAL_PRESET=/{print $2}' "$cf" 2>/dev/null || echo "balanced")
+      if [[ -n "$fid" ]]; then
+        jq -n --argjson fid "$fid" --argjson ver "$([[ "$ver" == "1" ]] && echo true || echo false)" --arg preset "$preset" \
+          '{fidelity_ratio: $fid, verified: $ver, preset: $preset, recommend_hardware_ssh: ($fid < 0.75)}'
+        return 0
+      fi
+    fi
+  fi
+  echo "null"
 }
 
 qmp_shot() {
@@ -367,6 +387,7 @@ case "$CMD" in
       has_img=false
       [[ -f "$base/sys-golden.qcow2" && -f "$base/ports-golden.qcow2" ]] && has_img=true
       ready=$(ls /dev/shm/pm-"${PROFILE_ID}"-slot-*/READY 2>/dev/null | wc -l || true)
+      cal_json=$(read_cal_fidelity_json "$PROFILE_ID" 2>/dev/null || echo "null")
       items+=("$(jq -n \
         --arg id "$PROFILE_ID" --arg dev "$DEVICE_NAME" --arg cfw "$CFW_NAME" \
         --arg cpu "$QEMU_CPU" --argjson smp "$QEMU_SMP" --argjson ram "$QEMU_RAM_MB" \
@@ -374,8 +395,9 @@ case "$CMD" in
         --arg sval "${SHADER_VALIDATOR:-${MALI_CORE:-none}}" \
         --arg ehk "${EXIT_HOTKEY:-SELECT START}" \
         --arg mglibc "${MAX_GLIBC_VER:-2.36}" \
+        --argjson cal "$cal_json" \
         --argjson img "$has_img" --argjson ready "$ready" \
-        '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,max_glibc:$mglibc,shader_validator:$sval,exit_hotkey:$ehk,golden_images_ready:$img,warm_ready_slots:$ready}')")
+        '{profile:$id,device:$dev,cfw:$cfw,cpu:$cpu,smp:$smp,ram_mb:$ram,resolution:$res,max_glibc:$mglibc,shader_validator:$sval,exit_hotkey:$ehk,calibration:$cal,golden_images_ready:$img,warm_ready_slots:$ready}')")
     done
     disks=$(ls "$BENCH_DIR"/port-disks/*.qcow2 2>/dev/null | xargs -r -n1 basename | sed 's/\.qcow2$//' | jq -R . | jq -s . || echo '[]')
     ckpts=$(find "$BENCH_DIR/checkpoints" -maxdepth 2 -name '*.tar.gz' 2>/dev/null | sed "s|^$BENCH_DIR/checkpoints/||; s|\.tar\.gz$||" | sort | jq -R . | jq -s . || echo '[]')
@@ -531,14 +553,26 @@ case "$CMD" in
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
     STATE_OUT=$(collect_state_json "$SID" "$FRAME_MODE")
+    CAL_JSON=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
     VM_PAUSED=false
     if [[ "$FREEZE_ARG" == "1" ]]; then
       vm_pause
       VM_PAUSED=true
     fi
     echo "$STATE_OUT" | jq \
-      --argjson warm "$WARM_HIT" --arg mode "$MODE" --arg ckpt "$CHECKPOINT_LOADED" --argjson paused "$VM_PAUSED" \
-      '. + {warm_hit: ($warm == 1), mode: $mode, checkpoint_loaded: (if $ckpt == "" then null else $ckpt end), vm_paused: $paused}'
+      --argjson warm "$WARM_HIT" --arg mode "$MODE" --arg ckpt "$CHECKPOINT_LOADED" --argjson paused "$VM_PAUSED" --argjson cal "$CAL_JSON" \
+      '. + {warm_hit: ($warm == 1), mode: $mode, checkpoint_loaded: (if $ckpt == "" then null else $ckpt end), vm_paused: $paused, calibration_fidelity: $cal}'
+    ;;
+
+  calibrate)
+    PROF_ARG="${1:?profile required}"
+    PRESET_ARG="${2:-balanced}"
+    VERIFY_ARG="${3:-1}"
+    FP_ARG="${4:-}"
+    CAL_ARGS=(--profile "$PROF_ARG" --preset "$PRESET_ARG")
+    [[ "$VERIFY_ARG" == "1" || "$VERIFY_ARG" == "true" ]] && CAL_ARGS+=(--verify)
+    [[ -n "$FP_ARG" ]] && CAL_ARGS+=(--fingerprint "$FP_ARG")
+    "$BENCH_DIR/calibrate-slot.py" "${CAL_ARGS[@]}"
     ;;
 
   step)

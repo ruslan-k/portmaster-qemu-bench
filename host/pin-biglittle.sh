@@ -17,8 +17,10 @@ QEMU_PID="${2:?qemu_pid required}"
 LITTLE_COUNT="${3:-4}"
 LITTLE_CORE_IDXS="${4:-2,3}"
 BIG_CORE_IDXS="${5:-4,5,6,7}"
-LITTLE_VCPU_CPU_MAX="${6:-48000 100000}"
+LITTLE_VCPU_CPU_MAX="${6:-3840 8000}"
 CG_NAME="${7:-pm-biglittle-${QEMU_PID}}"
+BIG_VCPU_CPU_MAX="${BIG_VCPU_CPU_MAX:-max}"
+UNIFORM_VCPU_CPU_MAX="${UNIFORM_VCPU_CPU_MAX:-max}"
 
 # Wait briefly for QMP socket to come up after -daemonize
 for _ in $(seq 1 40); do
@@ -88,48 +90,72 @@ if ! echo "$CPUS_JSON" | jq -e '.return | length > 0' >/dev/null 2>&1; then
   exit 0
 fi
 
-# Pin each vCPU thread according to cluster and collect little-cluster (vcpu, tid) pairs
+# Pin each vCPU thread according to cluster and collect (vcpu, tid) pairs
 LITTLE_PAIRS=()
+BIG_PAIRS=()
 BIG_POS=0
 while IFS=$'\t' read -r vcpu tid; do
   [[ -n "$tid" && "$tid" != "null" ]] || continue
-  if (( vcpu < LITTLE_COUNT )); then
+  if (( LITTLE_COUNT > 0 && vcpu < LITTLE_COUNT )); then
     taskset -pc "$LITTLE_CPUS" "$tid" >/dev/null 2>&1 || true
     LITTLE_PAIRS+=("${vcpu}:${tid}")
   else
-    b_idx="${BIG_IDX_ARR[$((BIG_POS % ${#BIG_IDX_ARR[@]}))]}"
-    (( b_idx >= NUM_PHYS )) && b_idx=$((NUM_PHYS - 1))
-    phys_cpu="${FIRST_THREADS[$b_idx]}"
-    taskset -pc "$phys_cpu" "$tid" >/dev/null 2>&1 || true
-    BIG_POS=$((BIG_POS + 1))
+    if (( LITTLE_COUNT > 0 )); then
+      b_idx="${BIG_IDX_ARR[$((BIG_POS % ${#BIG_IDX_ARR[@]}))]}"
+      (( b_idx >= NUM_PHYS )) && b_idx=$((NUM_PHYS - 1))
+      phys_cpu="${FIRST_THREADS[$b_idx]}"
+      taskset -pc "$phys_cpu" "$tid" >/dev/null 2>&1 || true
+      BIG_POS=$((BIG_POS + 1))
+    fi
+    BIG_PAIRS+=("${vcpu}:${tid}")
   fi
 done < <(echo "$CPUS_JSON" | jq -r '.return[] | "\(.["cpu-index"])\t\(.["thread-id"])"')
 
-# Apply per-little-vCPU rootless threaded cgroup v2 quota (automatically bridging via distrobox-host-exec if inside container)
-if (( ${#LITTLE_PAIRS[@]} > 0 )) && [[ -n "$LITTLE_VCPU_CPU_MAX" && "$LITTLE_VCPU_CPU_MAX" != "max" ]]; then
+# Effective quota for big/uniform cluster (supports sub-frame 8000 us period or 'max' to unthrottle)
+EFF_BIG_MAX="$BIG_VCPU_CPU_MAX"
+if (( LITTLE_COUNT == 0 )) && [[ -n "$UNIFORM_VCPU_CPU_MAX" && "$UNIFORM_VCPU_CPU_MAX" != "max" ]]; then
+  EFF_BIG_MAX="$UNIFORM_VCPU_CPU_MAX"
+fi
+
+# Apply per-vCPU rootless threaded cgroup v2 quotas (automatically bridging via distrobox-host-exec if inside container)
+NEED_CG=0
+(( ${#LITTLE_PAIRS[@]} > 0 )) && [[ -n "$LITTLE_VCPU_CPU_MAX" ]] && NEED_CG=1
+(( ${#BIG_PAIRS[@]} > 0 )) && [[ -n "$EFF_BIG_MAX" && "$EFF_BIG_MAX" != "max" ]] && NEED_CG=1
+# Also enter when resetting an existing cgroup back to 'max' during closed-loop calibration
+if (( NEED_CG == 1 )) || [[ -d "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/${CG_NAME}.slice" ]]; then
   CG_HELPER=(bash -c)
   USER_CG="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
   if [[ ! -w "$USER_CG" ]] && command -v distrobox-host-exec >/dev/null 2>&1; then
     CG_HELPER=(distrobox-host-exec bash -c)
   fi
-  PAIRS_STR="${LITTLE_PAIRS[*]}"
+  L_STR="${LITTLE_PAIRS[*]:-}"
+  B_STR="${BIG_PAIRS[*]:-}"
   "${CG_HELPER[@]}" '
     set -euo pipefail
-    QPID="$1"; CG_NAME="$2"; CPU_MAX="$3"; PAIRS="$4"
+    QPID="$1"; CG_NAME="$2"; L_MAX="$3"; L_PAIRS="$4"; B_MAX="$5"; B_PAIRS="$6"
     USER_CG="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
     [[ -d "$USER_CG" && -w "$USER_CG" ]] || exit 0
     CG_PARENT="$USER_CG/${CG_NAME}.slice"
     mkdir -p "$CG_PARENT"
-    echo "$QPID" > "$CG_PARENT/cgroup.procs"
+    echo "$QPID" > "$CG_PARENT/cgroup.procs" 2>/dev/null || true
     echo "+cpu" > "$CG_PARENT/cgroup.subtree_control" 2>/dev/null || true
-    for pair in $PAIRS; do
-      vcpu="${pair%%:*}"
-      tid="${pair##*:}"
+    for pair in $L_PAIRS; do
+      vcpu="${pair%%:*}"; tid="${pair##*:}"
       child="$CG_PARENT/little-${vcpu}"
       mkdir -p "$child"
       echo threaded > "$child/cgroup.type" 2>/dev/null || true
-      echo "$CPU_MAX" > "$child/cpu.max" 2>/dev/null || true
+      echo "$L_MAX" > "$child/cpu.max" 2>/dev/null || true
       echo "$tid" > "$child/cgroup.threads" 2>/dev/null || true
     done
-  ' _ "$QEMU_PID" "$CG_NAME" "$LITTLE_VCPU_CPU_MAX" "$PAIRS_STR" 2>/dev/null || true
+    if [[ -n "$B_MAX" && "$B_MAX" != "max" ]] || ls -d "$CG_PARENT"/big-* >/dev/null 2>&1; then
+      for pair in $B_PAIRS; do
+        vcpu="${pair%%:*}"; tid="${pair##*:}"
+        child="$CG_PARENT/big-${vcpu}"
+        mkdir -p "$child"
+        echo threaded > "$child/cgroup.type" 2>/dev/null || true
+        echo "${B_MAX:-max}" > "$child/cpu.max" 2>/dev/null || true
+        echo "$tid" > "$child/cgroup.threads" 2>/dev/null || true
+      done
+    fi
+  ' _ "$QEMU_PID" "$CG_NAME" "${LITTLE_VCPU_CPU_MAX:-max}" "$L_STR" "${EFF_BIG_MAX:-max}" "$B_STR" 2>/dev/null || true
 fi

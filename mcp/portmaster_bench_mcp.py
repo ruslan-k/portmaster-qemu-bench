@@ -169,6 +169,23 @@ def call_list_profiles() -> dict:
     return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
 
 
+def call_calibrate_profile(args: dict) -> dict:
+    profile = validate_profile(args["profile"])
+    preset = str(args.get("preset") or "balanced")
+    if preset not in ("balanced", "vector_heavy", "logic_heavy"):
+        raise ValueError(f"Invalid calibration preset: {preset}")
+    verify = "1" if args.get("verify", True) else "0"
+    fp_arg = str(args.get("fingerprint_path") or "")
+    if fp_arg and not re.match(r"^[a-zA-Z0-9_./~-]+$", fp_arg):
+        raise ValueError(f"Invalid fingerprint_path: {fp_arg}")
+    cmd = (
+        f"{BENCH_DIR}/session-ctl.sh calibrate "
+        f"{shlex.quote(profile)} {shlex.quote(preset)} {verify} {shlex.quote(fp_arg)}"
+    )
+    data = run_remote_bench(cmd, timeout=300)
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+
+
 def call_lint_port(args: dict) -> dict:
     profile = args.get("profile")
     if profile:
@@ -404,10 +421,44 @@ TOOLS = [
         "name": "pm_list_profiles",
         "description": (
             "List all configured handheld/CFW QEMU profiles on the worker host (CPU, RAM, display resolution, "
-            "shader validator, exit hotkey, golden image readiness, warm READY slots), cached instant-mount "
-            "multi-GB port disks, and saved checkpoints."
+            "shader validator, exit hotkey, calibration fidelity, golden image readiness, warm READY slots), "
+            "cached instant-mount multi-GB port disks, and saved checkpoints."
         ),
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "pm_calibrate_profile",
+        "description": (
+            "Run closed-loop Hardware-Twin auto-calibration (host/calibrate-slot.py) against a physical device's "
+            "profiles/<profile>/fingerprint.json: solves sub-frame 8ms cgroup v2 cpu.max quotas per cluster via "
+            "damped secant iterations, computes exact QEMU -m RAM minus UMA VRAM tax, tunes microSD throttling, "
+            "writes host-local ~/.cache/portmaster-bench/<host-id>/<profile>.cal.env, and reports calibration_fidelity."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "profile": {
+                    "type": "string",
+                    "description": "Target handheld profile ID (e.g. 'r36s-archr', 'rgvitapro-rocknix').",
+                },
+                "preset": {
+                    "type": "string",
+                    "enum": ["balanced", "vector_heavy", "logic_heavy"],
+                    "default": "balanced",
+                    "description": "CPU benchmark weighting preset: balanced (50/30/20), vector_heavy (25/55/20), logic_heavy (70/15/15).",
+                },
+                "verify": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Re-boot calibration slot with the generated .cal.env and verify CPU/RAM/SD tolerances.",
+                },
+                "fingerprint_path": {
+                    "type": "string",
+                    "description": "Optional explicit path to fingerprint.json on the worker host (defaults to profiles/<profile>/fingerprint.json).",
+                },
+            },
+            "required": ["profile"],
+        },
     },
     {
         "name": "pm_lint_port",
@@ -630,6 +681,7 @@ def handle_tool_call(req_id, params: dict) -> None:
     args = params.get("arguments") or {}
     dispatch = {
         "pm_list_profiles": lambda: call_list_profiles(),
+        "pm_calibrate_profile": lambda: call_calibrate_profile(args),
         "pm_lint_port": lambda: call_lint_port(args),
         "pm_pool_status": lambda: call_pool_status(args),
         "pm_session_start": lambda: call_session_start(args),

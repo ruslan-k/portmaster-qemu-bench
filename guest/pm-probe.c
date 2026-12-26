@@ -1,0 +1,660 @@
+// pm-probe.c — Zero-dependency static Hardware-Twin fingerprinter for PortMaster handhelds & QEMU guests.
+// Measures per-cluster CPU (INT ALU + ARM NEON SIMD + L2/DRAM bandwidth), idle RAM/ZRAM,
+// exFAT/ports microSD sequential & 4K random IOPS, ABI (GLIBC/pagesize/armhf), display & gamepad identity.
+//
+// Build (ARM64 static): aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-probe.c -o pm-probe.aarch64 -lm
+// Build (native test):  gcc -O2 -Wall -Wextra -Werror guest/pm-probe.c -o /tmp/pm-probe -lm
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __GLIBC__
+#include <gnu/libc-version.h>
+#endif
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define HAVE_ARM_NEON 1
+#else
+#define HAVE_ARM_NEON 0
+#endif
+
+#define MAX_CPUS 64
+#define MAX_CLUSTERS 8
+
+typedef struct {
+    int cpu_ids[MAX_CPUS];
+    int count;
+    int capacity;
+    long max_khz;
+    double int_mops;
+    double neon_mops;
+    double mem_mbps;
+    double composite_score;
+} CpuCluster;
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int read_first_line(const char *path, char *buf, size_t sz) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    if (!fgets(buf, (int)sz, f)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == '\0')) {
+        buf[--len] = '\0';
+    }
+    return 0;
+}
+
+static long read_long_file(const char *path, long fallback) {
+    char buf[128];
+    if (read_first_line(path, buf, sizeof(buf)) != 0) return fallback;
+    char *end = NULL;
+    long v = strtol(buf, &end, 10);
+    return (end && end != buf) ? v : fallback;
+}
+
+static void json_escape(FILE *out, const char *s) {
+    fputc('"', out);
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            fputc('\\', out);
+            fputc(*p, out);
+        } else if (*p == '\n') {
+            fputs("\\n", out);
+        } else if (*p == '\r') {
+            fputs("\\r", out);
+        } else if (*p == '\t') {
+            fputs("\\t", out);
+        } else if (*p >= 0x20) {
+            fputc(*p, out);
+        }
+    }
+    fputc('"', out);
+}
+
+static int pin_to_cpu(int cpu_id) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (cpu_id >= 0 && cpu_id < CPU_SETSIZE) {
+        CPU_SET(cpu_id, &set);
+        return sched_setaffinity(0, sizeof(set), &set);
+    }
+    return -1;
+}
+
+// 1. Branchy integer ALU + small LUT mix (approximates GML/Lua/Mono/game-logic workload)
+static volatile uint64_t g_int_sink = 0;
+
+static double bench_int_mops(double target_sec) {
+    static uint32_t lut[256];
+    for (uint32_t i = 0; i < 256; i++) {
+        lut[i] = (i * 2654435761u) ^ (i >> 3);
+    }
+    uint64_t x = 0x9e3779b97f4a7c15ULL;
+    uint64_t acc = 0x123456789abcdef0ULL;
+    uint64_t ops = 0;
+    const uint64_t chunk = 200000;
+    double t0 = now_sec();
+    double elapsed = 0.0;
+
+    do {
+        for (uint64_t i = 0; i < chunk; i++) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            uint32_t idx = (uint32_t)(x & 255u);
+            uint32_t v = lut[idx];
+            if ((v & 3u) == 0u) {
+                acc += (x ^ v);
+            } else if ((v & 3u) == 1u) {
+                acc ^= (x + (uint64_t)v * 33u);
+            } else {
+                acc = ((acc << 5) | (acc >> 59)) + v;
+            }
+        }
+        ops += chunk * 8ULL; // ~8 integer ops per iteration
+        elapsed = now_sec() - t0;
+    } while (elapsed < target_sec);
+
+    g_int_sink ^= acc ^ x;
+    return (elapsed > 1e-6) ? ((double)ops / 1e6 / elapsed) : 0.0;
+}
+
+// 2. Vector SIMD workload (ARM NEON f32x4 FMA/blend on aarch64/arm, 4-wide portable float loop on x86_64)
+static volatile float g_simd_sink = 0.0f;
+
+static double bench_neon_mops(double target_sec) {
+    float a[1024] __attribute__((aligned(16)));
+    float b[1024] __attribute__((aligned(16)));
+    float c[1024] __attribute__((aligned(16)));
+    for (int i = 0; i < 1024; i++) {
+        a[i] = 0.25f + (float)(i & 63) * 0.01f;
+        b[i] = 0.50f + (float)((i * 7) & 63) * 0.005f;
+        c[i] = 0.125f;
+    }
+
+    uint64_t ops = 0;
+    double t0 = now_sec();
+    double elapsed = 0.0;
+    float sum = 0.0f;
+
+    do {
+#if HAVE_ARM_NEON
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        float32x4_t k = vdupq_n_f32(0.9995f);
+        for (int rep = 0; rep < 32; rep++) {
+            for (int i = 0; i < 1024; i += 8) {
+                float32x4_t va0 = vld1q_f32(&a[i]);
+                float32x4_t vb0 = vld1q_f32(&b[i]);
+                float32x4_t vc0 = vld1q_f32(&c[i]);
+                float32x4_t va1 = vld1q_f32(&a[i + 4]);
+                float32x4_t vb1 = vld1q_f32(&b[i + 4]);
+                float32x4_t vc1 = vld1q_f32(&c[i + 4]);
+                vc0 = vmlaq_f32(vc0, va0, vb0);
+                vc1 = vmlaq_f32(vc1, va1, vb1);
+                vc0 = vmulq_f32(vc0, k);
+                vc1 = vmulq_f32(vc1, k);
+                vst1q_f32(&c[i], vc0);
+                vst1q_f32(&c[i + 4], vc1);
+                acc0 = vaddq_f32(acc0, vc0);
+                acc1 = vaddq_f32(acc1, vc1);
+            }
+        }
+        float tmp[4];
+        vst1q_f32(tmp, vaddq_f32(acc0, acc1));
+        sum += tmp[0] + tmp[1] + tmp[2] + tmp[3];
+#else
+        float acc = 0.0f;
+        for (int rep = 0; rep < 32; rep++) {
+            for (int i = 0; i < 1024; i++) {
+                float v = (c[i] + a[i] * b[i]) * 0.9995f;
+                c[i] = v;
+                acc += v;
+            }
+        }
+        sum += acc;
+#endif
+        ops += 32ULL * 1024ULL * 4ULL; // 4 fp ops per lane
+        elapsed = now_sec() - t0;
+    } while (elapsed < target_sec);
+
+    g_simd_sink += sum;
+    return (elapsed > 1e-6) ? ((double)ops / 1e6 / elapsed) : 0.0;
+}
+
+// 3. L2/DRAM streaming + strided bandwidth sweep (8 MiB working set)
+static volatile uint64_t g_mem_sink = 0;
+
+static double bench_mem_mbps(double target_sec) {
+    const size_t bytes = 8u * 1024u * 1024u;
+    const size_t n = bytes / sizeof(uint64_t);
+    uint64_t *buf = (uint64_t *)malloc(bytes);
+    if (!buf) return 0.0;
+    for (size_t i = 0; i < n; i++) buf[i] = (uint64_t)i * 11400714819323198485ULL;
+
+    uint64_t total_bytes = 0;
+    uint64_t acc = 0;
+    double t0 = now_sec();
+    double elapsed = 0.0;
+
+    do {
+        // Sequential read + write pass (16 MiB traffic)
+        for (size_t i = 0; i < n; i += 4) {
+            uint64_t v0 = buf[i];
+            uint64_t v1 = buf[i + 1];
+            uint64_t v2 = buf[i + 2];
+            uint64_t v3 = buf[i + 3];
+            buf[i] = v0 ^ 0x55aa55aaULL;
+            acc += v0 + v1 + v2 + v3;
+        }
+        // Cache-line strided read pass (64B stride)
+        for (size_t i = 0; i < n; i += 8) {
+            acc ^= buf[i];
+        }
+        total_bytes += bytes + (bytes / 4) + (bytes / 8);
+        elapsed = now_sec() - t0;
+    } while (elapsed < target_sec);
+
+    g_mem_sink ^= acc;
+    free(buf);
+    return (elapsed > 1e-6) ? ((double)total_bytes / (1024.0 * 1024.0) / elapsed) : 0.0;
+}
+
+static int discover_clusters(CpuCluster clusters[MAX_CLUSTERS]) {
+    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+
+    int nclusters = 0;
+    for (int cpu = 0; cpu < ncpu; cpu++) {
+        char p_cap[128], p_freq[128];
+        snprintf(p_cap, sizeof(p_cap), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        snprintf(p_freq, sizeof(p_freq), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+        int cap = (int)read_long_file(p_cap, 1024);
+        long khz = read_long_file(p_freq, 0);
+
+        int found = -1;
+        for (int c = 0; c < nclusters; c++) {
+            if (clusters[c].capacity == cap && clusters[c].max_khz == khz) {
+                found = c;
+                break;
+            }
+        }
+        if (found < 0 && nclusters < MAX_CLUSTERS) {
+            found = nclusters++;
+            memset(&clusters[found], 0, sizeof(CpuCluster));
+            clusters[found].capacity = cap;
+            clusters[found].max_khz = khz;
+        }
+        if (found >= 0 && clusters[found].count < MAX_CPUS) {
+            clusters[found].cpu_ids[clusters[found].count++] = cpu;
+        }
+    }
+    return nclusters;
+}
+
+typedef struct {
+    long mem_total_mb;
+    long mem_avail_idle_mb;
+    long zram_total_mb;
+} MemStats;
+
+static MemStats collect_mem_stats(void) {
+    MemStats st = {0, 0, 0};
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            long val = 0;
+            if (sscanf(line, "MemTotal: %ld kB", &val) == 1) st.mem_total_mb = val / 1024;
+            else if (sscanf(line, "MemAvailable: %ld kB", &val) == 1) st.mem_avail_idle_mb = val / 1024;
+        }
+        fclose(f);
+    }
+    long zbytes = read_long_file("/sys/block/zram0/disksize", 0);
+    st.zram_total_mb = zbytes / (1024 * 1024);
+    return st;
+}
+
+typedef struct {
+    int ok;
+    char dir[256];
+    double seq_write_bps;
+    double seq_read_bps;
+    double rand_4k_iops;
+} StorageStats;
+
+static void detect_ports_dir(char *out, size_t sz, const char *override_dir) {
+    if (override_dir && override_dir[0]) {
+        snprintf(out, sz, "%s", override_dir);
+        return;
+    }
+    const char *candidates[] = {
+        "/storage/roms/ports",
+        "/roms/ports",
+        "/roms2/ports",
+        "/mnt/mmc/ROMS/Ports",
+        "/mnt/SDCARD/Data/ports",
+        "/userdata/roms/ports",
+        "/tmp",
+        NULL
+    };
+    for (int i = 0; candidates[i]; i++) {
+        if (access(candidates[i], W_OK) == 0) {
+            snprintf(out, sz, "%s", candidates[i]);
+            return;
+        }
+    }
+    snprintf(out, sz, "/tmp");
+}
+
+static StorageStats bench_storage(const char *ports_dir, size_t file_mb, int rand_ops) {
+    StorageStats st;
+    memset(&st, 0, sizeof(st));
+    snprintf(st.dir, sizeof(st.dir), "%s", ports_dir);
+
+    char fpath[320];
+    snprintf(fpath, sizeof(fpath), "%s/.pm_probe_io_%d.tmp", ports_dir, (int)getpid());
+
+    const size_t blk = 256u * 1024u;
+    const size_t total = file_mb * 1024u * 1024u;
+    unsigned char *buf = (unsigned char *)malloc(blk);
+    if (!buf) return st;
+    for (size_t i = 0; i < blk; i++) buf[i] = (unsigned char)((i * 31u + 17u) & 0xffu);
+
+    int fd = open(fpath, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fd < 0) {
+        free(buf);
+        return st;
+    }
+
+    // Sequential write + fsync
+    double t0 = now_sec();
+    size_t written = 0;
+    while (written < total) {
+        ssize_t w = write(fd, buf, blk);
+        if (w <= 0) break;
+        written += (size_t)w;
+    }
+    fsync(fd);
+    double tw = now_sec() - t0;
+    if (written > 0 && tw > 1e-6) st.seq_write_bps = (double)written / tw;
+
+    // Evict page cache for this file before measuring reads
+#ifdef POSIX_FADV_DONTNEED
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    lseek(fd, 0, SEEK_SET);
+
+    // Sequential read
+    t0 = now_sec();
+    size_t read_tot = 0;
+    while (read_tot < written) {
+        ssize_t r = read(fd, buf, blk);
+        if (r <= 0) break;
+        read_tot += (size_t)r;
+    }
+    double tr = now_sec() - t0;
+    if (read_tot > 0 && tr > 1e-6) st.seq_read_bps = (double)read_tot / tr;
+
+    // Random 4K reads
+#ifdef POSIX_FADV_DONTNEED
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    size_t num_4k = written / 4096u;
+    if (num_4k > 1 && rand_ops > 0) {
+        uint64_t rng = 0x123456789abcdef1ULL;
+        int done = 0;
+        t0 = now_sec();
+        for (int i = 0; i < rand_ops; i++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            off_t off = (off_t)((rng % num_4k) * 4096u);
+            if (pread(fd, buf, 4096u, off) == 4096) done++;
+        }
+        double ti = now_sec() - t0;
+        if (done > 0 && ti > 1e-6) st.rand_4k_iops = (double)done / ti;
+    }
+
+    close(fd);
+    unlink(fpath);
+    free(buf);
+    st.ok = (written > 0);
+    return st;
+}
+
+static void detect_display(int *w_out, int *h_out, int *hz_out, char *backend, size_t bsz) {
+    *w_out = 0;
+    *h_out = 0;
+    *hz_out = 60;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    snprintf(backend, bsz, "%s", (wl && wl[0]) ? "wayland" : "kmsdrm");
+
+    // Probe DRM modes first
+    DIR *d = opendir("/sys/class/drm");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "card", 4) != 0 || !strchr(de->d_name, '-')) continue;
+            char st_path[320], mode_path[320], status[32], mode[64];
+            snprintf(st_path, sizeof(st_path), "/sys/class/drm/%s/status", de->d_name);
+            if (read_first_line(st_path, status, sizeof(status)) == 0 && strcmp(status, "connected") == 0) {
+                snprintf(mode_path, sizeof(mode_path), "/sys/class/drm/%s/modes", de->d_name);
+                if (read_first_line(mode_path, mode, sizeof(mode)) == 0) {
+                    int w = 0, h = 0;
+                    if (sscanf(mode, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                        *w_out = w;
+                        *h_out = h;
+                        break;
+                    }
+                }
+            }
+        }
+        closedir(d);
+    }
+
+    if (*w_out == 0) {
+        char vbuf[64];
+        if (read_first_line("/sys/class/graphics/fb0/virtual_size", vbuf, sizeof(vbuf)) == 0) {
+            int w = 0, h = 0;
+            if (sscanf(vbuf, "%d,%d", &w, &h) == 2 && w > 0 && h > 0) {
+                *w_out = w;
+                *h_out = h;
+            }
+        }
+    }
+}
+
+static void detect_gamepad(char *name_out, size_t nsz, char *vid_out, size_t vsz, char *pid_out, size_t psz) {
+    snprintf(name_out, nsz, "unknown");
+    snprintf(vid_out, vsz, "0x0000");
+    snprintf(pid_out, psz, "0x0000");
+
+    FILE *f = fopen("/proc/bus/input/devices", "r");
+    if (!f) return;
+    char line[512];
+    char cur_name[128] = "";
+    char cur_vid[16] = "0000";
+    char cur_pid[16] = "0000";
+    int is_js = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '\n') {
+            if (is_js && cur_name[0]) {
+                snprintf(name_out, nsz, "%s", cur_name);
+                snprintf(vid_out, vsz, "0x%s", cur_vid);
+                snprintf(pid_out, psz, "0x%s", cur_pid);
+                break;
+            }
+            cur_name[0] = '\0';
+            is_js = 0;
+            continue;
+        }
+        if (strncmp(line, "I:", 2) == 0) {
+            char *vp = strstr(line, "Vendor=");
+            char *pp = strstr(line, "Product=");
+            if (vp) sscanf(vp + 7, "%4s", cur_vid);
+            if (pp) sscanf(pp + 8, "%4s", cur_pid);
+        } else if (strncmp(line, "N: Name=\"", 9) == 0) {
+            const char *s = line + 9;
+            const char *e = strrchr(s, '"');
+            size_t len = e ? (size_t)(e - s) : strlen(s);
+            if (len >= sizeof(cur_name)) len = sizeof(cur_name) - 1;
+            memcpy(cur_name, s, len);
+            cur_name[len] = '\0';
+        } else if (strncmp(line, "H: Handlers=", 12) == 0) {
+            if (strstr(line, "js0") || strstr(line, "js1")) is_js = 1;
+        }
+    }
+    fclose(f);
+}
+
+static int detect_compat_armhf(void) {
+    if (access("/lib/ld-linux-armhf.so.3", F_OK) == 0 ||
+        access("/usr/lib/ld-linux-armhf.so.3", F_OK) == 0 ||
+        access("/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3", F_OK) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *out_path = NULL;
+    const char *ports_dir_arg = NULL;
+    int duration_ms = 600;   // per microbenchmark (3 * 0.6s = ~1.8s per cluster)
+    int io_mb = 8;           // sequential I/O test size in MiB
+    int io_rand_ops = 512;   // 4K random read operations
+    int skip_io = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "--ports-dir") == 0 && i + 1 < argc) {
+            ports_dir_arg = argv[++i];
+        } else if (strcmp(argv[i], "--duration-ms") == 0 && i + 1 < argc) {
+            duration_ms = atoi(argv[++i]);
+            if (duration_ms < 50) duration_ms = 50;
+        } else if (strcmp(argv[i], "--io-mb") == 0 && i + 1 < argc) {
+            io_mb = atoi(argv[++i]);
+            if (io_mb < 1) io_mb = 1;
+        } else if (strcmp(argv[i], "--rand-ops") == 0 && i + 1 < argc) {
+            io_rand_ops = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--skip-io") == 0) {
+            skip_io = 1;
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            fprintf(stderr,
+                "Usage: pm-probe [--out fingerprint.json] [--ports-dir /storage/roms/ports] "
+                "[--duration-ms 600] [--io-mb 8] [--rand-ops 512] [--skip-io]\n");
+            return 0;
+        }
+    }
+
+    double dur_sec = (double)duration_ms / 1000.0;
+
+    // 1. Collect memory BEFORE heavy allocations (idle snapshot)
+    MemStats mem = collect_mem_stats();
+
+    // 2. Discover CPU clusters and benchmark each cluster pinned to its first CPU
+    CpuCluster clusters[MAX_CLUSTERS];
+    int nclusters = discover_clusters(clusters);
+    for (int c = 0; c < nclusters; c++) {
+        pin_to_cpu(clusters[c].cpu_ids[0]);
+        clusters[c].int_mops = bench_int_mops(dur_sec);
+        clusters[c].neon_mops = bench_neon_mops(dur_sec);
+        clusters[c].mem_mbps = bench_mem_mbps(dur_sec);
+        clusters[c].composite_score =
+            0.50 * clusters[c].int_mops +
+            0.30 * clusters[c].neon_mops +
+            0.20 * clusters[c].mem_mbps;
+    }
+
+    // 3. Storage microSD/ports benchmark
+    char ports_dir[256];
+    detect_ports_dir(ports_dir, sizeof(ports_dir), ports_dir_arg);
+    StorageStats stor;
+    memset(&stor, 0, sizeof(stor));
+    snprintf(stor.dir, sizeof(stor.dir), "%s", ports_dir);
+    if (!skip_io) {
+        stor = bench_storage(ports_dir, (size_t)io_mb, io_rand_ops);
+    }
+
+    // 4. ABI, DTB model, display, gamepad
+    struct utsname uts;
+    memset(&uts, 0, sizeof(uts));
+    uname(&uts);
+
+    char dtb_model[256] = "unknown";
+    if (read_first_line("/proc/device-tree/model", dtb_model, sizeof(dtb_model)) != 0) {
+        snprintf(dtb_model, sizeof(dtb_model), "unknown");
+    }
+
+    const char *glibc_ver = "unknown";
+#ifdef __GLIBC__
+    glibc_ver = gnu_get_libc_version();
+#endif
+    long pagesize = sysconf(_SC_PAGESIZE);
+    int compat_armhf = detect_compat_armhf();
+
+    int disp_w = 0, disp_h = 0, disp_hz = 60;
+    char disp_backend[32] = "kmsdrm";
+    detect_display(&disp_w, &disp_h, &disp_hz, disp_backend, sizeof(disp_backend));
+
+    char pad_name[128], pad_vid[16], pad_pid[16];
+    detect_gamepad(pad_name, sizeof(pad_name), pad_vid, sizeof(pad_vid), pad_pid, sizeof(pad_pid));
+
+    FILE *out = stdout;
+    if (out_path && strcmp(out_path, "-") != 0) {
+        out = fopen(out_path, "w");
+        if (!out) {
+            perror("fopen --out");
+            return 1;
+        }
+    }
+
+    fprintf(out, "{\n");
+    fprintf(out, "  \"schema_version\": 1,\n");
+    fprintf(out, "  \"probe_version\": \"pm-probe-1.0\",\n");
+    fprintf(out, "  \"device_tree_model\": "); json_escape(out, dtb_model); fprintf(out, ",\n");
+    fprintf(out, "  \"abi\": {\n");
+    fprintf(out, "    \"arch\": "); json_escape(out, uts.machine); fprintf(out, ",\n");
+    fprintf(out, "    \"kernel_release\": "); json_escape(out, uts.release); fprintf(out, ",\n");
+    fprintf(out, "    \"pagesize\": %ld,\n", pagesize);
+    fprintf(out, "    \"max_glibc\": "); json_escape(out, glibc_ver); fprintf(out, ",\n");
+    fprintf(out, "    \"compat_armhf\": %s,\n", compat_armhf ? "true" : "false");
+    fprintf(out, "    \"neon_enabled\": %s,\n", HAVE_ARM_NEON ? "true" : "false");
+    fprintf(out, "    \"display_backend\": "); json_escape(out, disp_backend); fprintf(out, "\n");
+    fprintf(out, "  },\n");
+
+    fprintf(out, "  \"cpu_clusters\": [\n");
+    for (int c = 0; c < nclusters; c++) {
+        fprintf(out, "    {\n");
+        fprintf(out, "      \"index\": %d,\n", c);
+        fprintf(out, "      \"cpus\": [");
+        for (int j = 0; j < clusters[c].count; j++) {
+            fprintf(out, "%s%d", j ? ", " : "", clusters[c].cpu_ids[j]);
+        }
+        fprintf(out, "],\n");
+        fprintf(out, "      \"count\": %d,\n", clusters[c].count);
+        fprintf(out, "      \"capacity\": %d,\n", clusters[c].capacity);
+        fprintf(out, "      \"max_khz\": %ld,\n", clusters[c].max_khz);
+        fprintf(out, "      \"int_mops\": %.2f,\n", clusters[c].int_mops);
+        fprintf(out, "      \"neon_mops\": %.2f,\n", clusters[c].neon_mops);
+        fprintf(out, "      \"mem_mbps\": %.2f,\n", clusters[c].mem_mbps);
+        fprintf(out, "      \"composite_score\": %.2f\n", clusters[c].composite_score);
+        fprintf(out, "    }%s\n", (c + 1 < nclusters) ? "," : "");
+    }
+    fprintf(out, "  ],\n");
+
+    fprintf(out, "  \"memory\": {\n");
+    fprintf(out, "    \"mem_total_mb\": %ld,\n", mem.mem_total_mb);
+    fprintf(out, "    \"mem_avail_idle_mb\": %ld,\n", mem.mem_avail_idle_mb);
+    fprintf(out, "    \"zram_mb\": %ld\n", mem.zram_total_mb);
+    fprintf(out, "  },\n");
+
+    fprintf(out, "  \"storage_ports\": {\n");
+    fprintf(out, "    \"ok\": %s,\n", stor.ok ? "true" : "false");
+    fprintf(out, "    \"dir\": "); json_escape(out, stor.dir); fprintf(out, ",\n");
+    fprintf(out, "    \"seq_read_bps\": %.0f,\n", stor.seq_read_bps);
+    fprintf(out, "    \"seq_write_bps\": %.0f,\n", stor.seq_write_bps);
+    fprintf(out, "    \"rand_4k_iops\": %.1f\n", stor.rand_4k_iops);
+    fprintf(out, "  },\n");
+
+    fprintf(out, "  \"display\": {\n");
+    fprintf(out, "    \"width\": %d,\n", disp_w);
+    fprintf(out, "    \"height\": %d,\n", disp_h);
+    fprintf(out, "    \"refresh_hz\": %d\n", disp_hz);
+    fprintf(out, "  },\n");
+
+    fprintf(out, "  \"gamepad\": {\n");
+    fprintf(out, "    \"name\": "); json_escape(out, pad_name); fprintf(out, ",\n");
+    fprintf(out, "    \"vendor\": "); json_escape(out, pad_vid); fprintf(out, ",\n");
+    fprintf(out, "    \"product\": "); json_escape(out, pad_pid); fprintf(out, "\n");
+    fprintf(out, "  }\n");
+    fprintf(out, "}\n");
+
+    if (out != stdout) fclose(out);
+    return 0;
+}

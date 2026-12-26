@@ -31,13 +31,23 @@ def _load_analyze_media():
     return mod
 
 
+def _load_calibrate_slot():
+    spec = importlib.util.spec_from_file_location("calibrate_slot", REPO_ROOT / "host" / "calibrate-slot.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
 analyze_media = _load_analyze_media()
+calibrate_slot = _load_calibrate_slot()
 
 
 class TestMcpSchemaAndValidation(unittest.TestCase):
     def test_all_tools_use_device_agnostic_pm_prefix(self):
         names = [t["name"] for t in mcp.TOOLS]
-        self.assertEqual(len(names), 12)
+        self.assertEqual(len(names), 13)
+        self.assertIn("pm_calibrate_profile", names)
         for name in names:
             self.assertTrue(name.startswith("pm_"), f"Tool must use pm_ prefix: {name}")
             self.assertNotIn("r36s", name.lower(), f"Tool name leaks r36s: {name}")
@@ -351,6 +361,113 @@ class TestProfilesConsistency(unittest.TestCase):
             port = int(m.group(1))
             self.assertNotIn(port, ports, f"Duplicate SSH_PORT_BASE {port} in {f} and {ports.get(port)}")
             ports[port] = f
+
+
+class TestCalibrationAndProbe(unittest.TestCase):
+    def test_composite_score_presets_and_damped_secant(self):
+        cluster = {"int_mops": 400.0, "neon_mops": 200.0, "mem_mbps": 1000.0}
+        self.assertEqual(calibrate_slot.compute_composite_score(cluster, "balanced"), 460.0)
+        self.assertEqual(calibrate_slot.compute_composite_score(cluster, "vector_heavy"), 410.0)
+        self.assertEqual(calibrate_slot.compute_composite_score(cluster, "logic_heavy"), 460.0)
+
+        # Host faster than device -> sub-frame 8000 us quota, fidelity 1.0
+        q0, fid = calibrate_slot.initial_quota_us(target_score=300.0, unthrottled_score=600.0)
+        self.assertEqual(q0, 4000)
+        self.assertEqual(fid, 1.0)
+
+        # Host slower than device -> unthrottled (None -> 'max'), fidelity < 1.0
+        q_slow, fid_slow = calibrate_slot.initial_quota_us(target_score=1000.0, unthrottled_score=700.0)
+        self.assertIsNone(q_slow)
+        self.assertAlmostEqual(fid_slow, 0.7, places=2)
+
+        # Damped secant moves toward target without overshoot
+        q1 = calibrate_slot.next_damped_quota_us(4000, target_score=300.0, measured_score=360.0)
+        self.assertLess(q1, 4000)
+        self.assertGreater(q1, 3000)
+
+    def test_auto_qemu_ram_calculation(self):
+        # 1024M probe VM had 780M free (244M guest OS overhead); real handheld has 820M free, 200M UMA tax
+        ram = calibrate_slot.compute_qemu_ram_mb(
+            probe_ram_mb=1024, guest_avail_idle_mb=780, target_avail_idle_mb=820, uma_vram_tax_mb=200
+        )
+        # 244 + (820 - 200) = 864 -> rounded to 16 MiB boundary
+        self.assertEqual(ram, 864)
+
+    def test_dry_run_calibrate_generates_cal_env(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            target_fp = {
+                "schema_version": 1,
+                "abi": {"max_glibc": "2.40"},
+                "cpu_clusters": [{"index": 0, "cpus": [0, 1, 2, 3], "capacity": 1024, "int_mops": 200.0, "neon_mops": 150.0, "mem_mbps": 500.0}],
+                "memory": {"mem_total_mb": 980, "mem_avail_idle_mb": 720, "zram_mb": 512},
+                "storage_ports": {"ok": True, "seq_read_bps": 32000000, "seq_write_bps": 16000000, "rand_4k_iops": 1400},
+                "display": {"width": 640, "height": 480, "refresh_hz": 60},
+            }
+            guest_fp = {
+                "schema_version": 1,
+                "abi": {"max_glibc": "2.40"},
+                "cpu_clusters": [{"index": 0, "cpus": [0, 1, 2, 3], "capacity": 1024, "int_mops": 400.0, "neon_mops": 300.0, "mem_mbps": 1000.0}],
+                "memory": {"mem_total_mb": 768, "mem_avail_idle_mb": 540, "zram_mb": 1024},
+                "storage_ports": {"ok": True, "seq_read_bps": 35000000, "seq_write_bps": 18000000, "rand_4k_iops": 1500},
+            }
+            fp_path = t / "target.json"
+            g_path = t / "guest.json"
+            fp_path.write_text(json.dumps(target_fp))
+            g_path.write_text(json.dumps(guest_fp))
+
+            old_cache = os.environ.get("PM_CAL_CACHE_DIR")
+            os.environ["PM_CAL_CACHE_DIR"] = str(t / "cache")
+            try:
+                rep = calibrate_slot.calibrate_profile(
+                    profile="r36s-archr",
+                    fingerprint_path=fp_path,
+                    preset="balanced",
+                    verify=True,
+                    dry_run_guest=g_path,
+                )
+                self.assertTrue(rep["ok"])
+                self.assertEqual(rep["uniform_cpu_max"], "4000 8000")
+                self.assertEqual(rep["calibration_fidelity"], 1.0)
+                self.assertFalse(rep["recommend_hardware_ssh"])
+                cal_file = Path(rep["cal_env_path"])
+                self.assertTrue(cal_file.is_file())
+                txt = cal_file.read_text()
+                self.assertIn('UNIFORM_VCPU_CPU_MAX="4000 8000"', txt)
+                self.assertIn('PM_CPU_FIDELITY="1.000"', txt)
+                self.assertIn('SD_BPS_READ="32000000"', txt)
+            finally:
+                if old_cache is None:
+                    os.environ.pop("PM_CAL_CACHE_DIR", None)
+                else:
+                    os.environ["PM_CAL_CACHE_DIR"] = old_cache
+
+    def test_compile_and_run_pm_probe_native(self):
+        import subprocess
+
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "pm-probe"
+            subprocess.run(
+                ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", str(REPO_ROOT / "guest" / "pm-probe.c"), "-o", str(bin_path), "-lm"],
+                check=True,
+            )
+            out_json = Path(tmp) / "fp.json"
+            subprocess.run(
+                [str(bin_path), "--out", str(out_json), "--ports-dir", tmp, "--duration-ms", "50", "--io-mb", "1", "--rand-ops", "32"],
+                check=True,
+                timeout=20,
+            )
+            data = json.loads(out_json.read_text())
+            self.assertEqual(data["schema_version"], 1)
+            self.assertGreaterEqual(len(data["cpu_clusters"]), 1)
+            self.assertGreater(data["cpu_clusters"][0]["composite_score"], 0.0)
+            self.assertGreater(data["memory"]["mem_total_mb"], 0)
+            self.assertTrue(data["storage_ports"]["ok"])
+            self.assertGreater(data["storage_ports"]["seq_read_bps"], 0.0)
 
 
 if __name__ == "__main__":

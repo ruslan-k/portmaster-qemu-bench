@@ -86,7 +86,7 @@ cleanup_slot_cgroup() {
   fi
   "${cg_cmd[@]}" '
     cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/pm-$1-slot-$2.slice"
-    rmdir "$cg"/little-* "$cg/little" "$cg" 2>/dev/null || true
+    rmdir "$cg"/little-* "$cg"/big-* "$cg/little" "$cg" 2>/dev/null || true
   ' _ "$PROFILE" "$SLOT" 2>/dev/null || true
 }
 

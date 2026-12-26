@@ -58,10 +58,19 @@ def _fmt_ver(ver: tuple[int, ...] | None) -> str | None:
 
 
 def resolve_profile_max_glibc(profile: str | None) -> str | None:
-    """Resolve MAX_GLIBC_VER from profiles/<profile>/profile.env or profiles/templates/<profile>.env."""
+    """Resolve MAX_GLIBC_VER from profiles/<profile>/fingerprint.json first, then profile.env / templates."""
     if not profile or not re.match(r"^[a-zA-Z0-9._-]+$", profile):
         return None
     repo_root = Path(__file__).resolve().parent.parent
+    fp_file = repo_root / "profiles" / profile / "fingerprint.json"
+    if fp_file.is_file():
+        try:
+            fp_data = json.loads(fp_file.read_text(encoding="utf-8", errors="replace"))
+            gv = str(fp_data.get("abi", {}).get("max_glibc") or "").strip()
+            if re.match(r"^\d+\.\d+", gv):
+                return gv
+        except Exception:
+            pass
     candidates = [
         repo_root / "profiles" / profile / "profile.env",
         repo_root / "profiles" / "templates" / f"{profile}.env",
