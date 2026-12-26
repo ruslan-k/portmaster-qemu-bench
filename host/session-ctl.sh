@@ -488,7 +488,7 @@ case "$CMD" in
 
     # Optional GPU DPM level throttling (e.g. HOST_GPU_DPM="low" or PM_GPU_DPM="low" to match Mali-G52 fillrate)
     DPM_REQ="${PM_GPU_DPM:-${HOST_GPU_DPM:-}}"
-    if [[ "$MODE" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
+    if [[ "${MODE:-}" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
       set_host_gpu_dpm "$DPM_REQ"
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
@@ -735,7 +735,7 @@ EOF
             ENV_B64="$(cat "$WORKDIR/env.b64" 2>/dev/null || true)"
             # Optional GPU DPM level throttling (e.g. HOST_GPU_DPM="low" or PM_GPU_DPM="low" to match Mali-G52 fillrate)
     DPM_REQ="${PM_GPU_DPM:-${HOST_GPU_DPM:-}}"
-    if [[ "$MODE" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
+    if [[ "${MODE:-}" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
       set_host_gpu_dpm "$DPM_REQ"
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
@@ -807,7 +807,7 @@ EOF
 
     # Optional GPU DPM level throttling (e.g. HOST_GPU_DPM="low" or PM_GPU_DPM="low" to match Mali-G52 fillrate)
     DPM_REQ="${PM_GPU_DPM:-${HOST_GPU_DPM:-}}"
-    if [[ "$MODE" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
+    if [[ "${MODE:-}" == "accurate" && -n "$DPM_REQ" && "$DPM_REQ" != "auto" ]]; then
       set_host_gpu_dpm "$DPM_REQ"
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
