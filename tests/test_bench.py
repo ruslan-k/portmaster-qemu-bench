@@ -486,6 +486,16 @@ class TestCalibrationAndProbe(unittest.TestCase):
         self.assertIn('GUEST_LAUNCHER_SVC="essway"', tpl)
         self.assertIn("PROFILE_RESTORE_CMD=", tpl)
 
+        # Verify committed physical fingerprints have valid schema and non-empty CPU clusters
+        for prof in ("rgvitapro-rocknix", "tsps-spruce"):
+            fp_file = REPO_ROOT / "profiles" / prof / "fingerprint.json"
+            self.assertTrue(fp_file.is_file(), f"Missing {fp_file}")
+            fp = json.loads(fp_file.read_text())
+            self.assertEqual(fp["schema_version"], 1)
+            self.assertGreaterEqual(len(fp["cpu_clusters"]), 1)
+            self.assertGreater(fp["cpu_clusters"][0]["composite_score"], 100.0)
+            self.assertTrue(fp["storage_ports"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

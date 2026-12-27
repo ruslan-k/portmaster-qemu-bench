@@ -242,18 +242,46 @@ static double bench_mem_mbps(double target_sec) {
     return (elapsed > 1e-6) ? ((double)total_bytes / (1024.0 * 1024.0) / elapsed) : 0.0;
 }
 
+static int cpu_is_online(int cpu, const cpu_set_t *avail_mask) {
+    if (avail_mask && cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, avail_mask)) {
+        return 0;
+    }
+    char p_onl[128];
+    snprintf(p_onl, sizeof(p_onl), "/sys/devices/system/cpu/cpu%d/online", cpu);
+    if (access(p_onl, R_OK) == 0 && read_long_file(p_onl, 1) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
 static int discover_clusters(CpuCluster clusters[MAX_CLUSTERS]) {
-    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 1) ncpu = 1;
-    if (ncpu > MAX_CPUS) ncpu = MAX_CPUS;
+    cpu_set_t avail_mask;
+    int have_mask = (sched_getaffinity(0, sizeof(avail_mask), &avail_mask) == 0);
+    int ncpu_limit = MAX_CPUS;
+    if (!have_mask) {
+        int n = (int)sysconf(_SC_NPROCESSORS_CONF);
+        if (n >= 1 && n < ncpu_limit) ncpu_limit = n;
+    }
 
     int nclusters = 0;
-    for (int cpu = 0; cpu < ncpu; cpu++) {
+    for (int cpu = 0; cpu < ncpu_limit; cpu++) {
+        if (have_mask) {
+            if (!CPU_ISSET(cpu, &avail_mask)) continue;
+        } else {
+            char p_dir[128];
+            snprintf(p_dir, sizeof(p_dir), "/sys/devices/system/cpu/cpu%d", cpu);
+            if (access(p_dir, F_OK) != 0) continue;
+        }
+        if (!cpu_is_online(cpu, have_mask ? &avail_mask : NULL)) continue;
         char p_cap[128], p_freq[128];
         snprintf(p_cap, sizeof(p_cap), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-        snprintf(p_freq, sizeof(p_freq), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
-        int cap = (int)read_long_file(p_cap, 1024);
+        snprintf(p_freq, sizeof(p_freq), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu);
         long khz = read_long_file(p_freq, 0);
+        if (khz <= 0) {
+            snprintf(p_freq, sizeof(p_freq), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+            khz = read_long_file(p_freq, 0);
+        }
+        int cap = (int)read_long_file(p_cap, 1024);
 
         int found = -1;
         for (int c = 0; c < nclusters; c++) {
@@ -313,6 +341,8 @@ static void detect_ports_dir(char *out, size_t sz, const char *override_dir) {
     }
     const char *candidates[] = {
         "/storage/roms/ports",
+        "/mnt/SDCARD/Roms/ports",
+        "/mnt/SDCARD/Roms/PORTS",
         "/roms/ports",
         "/roms2/ports",
         "/mnt/mmc/ROMS/Ports",
@@ -492,6 +522,57 @@ static void detect_gamepad(char *name_out, size_t nsz, char *vid_out, size_t vsz
     fclose(f);
 }
 
+static void detect_system_glibc(char *out, size_t sz) {
+    const char *paths[] = {
+        "/lib/libc.so.6",
+        "/usr/lib/libc.so.6",
+        "/lib/aarch64-linux-gnu/libc.so.6",
+        "/usr/lib/aarch64-linux-gnu/libc.so.6",
+        "/lib64/libc.so.6",
+        NULL
+    };
+    int best_maj = -1, best_min = -1;
+    for (int p = 0; paths[p]; p++) {
+        FILE *f = fopen(paths[p], "rb");
+        if (!f) continue;
+        unsigned char buf[65536];
+        size_t n;
+        char tok[32];
+        size_t tlen = 0;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            for (size_t i = 0; i < n; i++) {
+                unsigned char ch = buf[i];
+                if (ch >= 0x20 && ch < 0x7f) {
+                    if (tlen + 1 < sizeof(tok)) tok[tlen++] = (char)ch;
+                } else {
+                    if (tlen >= 9 && strncmp(tok, "GLIBC_", 6) == 0) {
+                        tok[tlen] = '\0';
+                        int maj = 0, min = 0;
+                        if (sscanf(tok + 6, "%d.%d", &maj, &min) == 2 && maj == 2 && min >= 17 && min <= 99) {
+                            if (maj > best_maj || (maj == best_maj && min > best_min)) {
+                                best_maj = maj;
+                                best_min = min;
+                            }
+                        }
+                    }
+                    tlen = 0;
+                }
+            }
+        }
+        fclose(f);
+        if (best_maj > 0) break;
+    }
+    if (best_maj > 0) {
+        snprintf(out, sz, "%d.%d", best_maj, best_min);
+        return;
+    }
+#ifdef __GLIBC__
+    snprintf(out, sz, "%s", gnu_get_libc_version());
+#else
+    snprintf(out, sz, "unknown");
+#endif
+}
+
 static int detect_compat_armhf(void) {
     if (access("/lib/ld-linux-armhf.so.3", F_OK) == 0 ||
         access("/usr/lib/ld-linux-armhf.so.3", F_OK) == 0 ||
@@ -571,10 +652,8 @@ int main(int argc, char **argv) {
         snprintf(dtb_model, sizeof(dtb_model), "unknown");
     }
 
-    const char *glibc_ver = "unknown";
-#ifdef __GLIBC__
-    glibc_ver = gnu_get_libc_version();
-#endif
+    char glibc_ver[32] = "unknown";
+    detect_system_glibc(glibc_ver, sizeof(glibc_ver));
     long pagesize = sysconf(_SC_PAGESIZE);
     int compat_armhf = detect_compat_armhf();
 

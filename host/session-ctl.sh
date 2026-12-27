@@ -228,8 +228,16 @@ if [[ "$GUEST_USER" == "root" ]]; then
   [[ -n "${WAYLAND_SOCK:-}" ]] && export WAYLAND_DISPLAY="$WAYLAND_SOCK"
   command -v pw-metadata >/dev/null 2>&1 && pw-metadata -n settings 0 clock.force-quantum 2048 >/dev/null 2>&1 || true
   export MESA_GLES_VERSION_OVERRIDE=3.1
-  export LIBGL_DRIVERS_PATH=/usr/lib/dri
-  export GBM_BACKENDS_PATH=/usr/lib/gbm
+  if [[ -d /usr/lib/dri ]]; then
+    export LIBGL_DRIVERS_PATH=/usr/lib/dri
+  elif [[ -d /usr/lib/aarch64-linux-gnu/dri ]]; then
+    export LIBGL_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/dri
+  fi
+  if [[ -d /usr/lib/gbm ]]; then
+    export GBM_BACKENDS_PATH=/usr/lib/gbm
+  elif [[ -d /usr/lib/aarch64-linux-gnu/gbm ]]; then
+    export GBM_BACKENDS_PATH=/usr/lib/aarch64-linux-gnu/gbm
+  fi
   rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud
   export MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders
   export GALLIUM_HUD_VISIBLE=false
@@ -520,12 +528,14 @@ case "$CMD" in
       fi
       qemu-img create -q -f qcow2 -b "$BACKING" -F qcow2 "$WORKDIR/game.qcow2"
       "$BENCH_DIR/analyze-media.py" qmp_hotplug_scsi "$WORKDIR/qmp.sock" "$WORKDIR/game.qcow2" sdcard_io >/dev/null
+      ROMS_ROOT="$(dirname "$GUEST_PORTS_DIR")"
+      ROMS_ROOT_Q="$(printf '%q' "$ROMS_ROOT")"
       "${SSH_CMD[@]}" "
         for _ in \$(seq 1 30); do [ -b /dev/sda ] && break; sleep 0.1; done
         modprobe exfat 2>/dev/null || true
-        umount -l /storage/roms 2>/dev/null || true
-        mkdir -p /storage/roms
-        mount -t exfat -o umask=000 /dev/sda /storage/roms
+        umount -l ${ROMS_ROOT_Q} 2>/dev/null || true
+        mkdir -p ${ROMS_ROOT_Q}
+        mount -t exfat -o umask=000 /dev/sda ${ROMS_ROOT_Q}
       "
     else
       cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/') && sync && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true"

@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "probe_version": "pm-probe-1.0",
+  "device_tree_model": "sun55iw3",
+  "abi": {
+    "arch": "aarch64",
+    "kernel_release": "5.15.147",
+    "pagesize": 4096,
+    "max_glibc": "2.38",
+    "compat_armhf": false,
+    "neon_enabled": true,
+    "display_backend": "kmsdrm"
+  },
+  "cpu_clusters": [
+    {
+      "index": 0,
+      "cpus": [4, 5, 6, 7],
+      "count": 4,
+      "capacity": 1024,
+      "max_khz": 1992000,
+      "int_mops": 1135.28,
+      "neon_mops": 2181.16,
+      "mem_mbps": 2226.98,
+      "composite_score": 1667.39
+    }
+  ],
+  "memory": {
+    "mem_total_mb": 962,
+    "mem_avail_idle_mb": 734,
+    "zram_mb": 481
+  },
+  "storage_ports": {
+    "ok": true,
+    "dir": "/mnt/SDCARD/Roms/ports",
+    "seq_read_bps": 42896844,
+    "seq_write_bps": 8377999,
+    "rand_4k_iops": 1738.4
+  },
+  "display": {
+    "width": 1280,
+    "height": 720,
+    "refresh_hz": 60
+  },
+  "gamepad": {
+    "name": "TRIMUI Player1",
+    "vendor": "0x045e",
+    "product": "0x028e"
+  }
+}
