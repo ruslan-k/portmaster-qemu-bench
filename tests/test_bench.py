@@ -370,9 +370,9 @@ class TestCalibrationAndProbe(unittest.TestCase):
         self.assertEqual(calibrate_slot.compute_composite_score(cluster, "vector_heavy"), 410.0)
         self.assertEqual(calibrate_slot.compute_composite_score(cluster, "logic_heavy"), 460.0)
 
-        # Host faster than device -> sub-frame 8000 us quota, fidelity 1.0
+        # Host faster than device -> sub-frame 2000 us quota, fidelity 1.0
         q0, fid = calibrate_slot.initial_quota_us(target_score=300.0, unthrottled_score=600.0)
-        self.assertEqual(q0, 4000)
+        self.assertEqual(q0, 1000)
         self.assertEqual(fid, 1.0)
 
         # Host slower than device -> unthrottled (None -> 'max'), fidelity < 1.0
@@ -381,9 +381,9 @@ class TestCalibrationAndProbe(unittest.TestCase):
         self.assertAlmostEqual(fid_slow, 0.7, places=2)
 
         # Damped secant moves toward target without overshoot
-        q1 = calibrate_slot.next_damped_quota_us(4000, target_score=300.0, measured_score=360.0)
-        self.assertLess(q1, 4000)
-        self.assertGreater(q1, 3000)
+        q1 = calibrate_slot.next_damped_quota_us(1000, target_score=300.0, measured_score=360.0)
+        self.assertLess(q1, 1000)
+        self.assertGreater(q1, 750)
 
     def test_amdahl_harmonic_prevents_l3_false_throttling_and_supports_v2(self):
         # Real TSPS vs unthrottled Ryzen TCG: fast L3 mem_mbps (2.25x) + int_mops (2.04x), slow neon_mops (0.175x)
@@ -471,13 +471,13 @@ class TestCalibrationAndProbe(unittest.TestCase):
                     dry_run_guest=g_path,
                 )
                 self.assertTrue(rep["ok"])
-                self.assertEqual(rep["uniform_cpu_max"], "4000 8000")
+                self.assertEqual(rep["uniform_cpu_max"], "1000 2000")
                 self.assertEqual(rep["calibration_fidelity"], 1.0)
                 self.assertFalse(rep["recommend_hardware_ssh"])
                 cal_file = Path(rep["cal_env_path"])
                 self.assertTrue(cal_file.is_file())
                 txt = cal_file.read_text()
-                self.assertIn('UNIFORM_VCPU_CPU_MAX="4000 8000"', txt)
+                self.assertIn('UNIFORM_VCPU_CPU_MAX="1000 2000"', txt)
                 self.assertIn('PM_CPU_FIDELITY="1.000"', txt)
                 self.assertIn('SD_BPS_READ="32000000"', txt)
             finally:

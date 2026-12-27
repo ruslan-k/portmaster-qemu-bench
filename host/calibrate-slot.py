@@ -30,8 +30,8 @@ import sys
 import time
 from pathlib import Path
 
-SUBFRAME_PERIOD_US = 8000  # 8 ms sub-frame cgroup v2 period (< 1 frame @ 60 Hz)
-MIN_QUOTA_US = 800         # 10% floor so guest Linux watchdog/SSH never starves
+SUBFRAME_PERIOD_US = 2000  # 2 ms sub-frame cgroup v2 period (~8 quanta per 60 Hz frame, zero VSync micro-stutter)
+MIN_QUOTA_US = 200         # 10% floor so guest Linux watchdog/SSH never starves
 
 PRESET_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "game_engine": (0.65, 0.10, 0.25),   # (INT, NEON, MEM) v1 fallback calibrated against real HW games

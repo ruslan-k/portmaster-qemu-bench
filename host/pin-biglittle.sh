@@ -17,7 +17,7 @@ QEMU_PID="${2:?qemu_pid required}"
 LITTLE_COUNT="${3:-4}"
 LITTLE_CORE_IDXS="${4:-2,3}"
 BIG_CORE_IDXS="${5-}"
-LITTLE_VCPU_CPU_MAX="${6:-3840 8000}"
+LITTLE_VCPU_CPU_MAX="${6:-960 2000}"
 CG_NAME="${7:-pm-biglittle-${QEMU_PID}}"
 BIG_VCPU_CPU_MAX="${BIG_VCPU_CPU_MAX:-max}"
 UNIFORM_VCPU_CPU_MAX="${UNIFORM_VCPU_CPU_MAX:-max}"
@@ -29,11 +29,18 @@ for _ in $(seq 1 40); do
 done
 [[ -S "$QMP_SOCK" ]] || { echo "[pin-biglittle] QMP socket missing: $QMP_SOCK" >&2; exit 0; }
 
-# First hardware thread of each physical CPU core (avoids SMT sibling contention)
+# First and second (SMT sibling) hardware threads of each physical CPU core
 mapfile -t FIRST_THREADS < <(
   for c in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
     cut -d',' -f1 "$c" | cut -d'-' -f1
   done 2>/dev/null | sort -nu
+)
+mapfile -t SECOND_THREADS < <(
+  for first in "${FIRST_THREADS[@]}"; do
+    sib=$(cat "/sys/devices/system/cpu/cpu${first}/topology/thread_siblings_list" 2>/dev/null || echo "$first")
+    second=$(echo "$sib" | awk -F'[,-]' '{print ($NF != $1) ? $NF : ""}')
+    echo "${second}"
+  done
 )
 NUM_PHYS="${#FIRST_THREADS[@]}"
 (( NUM_PHYS > 0 )) || exit 0
@@ -93,9 +100,11 @@ fi
 # Pin each vCPU thread according to cluster and collect (vcpu, tid) pairs
 LITTLE_PAIRS=()
 BIG_PAIRS=()
+VCPU_TIDS=" "
 BIG_POS=0
 while IFS=$'\t' read -r vcpu tid; do
   [[ -n "$tid" && "$tid" != "null" ]] || continue
+  VCPU_TIDS+="${tid} "
   if (( LITTLE_COUNT > 0 && vcpu < LITTLE_COUNT )); then
     taskset -pc "$LITTLE_CPUS" "$tid" >/dev/null 2>&1 || true
     LITTLE_PAIRS+=("${vcpu}:${tid}")
@@ -110,6 +119,26 @@ while IFS=$'\t' read -r vcpu tid; do
     BIG_PAIRS+=("${vcpu}:${tid}")
   fi
 done < <(echo "$CPUS_JSON" | jq -r '.return[] | "\(.["cpu-index"])\t\(.["thread-id"])"')
+
+# Move QEMU host helper threads (main-loop, virglrenderer gl0/gdrv0/cs0, audio, virtio I/O)
+# onto the SMT sibling threads of the allocated physical cores so they never preempt 1:1 pinned vCPUs.
+if (( ${#BIG_IDX_ARR[@]} > 0 )) && [[ -n "${BIG_CORE_IDXS:-}" ]]; then
+  HELPER_ARR=()
+  for b_idx in "${BIG_IDX_ARR[@]}"; do
+    if (( b_idx >= 0 && b_idx < NUM_PHYS )) && [[ -n "${SECOND_THREADS[$b_idx]:-}" ]]; then
+      HELPER_ARR+=("${SECOND_THREADS[$b_idx]}")
+    fi
+  done
+  if (( ${#HELPER_ARR[@]} > 0 )); then
+    HELPER_CPUS=$(IFS=','; echo "${HELPER_ARR[*]}")
+    for tdir in "/proc/${QEMU_PID}/task"/*; do
+      tid="${tdir##*/}"
+      [[ "$tid" =~ ^[0-9]+$ ]] || continue
+      [[ "$VCPU_TIDS" == *" ${tid} "* ]] && continue
+      taskset -pc "$HELPER_CPUS" "$tid" >/dev/null 2>&1 || true
+    done
+  fi
+fi
 
 # Effective quota for big/uniform cluster (supports sub-frame 8000 us period or 'max' to unthrottle)
 EFF_BIG_MAX="$BIG_VCPU_CPU_MAX"
