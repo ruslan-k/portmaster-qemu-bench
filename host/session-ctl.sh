@@ -263,7 +263,7 @@ if [[ "$GUEST_USER" == "root" ]]; then
   export GALLIUM_HUD_VISIBLE=false
   export GALLIUM_HUD_DUMP_DIR=/tmp/port-hud
   export GALLIUM_HUD_PERIOD=0.5
-  export GALLIUM_HUD=fps
+  export GALLIUM_HUD="fps,frametime"
   if [[ -s /tmp/port.env_override ]]; then
     # shellcheck disable=SC1091
     source /tmp/port.env_override
@@ -274,7 +274,7 @@ if [[ "$GUEST_USER" == "root" ]]; then
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps; rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -375,16 +375,34 @@ for hf in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do
     break
   fi
 done
+dc_raw=""
+for df in $(ls -1t /tmp/port-hud/draw-calls* 2>/dev/null || true); do
+  if [[ -s "$df" ]]; then
+    dc_raw=$(tail -n 20 "$df" 2>/dev/null || true)
+    break
+  fi
+done
+ft_raw=""
+for ff in $(ls -1t /tmp/port-hud/frametime* 2>/dev/null || true); do
+  if [[ -s "$ff" ]]; then
+    ft_raw=$(tail -n 200 "$ff" 2>/dev/null || true)
+    break
+  fi
+done
 hud_b64=$(printf '%s' "$hud_raw" | base64 -w0)
+dc_b64=$(printf '%s' "$dc_raw" | base64 -w0)
+ft_b64=$(printf '%s' "$ft_raw" | base64 -w0)
 delta=$(printf '%s' "$delta_raw" | base64 -w0)
-printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","delta_b64":"%s","hud_b64":"%s"}' \
-  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$delta" "$hud_b64"
+printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","delta_b64":"%s","hud_b64":"%s","dc_b64":"%s","ft_b64":"%s"}' \
+  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$delta" "$hud_b64" "$dc_b64" "$ft_b64"
 EOF
 )
 
-  local delta_txt audio_json fps_json cal_json est_hw_json
+  local delta_txt audio_json fps_json cal_json est_hw_json dc_b64 ft_b64
   delta_txt=$(echo "$guest_raw" | jq -r '.delta_b64' | base64 -d 2>/dev/null || true)
-  fps_json=$(echo "$guest_raw" | jq -r '.hud_b64 // ""' | base64 -d 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 20 2>/dev/null || echo 'null')
+  dc_b64=$(echo "$guest_raw" | jq -r '.dc_b64 // ""')
+  ft_b64=$(echo "$guest_raw" | jq -r '.ft_b64 // ""')
+  fps_json=$(echo "$guest_raw" | jq -r '.hud_b64 // ""' | base64 -d 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 20 "$dc_b64" "$ft_b64" 2>/dev/null || echo 'null')
   [[ -n "$fps_json" ]] || fps_json="null"
   cal_json=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
   est_hw_json=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$fps_json" "$cal_json" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" 2>/dev/null || echo 'null')
@@ -404,7 +422,7 @@ EOF
     --argjson audio "$audio_json" \
     --argjson fps "$fps_json" \
     --argjson est_hw "$est_hw_json" \
-    'del(.delta_b64, .hud_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
+    'del(.delta_b64, .hud_b64, .dc_b64, .ft_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
 }
 
 case "$CMD" in
@@ -940,7 +958,9 @@ EOF
       qmp_shot "$WORKDIR" "$WORKDIR/frame_a.png"
       sleep 0.3
       qmp_shot "$WORKDIR" "$WORKDIR/frame_b.png"
-      FPS_HUD_JSON=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 30 2>/dev/null || echo 'null')
+      DC_VID_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/draw-calls* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
+      FT_VID_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/frametime* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 300 "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
+      FPS_HUD_JSON=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 30 "$DC_VID_B64" "$FT_VID_B64" 2>/dev/null || echo 'null')
       [[ -n "$FPS_HUD_JSON" ]] || FPS_HUD_JSON="null"
       CAL_JSON=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
       EST_HW_JSON=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_HUD_JSON" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" 2>/dev/null || echo 'null')
@@ -1029,7 +1049,9 @@ EOF
     vm_resume
 
     AUDIO_FINAL=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 4.0 2>/dev/null || echo '{}')
-    FPS_FINAL=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 0 2>/dev/null || echo 'null')
+    DC_FINAL_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/draw-calls* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
+    FT_FINAL_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/frametime* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 2000 "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
+    FPS_FINAL=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 0 "$DC_FINAL_B64" "$FT_FINAL_B64" 2>/dev/null || echo 'null')
     [[ -n "$FPS_FINAL" ]] || FPS_FINAL="null"
 
     vpad_send_quick "reset"

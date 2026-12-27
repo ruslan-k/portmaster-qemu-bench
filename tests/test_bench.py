@@ -334,14 +334,25 @@ class TestAnalyzeMedia(unittest.TestCase):
 
     def test_parse_gallium_hud_fps(self):
         raw = "0.0\n59.8\n60.1\n58.4\n45.2\n60.0\n59.9\n"
-        res = analyze_media.parse_gallium_hud_fps(raw)
+        raw_dc = "0\n620\n640\n680\n710\n650\n660\n"
+        raw_ft = "16.7\n16.6\n17.1\n22.1\n16.7\n16.8\n"
+        res = analyze_media.parse_gallium_hud_fps(raw, raw_draw_calls=raw_dc, raw_frametime_ms=raw_ft)
         self.assertIsNotNone(res)
         self.assertEqual(res["samples"], 6)
         self.assertEqual(res["min"], 45.2)
         self.assertEqual(res["p1_low"], 45.2)
         self.assertEqual(res["last"], 59.9)
         self.assertGreater(res["avg"], 55.0)
+        self.assertEqual(res["draw_calls_max"], 710.0)
+        self.assertGreater(res["draw_calls_avg"], 650.0)
+        self.assertAlmostEqual(res["frametime_p99_ms"], 22.1, places=1)
+        self.assertLess(res["frametime_avg_ms"], 18.5)
         self.assertIsNone(analyze_media.parse_gallium_hud_fps("0.0\n\n"))
+
+        # High draw-calls on Mali-G31 triggers gpu_fillrate_caution even at 60 FPS ("fake 60 FPS" guard)
+        est = analyze_media.estimate_hw_fps(res, {"fidelity_ratio": 1.0}, display_refresh=60, mali_core="Mali-G31")
+        self.assertTrue(est["gpu_fillrate_caution"])
+        self.assertIn("draw-call", est["note"])
 
 
 class TestProfilesConsistency(unittest.TestCase):

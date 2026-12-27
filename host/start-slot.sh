@@ -56,8 +56,13 @@ else
   ACCEL_ARGS=(-accel "tcg,thread=multi,tb-size=${TB_MB}" -cpu "$QEMU_CPU")
 fi
 
-# Auto-enable 2 MiB HugePages (memfd) when requested by heavy profiles and enough free hugepages exist
+# Auto-enable 2 MiB HugePages (memfd, share=on for virtio-gpu blob zero-copy) when available,
+# or shared memfd fallback when blob/venus zero-copy is requested without free HugePages.
+NEED_SHARED_MEM=0
+[[ "${QEMU_VIRGL_BLOB:-0}" == "1" || "${QEMU_VIRGL_VENUS:-0}" == "1" ]] && NEED_SHARED_MEM=1
+
 MACHINE_ARGS=(-M virt -m "${QEMU_RAM_MB}M")
+USE_SHARED_MEM=0
 if [[ "${QEMU_USE_HUGEPAGES:-0}" == "1" ]]; then
   NEED_HP=$(( (QEMU_RAM_MB + 1) / 2 ))
   FREE_HP=$(awk '/^HugePages_Free:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
@@ -65,15 +70,43 @@ if [[ "${QEMU_USE_HUGEPAGES:-0}" == "1" ]]; then
     MACHINE_ARGS=(
       -M virt,memory-backend=ram0
       -m "${QEMU_RAM_MB}M"
-      -object "memory-backend-memfd,id=ram0,size=${QEMU_RAM_MB}M,hugetlb=on,hugetlbsize=2M,prealloc=on"
+      -object "memory-backend-memfd,id=ram0,size=${QEMU_RAM_MB}M,hugetlb=on,hugetlbsize=2M,prealloc=on,share=on"
     )
+    USE_SHARED_MEM=1
+  fi
+fi
+if (( USE_SHARED_MEM == 0 && NEED_SHARED_MEM == 1 )); then
+  MACHINE_ARGS=(
+    -M virt,memory-backend=ram0
+    -m "${QEMU_RAM_MB}M"
+    -object "memory-backend-memfd,id=ram0,size=${QEMU_RAM_MB}M,share=on"
+  )
+  USE_SHARED_MEM=1
+fi
+
+# Optional VirGL Blob zero-copy & Vulkan (Venus) pass-through
+GPU_DEV="virtio-gpu-gl-pci,xres=${DISPLAY_WIDTH},yres=${DISPLAY_HEIGHT}"
+if (( USE_SHARED_MEM == 1 )) && [[ "${QEMU_VIRGL_BLOB:-0}" == "1" || "${QEMU_VIRGL_VENUS:-0}" == "1" ]]; then
+  GPU_DEV="${GPU_DEV},hostmem=${QEMU_VIRGL_HOSTMEM:-256M},blob=true"
+  if [[ "${QEMU_VIRGL_VENUS:-0}" == "1" ]]; then
+    GPU_DEV="${GPU_DEV},venus=true"
   fi
 fi
 
-# Optional VirGL Vulkan (Venus) pass-through for profiles targeting PanVK / Turnip / Godot 4 Vulkan
-GPU_DEV="virtio-gpu-gl-pci,xres=${DISPLAY_WIDTH},yres=${DISPLAY_HEIGHT}"
-if [[ "${QEMU_VIRGL_VENUS:-0}" == "1" ]]; then
-  GPU_DEV="${GPU_DEV},hostmem=${QEMU_VIRGL_HOSTMEM:-2G},blob=true,venus=true"
+# Select custom host-optimized QEMU binary if present, and auto-enable io_uring if linked
+QEMU_BIN="${PM_QEMU_BIN:-}"
+QEMU_DATADIR_ARGS=()
+if [[ -z "$QEMU_BIN" && -x "$BENCH_DIR/bin/qemu-system-aarch64" ]]; then
+  QEMU_BIN="$BENCH_DIR/bin/qemu-system-aarch64"
+fi
+if [[ -n "$QEMU_BIN" && "$QEMU_BIN" != "qemu-system-aarch64" && -d /usr/share/qemu ]]; then
+  QEMU_DATADIR_ARGS=(-L /usr/share/qemu)
+fi
+QEMU_BIN="${QEMU_BIN:-qemu-system-aarch64}"
+QEMU_AIO_OPT=""
+QEMU_REAL="$(command -v "$QEMU_BIN" 2>/dev/null || echo "$QEMU_BIN")"
+if ldd "$QEMU_REAL" 2>/dev/null | grep -q 'liburing'; then
+  QEMU_AIO_OPT=",aio=io_uring"
 fi
 
 DTB_PATH="$BASEDIR/virt-device.dtb"
@@ -88,12 +121,13 @@ QEMU_ARGS=(
   -kernel "$BASEDIR/Image"
   -initrd "$BASEDIR/initramfs.img"
   -append "$KERNEL_APPEND"
+  -object iothread,id=iothread0
   -object "throttle-group,id=sdcard_io,x-bps-read=${SD_BPS_READ},x-bps-write=${SD_BPS_WRITE},x-iops-total=${SD_IOPS}"
-  -drive "file=$WORKDIR/sys.qcow2,format=qcow2,if=none,id=sysdisk,cache=unsafe"
-  -device virtio-blk-pci,drive=sysdisk
-  -drive "file=$WORKDIR/ports.qcow2,format=qcow2,if=none,id=romsdisk,cache=unsafe,throttling.group=sdcard_io"
-  -device virtio-blk-pci,drive=romsdisk
-  -device virtio-scsi-pci,id=scsi0
+  -drive "file=$WORKDIR/sys.qcow2,format=qcow2,if=none,id=sysdisk,cache=unsafe${QEMU_AIO_OPT}"
+  -device virtio-blk-pci,drive=sysdisk,iothread=iothread0
+  -drive "file=$WORKDIR/ports.qcow2,format=qcow2,if=none,id=romsdisk,cache=unsafe,throttling.group=sdcard_io${QEMU_AIO_OPT}"
+  -device virtio-blk-pci,drive=romsdisk,iothread=iothread0
+  -device virtio-scsi-pci,id=scsi0,iothread=iothread0
   -device virtio-serial-pci,id=vser0
   -chardev "socket,id=vpad0,path=$WORKDIR/vpad.sock,server=on,wait=off"
   -device virtserialport,bus=vser0.0,chardev=vpad0,name=org.portmaster.vpad
@@ -109,16 +143,6 @@ QEMU_ARGS=(
   -daemonize
   -pidfile "$WORKDIR/qemu.pid"
 )
-
-QEMU_BIN="${PM_QEMU_BIN:-}"
-QEMU_DATADIR_ARGS=()
-if [[ -z "$QEMU_BIN" && -x "$BENCH_DIR/bin/qemu-system-aarch64" ]]; then
-  QEMU_BIN="$BENCH_DIR/bin/qemu-system-aarch64"
-fi
-if [[ -n "$QEMU_BIN" && "$QEMU_BIN" != "qemu-system-aarch64" && -d /usr/share/qemu ]]; then
-  QEMU_DATADIR_ARGS=(-L /usr/share/qemu)
-fi
-QEMU_BIN="${QEMU_BIN:-qemu-system-aarch64}"
 
 taskset -c "$CPUS" "$QEMU_BIN" "${QEMU_DATADIR_ARGS[@]}" "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"
 
