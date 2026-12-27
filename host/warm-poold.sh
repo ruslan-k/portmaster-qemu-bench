@@ -71,8 +71,10 @@ while true; do
         " || true
         rm -f "$WORKDIR"/shaders/*
         if (( WAYLAND_OK == 1 )); then
+          # Freeze idle warm slot via QMP stop (0% CPU, zero L2/L3 cache pollution for active slots!)
+          "$BENCH_DIR/analyze-media.py" qmp_stop "$WORKDIR/qmp.sock" >/dev/null 2>&1 || true
           touch "$WORKDIR/READY"
-          echo "[warm-poold:${PROFILE}] Slot $s READY!" >&2
+          echo "[warm-poold:${PROFILE}] Slot $s READY (QMP paused, 0% idle CPU)!" >&2
         else
           echo "[warm-poold:${PROFILE}] Slot $s Wayland compositor timed out" >&2
           [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true

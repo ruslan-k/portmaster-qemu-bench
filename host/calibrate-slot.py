@@ -199,11 +199,17 @@ def host_fingerprint_id() -> str:
     except OSError:
         pass
     qemu_ver = "unknown"
-    qbin = shutil.which("qemu-system-aarch64")
+    custom_qbin = os.environ.get("PM_QEMU_BIN") or str(_find_bench_dir() / "bin" / "qemu-system-aarch64")
+    if custom_qbin and os.access(custom_qbin, os.X_OK):
+        qbin = custom_qbin
+    else:
+        qbin = shutil.which("qemu-system-aarch64")
     if qbin:
         try:
             out = subprocess.run([qbin, "--version"], capture_output=True, text=True, timeout=5).stdout
             qemu_ver = out.splitlines()[0].strip() if out else "unknown"
+            if custom_qbin and qbin == custom_qbin:
+                qemu_ver = f"{qemu_ver}|custom:{Path(qbin).stat().st_size}"
         except Exception:
             pass
     kern = platform.release()

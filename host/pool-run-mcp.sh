@@ -52,6 +52,9 @@ WORKDIR="/dev/shm/pm-${PROFILE}-slot-${SLOT}"
 rm -f "$WORKDIR/READY"
 SSH_PORT=$((SSH_PORT_BASE + SLOT))
 SSH_CMD=(ssh "${SSH_BASE[@]}" -p "${SSH_PORT}" root@127.0.0.1)
+if (( WARM_HIT == 1 )); then
+  "$BENCH_DIR/analyze-media.py" qmp_cont "$WORKDIR/qmp.sock" >/dev/null 2>&1 || true
+fi
 
 set_host_gpu_dpm() {
   local level="${1:-}"

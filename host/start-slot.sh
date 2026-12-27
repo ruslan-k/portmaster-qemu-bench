@@ -101,16 +101,26 @@ QEMU_ARGS=(
   -display "egl-headless,rendernode=${RENDER_NODE}"
   -vnc "unix:$WORKDIR/vnc.sock"
   -qmp "unix:$WORKDIR/qmp.sock,server=on,wait=off"
-  -audiodev "wav,id=snd0,path=$WORKDIR/audio.wav"
+  -audiodev "wav,id=snd0,path=$WORKDIR/audio.wav,timer-period=4000"
   -device ich9-intel-hda -device hda-duplex,audiodev=snd0
   -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
-  -device virtio-net-pci,netdev=net0
+  -device virtio-net-pci,netdev=net0,romfile=
   -serial "file:$WORKDIR/console.log"
   -daemonize
   -pidfile "$WORKDIR/qemu.pid"
 )
 
-taskset -c "$CPUS" qemu-system-aarch64 "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"
+QEMU_BIN="${PM_QEMU_BIN:-}"
+QEMU_DATADIR_ARGS=()
+if [[ -z "$QEMU_BIN" && -x "$BENCH_DIR/bin/qemu-system-aarch64" ]]; then
+  QEMU_BIN="$BENCH_DIR/bin/qemu-system-aarch64"
+fi
+if [[ -n "$QEMU_BIN" && "$QEMU_BIN" != "qemu-system-aarch64" && -d /usr/share/qemu ]]; then
+  QEMU_DATADIR_ARGS=(-L /usr/share/qemu)
+fi
+QEMU_BIN="${QEMU_BIN:-qemu-system-aarch64}"
+
+taskset -c "$CPUS" "$QEMU_BIN" "${QEMU_DATADIR_ARGS[@]}" "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"
 
 # Apply asymmetric big.LITTLE OR uniform 1:1 non-SMT vCPU pinning & sub-frame 8ms rootless cgroup throttling
 PIN_BIG_CORES="${BIGLITTLE_BIG_CORES:-}"

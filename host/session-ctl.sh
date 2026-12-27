@@ -503,6 +503,10 @@ case "$CMD" in
     SSH_PORT=$((SSH_PORT_BASE + SLOT))
     SSH_CMD=(ssh "${SSH_BASE[@]}" -p "${SSH_PORT}" root@127.0.0.1)
 
+    if (( WARM_HIT == 1 )); then
+      vm_resume
+    fi
+
     if (( WARM_HIT == 0 )); then
       "$BENCH_DIR/start-slot.sh" "$SLOT" "$MODE" "$PROFILE" 9>&-
       for _ in $(seq 1 65); do "${SSH_CMD[@]}" "true" 2>/dev/null && break; sleep 1; done
@@ -556,8 +560,10 @@ case "$CMD" in
       ROMS_ROOT_Q="$(printf '%q' "$ROMS_ROOT")"
       "${SSH_CMD[@]}" "
         for _ in \$(seq 1 30); do [ -b /dev/sda ] && break; sleep 0.1; done
+        udevadm settle --timeout=3 2>/dev/null || sleep 0.3
         modprobe exfat 2>/dev/null || true
-        umount -l ${ROMS_ROOT_Q} 2>/dev/null || true
+        systemctl stop storage-roms.mount 2>/dev/null || true
+        for _ in 1 2 3; do umount -l ${ROMS_ROOT_Q} 2>/dev/null || break; done
         mkdir -p ${ROMS_ROOT_Q}
         mount -t exfat -o umask=000 /dev/sda ${ROMS_ROOT_Q}
       "

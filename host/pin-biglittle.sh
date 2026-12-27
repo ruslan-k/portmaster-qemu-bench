@@ -121,14 +121,29 @@ while IFS=$'\t' read -r vcpu tid; do
 done < <(echo "$CPUS_JSON" | jq -r '.return[] | "\(.["cpu-index"])\t\(.["thread-id"])"')
 
 # Move QEMU host helper threads (main-loop, virglrenderer gl0/gdrv0/cs0, audio, virtio I/O)
-# onto the SMT sibling threads of the allocated physical cores so they never preempt 1:1 pinned vCPUs.
+# onto OTHER free physical cores so SMT siblings of the 1:1 pinned vCPU cores stay 100% idle
+# (exclusive decoder, ROB, FPU & L1/L2 cache per vCPU). Falls back to SMT siblings on 4-core hosts.
 if (( ${#BIG_IDX_ARR[@]} > 0 )) && [[ -n "${BIG_CORE_IDXS:-}" ]]; then
+  USED_PHYS=" "
+  for b_idx in "${BIG_IDX_ARR[@]}"; do USED_PHYS+="${b_idx} "; done
+  if (( LITTLE_COUNT > 0 )) && [[ -n "${LITTLE_CORE_IDXS:-}" ]]; then
+    IFS=',' read -ra _L_ARR <<< "$LITTLE_CORE_IDXS"
+    for l_idx in "${_L_ARR[@]}"; do USED_PHYS+="${l_idx} "; done
+  fi
   HELPER_ARR=()
-  for b_idx in "${BIG_IDX_ARR[@]}"; do
-    if (( b_idx >= 0 && b_idx < NUM_PHYS )) && [[ -n "${SECOND_THREADS[$b_idx]:-}" ]]; then
-      HELPER_ARR+=("${SECOND_THREADS[$b_idx]}")
+  for (( idx=0; idx<NUM_PHYS; idx++ )); do
+    if [[ "$USED_PHYS" != *" ${idx} "* ]]; then
+      HELPER_ARR+=("${FIRST_THREADS[$idx]}")
+      [[ -n "${SECOND_THREADS[$idx]:-}" ]] && HELPER_ARR+=("${SECOND_THREADS[$idx]}")
     fi
   done
+  if (( ${#HELPER_ARR[@]} == 0 )); then
+    for b_idx in "${BIG_IDX_ARR[@]}"; do
+      if (( b_idx >= 0 && b_idx < NUM_PHYS )) && [[ -n "${SECOND_THREADS[$b_idx]:-}" ]]; then
+        HELPER_ARR+=("${SECOND_THREADS[$b_idx]}")
+      fi
+    done
+  fi
   if (( ${#HELPER_ARR[@]} > 0 )); then
     HELPER_CPUS=$(IFS=','; echo "${HELPER_ARR[*]}")
     for tdir in "/proc/${QEMU_PID}/task"/*; do
