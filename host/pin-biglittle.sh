@@ -16,7 +16,7 @@ QMP_SOCK="${1:?qmp_sock required}"
 QEMU_PID="${2:?qemu_pid required}"
 LITTLE_COUNT="${3:-4}"
 LITTLE_CORE_IDXS="${4:-2,3}"
-BIG_CORE_IDXS="${5:-4,5,6,7}"
+BIG_CORE_IDXS="${5-}"
 LITTLE_VCPU_CPU_MAX="${6:-3840 8000}"
 CG_NAME="${7:-pm-biglittle-${QEMU_PID}}"
 BIG_VCPU_CPU_MAX="${BIG_VCPU_CPU_MAX:-max}"
@@ -100,7 +100,7 @@ while IFS=$'\t' read -r vcpu tid; do
     taskset -pc "$LITTLE_CPUS" "$tid" >/dev/null 2>&1 || true
     LITTLE_PAIRS+=("${vcpu}:${tid}")
   else
-    if (( LITTLE_COUNT > 0 )); then
+    if (( ${#BIG_IDX_ARR[@]} > 0 )) && [[ -n "${BIG_CORE_IDXS:-}" ]]; then
       b_idx="${BIG_IDX_ARR[$((BIG_POS % ${#BIG_IDX_ARR[@]}))]}"
       (( b_idx >= NUM_PHYS )) && b_idx=$((NUM_PHYS - 1))
       phys_cpu="${FIRST_THREADS[$b_idx]}"
@@ -119,23 +119,33 @@ fi
 
 # Apply per-vCPU rootless threaded cgroup v2 quotas (automatically bridging via distrobox-host-exec if inside container)
 NEED_CG=0
-(( ${#LITTLE_PAIRS[@]} > 0 )) && [[ -n "$LITTLE_VCPU_CPU_MAX" ]] && NEED_CG=1
+(( ${#LITTLE_PAIRS[@]} > 0 )) && [[ -n "$LITTLE_VCPU_CPU_MAX" && "$LITTLE_VCPU_CPU_MAX" != "max" ]] && NEED_CG=1
 (( ${#BIG_PAIRS[@]} > 0 )) && [[ -n "$EFF_BIG_MAX" && "$EFF_BIG_MAX" != "max" ]] && NEED_CG=1
-# Also enter when resetting an existing cgroup back to 'max' during closed-loop calibration
-if (( NEED_CG == 1 )) || [[ -d "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/${CG_NAME}.slice" ]]; then
-  CG_HELPER=(bash -c)
-  USER_CG="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
-  if [[ ! -w "$USER_CG" ]] && command -v distrobox-host-exec >/dev/null 2>&1; then
-    CG_HELPER=(distrobox-host-exec bash -c)
-  fi
+# Always check host cgroup (including via distrobox-host-exec) so stale sub-cgroups from earlier calibrations reset to 'max'
+USER_CG="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
+CG_HELPER=(bash -c)
+IN_CONTAINER=0
+if [[ ! -w "$USER_CG" ]] && command -v distrobox-host-exec >/dev/null 2>&1; then
+  CG_HELPER=(distrobox-host-exec bash -c)
+  IN_CONTAINER=1
+fi
+if (( NEED_CG == 1 || IN_CONTAINER == 1 )) || [[ -d "$USER_CG/${CG_NAME}.slice" ]]; then
   L_STR="${LITTLE_PAIRS[*]:-}"
   B_STR="${BIG_PAIRS[*]:-}"
   "${CG_HELPER[@]}" '
     set -euo pipefail
-    QPID="$1"; CG_NAME="$2"; L_MAX="$3"; L_PAIRS="$4"; B_MAX="$5"; B_PAIRS="$6"
+    QPID="$1"; CG_NAME="$2"; L_MAX="$3"; L_PAIRS="$4"; B_MAX="$5"; B_PAIRS="$6"; NEED_CG="$7"
     USER_CG="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
     [[ -d "$USER_CG" && -w "$USER_CG" ]] || exit 0
     CG_PARENT="$USER_CG/${CG_NAME}.slice"
+    if [[ "$NEED_CG" != "1" ]]; then
+      if [[ -d "$CG_PARENT" ]]; then
+        for d in "$CG_PARENT"/little-* "$CG_PARENT"/big-*; do
+          [[ -f "$d/cpu.max" ]] && echo "max" > "$d/cpu.max" 2>/dev/null || true
+        done
+      fi
+      exit 0
+    fi
     mkdir -p "$CG_PARENT"
     echo "$QPID" > "$CG_PARENT/cgroup.procs" 2>/dev/null || true
     echo "+cpu" > "$CG_PARENT/cgroup.subtree_control" 2>/dev/null || true
@@ -157,5 +167,5 @@ if (( NEED_CG == 1 )) || [[ -d "/sys/fs/cgroup/user.slice/user-$(id -u).slice/us
         echo "$tid" > "$child/cgroup.threads" 2>/dev/null || true
       done
     fi
-  ' _ "$QEMU_PID" "$CG_NAME" "${LITTLE_VCPU_CPU_MAX:-max}" "$L_STR" "${EFF_BIG_MAX:-max}" "$B_STR" 2>/dev/null || true
+  ' _ "$QEMU_PID" "$CG_NAME" "${LITTLE_VCPU_CPU_MAX:-max}" "$L_STR" "${EFF_BIG_MAX:-max}" "$B_STR" "$NEED_CG" 2>/dev/null || true
 fi

@@ -1,6 +1,7 @@
-// pm-probe.c — Zero-dependency static Hardware-Twin fingerprinter for PortMaster handhelds & QEMU guests.
-// Measures per-cluster CPU (INT ALU + ARM NEON SIMD + L2/DRAM bandwidth), idle RAM/ZRAM,
-// exFAT/ports microSD sequential & 4K random IOPS, ABI (GLIBC/pagesize/armhf), display & gamepad identity.
+// pm-probe.c — Zero-dependency static Hardware-Twin fingerprinter for PortMaster handhelds & QEMU guests (v2.0).
+// Measures per-cluster CPU (INT ALU + ARM NEON SIMD + L2/DRAM bandwidth + game-engine kernels:
+// 32 MiB SoftMMU pointer-chasing, indirect virtual-dispatch interpreter, and scalar IEEE-754 2D physics),
+// idle RAM/ZRAM, exFAT/ports microSD sequential & 4K random IOPS, ABI (GLIBC/pagesize/armhf), display & gamepad identity.
 //
 // Build (ARM64 static): aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-probe.c -o pm-probe.aarch64 -lm
 // Build (native test):  gcc -O2 -Wall -Wextra -Werror guest/pm-probe.c -o /tmp/pm-probe -lm
@@ -42,7 +43,11 @@ typedef struct {
     double int_mops;
     double neon_mops;
     double mem_mbps;
+    double ptr_chase_mops;
+    double indirect_mops;
+    double fp_phys_mops;
     double composite_score;
+    double game_score;
 } CpuCluster;
 
 static double now_sec(void) {
@@ -240,6 +245,206 @@ static double bench_mem_mbps(double target_sec) {
     g_mem_sink ^= acc;
     free(buf);
     return (elapsed > 1e-6) ? ((double)total_bytes / (1024.0 * 1024.0) / elapsed) : 0.0;
+}
+
+// 4. Random 32 MiB pointer-chasing across 64B cache lines (beats desktop 16 MiB L3 & exercises QEMU SoftMMU TLB,
+// approximating scattered Unity/Mono/V8/Box2D object-heap traversal)
+static volatile uint32_t g_ptr_sink = 0;
+
+static double bench_ptr_chase_mops(double target_sec) {
+    const uint32_t stride_u32 = 16u; // 64 bytes per node (1 cache line)
+    const uint32_t num_nodes = 524288u; // 524288 * 64B = 32 MiB
+    uint32_t *arena = (uint32_t *)malloc((size_t)num_nodes * stride_u32 * sizeof(uint32_t));
+    if (!arena) return 0.0;
+
+    // Build a single randomized Hamiltonian cycle (Sattolo's algorithm) so every hop is data-dependent
+    uint32_t *perm = (uint32_t *)malloc((size_t)num_nodes * sizeof(uint32_t));
+    if (!perm) {
+        free(arena);
+        return 0.0;
+    }
+    for (uint32_t i = 0; i < num_nodes; i++) perm[i] = i;
+    uint64_t rng = 0xd1b54a32d192ed03ULL;
+    for (uint32_t i = num_nodes - 1u; i > 0u; i--) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        uint32_t j = (uint32_t)(rng % i); // strictly < i for Sattolo single cycle
+        uint32_t tmp = perm[i];
+        perm[i] = perm[j];
+        perm[j] = tmp;
+    }
+    for (uint32_t i = 0; i < num_nodes; i++) {
+        uint32_t cur = perm[i];
+        uint32_t nxt = perm[(i + 1u) % num_nodes];
+        arena[(size_t)cur * stride_u32] = nxt * stride_u32;
+    }
+    free(perm);
+
+    uint32_t idx = 0u;
+    uint64_t hops = 0;
+    const uint64_t chunk = 65536ULL;
+    double t0 = now_sec();
+    double elapsed = 0.0;
+
+    do {
+        for (uint64_t i = 0; i < chunk; i += 4ULL) {
+            idx = arena[idx];
+            idx = arena[idx];
+            idx = arena[idx];
+            idx = arena[idx];
+        }
+        hops += chunk;
+        elapsed = now_sec() - t0;
+    } while (elapsed < target_sec);
+
+    g_ptr_sink ^= idx;
+    free(arena);
+    return (elapsed > 1e-6) ? ((double)hops / 1e6 / elapsed) : 0.0;
+}
+
+// 5. Indirect virtual-dispatch / bytecode interpreter loop (16 noinline handlers exercising branch predictor
+// and QEMU TCG TB jump-cache lookups, approximating Mono JIT / V8 / GML / C++ vtable calls)
+typedef uint64_t (*DispatchFn)(uint64_t a, uint64_t b);
+
+#define DEF_OP(N, EXPR) \
+    __attribute__((noinline)) static uint64_t disp_op_##N(uint64_t a, uint64_t b) { return (EXPR); }
+
+DEF_OP(0,  a + b + 1u)
+DEF_OP(1,  a ^ (b << 3))
+DEF_OP(2,  (a - b) ^ 0x55aa55aaULL)
+DEF_OP(3,  ((a << 5) | (a >> 59)) + b)
+DEF_OP(4,  (a * 33u) ^ b)
+DEF_OP(5,  a + ((b >> 2) ^ 0x9e3779b9ULL))
+DEF_OP(6,  (a ^ b) + (b & 255u))
+DEF_OP(7,  ((a >> 7) | (a << 57)) ^ b)
+DEF_OP(8,  a + (b * 17u) + 7u)
+DEF_OP(9,  (a ^ (b >> 5)) + 0x12345u)
+DEF_OP(10, a - ((b << 1) ^ 0x7f4a7c15ULL))
+DEF_OP(11, ((a << 11) | (a >> 53)) + (b ^ 13u))
+DEF_OP(12, (a & 0xffffffffULL) + (b >> 1) + 0x3c6ef372ULL)
+DEF_OP(13, (a ^ (a >> 16)) + b)
+DEF_OP(14, (a * 65599u) ^ (b + 3u))
+DEF_OP(15, ((a >> 3) + (b << 2)) ^ 0xa5a5a5a5ULL)
+
+static volatile uint64_t g_indirect_sink = 0;
+
+static double bench_indirect_mops(double target_sec) {
+    static DispatchFn const table[16] = {
+        disp_op_0, disp_op_1, disp_op_2, disp_op_3,
+        disp_op_4, disp_op_5, disp_op_6, disp_op_7,
+        disp_op_8, disp_op_9, disp_op_10, disp_op_11,
+        disp_op_12, disp_op_13, disp_op_14, disp_op_15
+    };
+    uint8_t bc[4096];
+    uint64_t rng = 0x243f6a8885a308d3ULL;
+    for (int i = 0; i < 4096; i++) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        bc[i] = (uint8_t)(rng & 15u);
+    }
+
+    uint64_t acc = 0x0123456789abcdefULL;
+    uint64_t b = 0xfedcba9876543210ULL;
+    uint64_t calls = 0;
+    double t0 = now_sec();
+    double elapsed = 0.0;
+
+    do {
+        for (int rep = 0; rep < 32; rep++) {
+            for (int i = 0; i < 4096; i++) {
+                uint8_t op = bc[i] ^ (uint8_t)(acc & 3u);
+                acc = table[op & 15u](acc, b);
+                b = (b + 0x9e3779b97f4a7c15ULL) ^ (acc >> 11);
+            }
+        }
+        calls += 32ULL * 4096ULL;
+        elapsed = now_sec() - t0;
+    } while (elapsed < target_sec);
+
+    g_indirect_sink ^= acc ^ b;
+    return (elapsed > 1e-6) ? ((double)calls / 1e6 / elapsed) : 0.0;
+}
+
+// 6. Scalar IEEE-754 float 2D rigid-body physics kernel (sqrtf, pairwise separation, impulse clamping, AABB branches —
+// explicitly non-vectorized to mirror Box2D / Unity C++ scalar physics)
+typedef struct {
+    float x, y, vx, vy, r;
+} PhysBody;
+
+static volatile float g_phys_sink = 0.0f;
+
+__attribute__((noinline))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-vectorize")))
+#endif
+static double bench_fp_phys_mops(double target_sec) {
+    PhysBody b[128];
+    for (int i = 0; i < 128; i++) {
+        b[i].x = (float)((i * 37) % 100) * 0.5f;
+        b[i].y = (float)((i * 53) % 100) * 0.5f;
+        b[i].vx = ((i & 1) ? 1.0f : -1.0f) * (0.25f + (float)(i & 7) * 0.1f);
+        b[i].vy = ((i & 2) ? 1.0f : -1.0f) * (0.20f + (float)(i & 5) * 0.1f);
+        b[i].r = 1.5f + (float)(i & 3) * 0.25f;
+    }
+
+    const float dt = 0.0166667f;
+    uint64_t ops = 0;
+    double t0 = now_sec();
+    double elapsed = 0.0;
+
+    do {
+        for (int step = 0; step < 8; step++) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+            for (int i = 0; i < 128; i++) {
+                b[i].vy -= 9.81f * dt;
+                b[i].x += b[i].vx * dt;
+                b[i].y += b[i].vy * dt;
+                if (b[i].x < 0.0f) { b[i].x = 0.0f; b[i].vx = -b[i].vx * 0.85f; }
+                else if (b[i].x > 50.0f) { b[i].x = 50.0f; b[i].vx = -b[i].vx * 0.85f; }
+                if (b[i].y < 0.0f) { b[i].y = 0.0f; b[i].vy = -b[i].vy * 0.85f; }
+                else if (b[i].y > 50.0f) { b[i].y = 50.0f; b[i].vy = -b[i].vy * 0.85f; }
+            }
+            for (int i = 0; i < 128; i++) {
+#if defined(__clang__)
+#pragma clang loop vectorize(disable)
+#endif
+                for (int j = i + 1; j < 128; j++) {
+                    float dx = b[j].x - b[i].x;
+                    float dy = b[j].y - b[i].y;
+                    float dist2 = dx * dx + dy * dy + 1e-6f;
+                    float rsum = b[i].r + b[j].r;
+                    if (dist2 < rsum * rsum) {
+                        float dist = sqrtf(dist2);
+                        float inv = 1.0f / dist;
+                        float nx = dx * inv;
+                        float ny = dy * inv;
+                        float rvx = b[j].vx - b[i].vx;
+                        float rvy = b[j].vy - b[i].vy;
+                        float vn = rvx * nx + rvy * ny;
+                        if (vn < 0.0f) {
+                            float imp = -0.9f * vn;
+                            b[i].vx -= imp * nx;
+                            b[i].vy -= imp * ny;
+                            b[j].vx += imp * nx;
+                            b[j].vy += imp * ny;
+                        }
+                    }
+                }
+            }
+        }
+        // 8 steps * (128*127/2 = 8128 pairs * ~8 fp ops)
+        ops += 8ULL * 8128ULL * 8ULL;
+        elapsed = now_sec() - t0;
+    } while (elapsed < target_sec);
+
+    float sum = 0.0f;
+    for (int i = 0; i < 128; i++) sum += b[i].x + b[i].y + b[i].vx + b[i].vy;
+    g_phys_sink += sum;
+    return (elapsed > 1e-6) ? ((double)ops / 1e6 / elapsed) : 0.0;
 }
 
 static int cpu_is_online(int cpu, const cpu_set_t *avail_mask) {
@@ -626,10 +831,17 @@ int main(int argc, char **argv) {
         clusters[c].int_mops = bench_int_mops(dur_sec);
         clusters[c].neon_mops = bench_neon_mops(dur_sec);
         clusters[c].mem_mbps = bench_mem_mbps(dur_sec);
+        clusters[c].ptr_chase_mops = bench_ptr_chase_mops(dur_sec);
+        clusters[c].indirect_mops = bench_indirect_mops(dur_sec);
+        clusters[c].fp_phys_mops = bench_fp_phys_mops(dur_sec);
         clusters[c].composite_score =
             0.50 * clusters[c].int_mops +
             0.30 * clusters[c].neon_mops +
             0.20 * clusters[c].mem_mbps;
+        clusters[c].game_score =
+            0.35 * (clusters[c].ptr_chase_mops * 10.0) +
+            0.35 * (clusters[c].indirect_mops * 5.0) +
+            0.30 * clusters[c].fp_phys_mops;
     }
 
     // 3. Storage microSD/ports benchmark
@@ -675,7 +887,7 @@ int main(int argc, char **argv) {
 
     fprintf(out, "{\n");
     fprintf(out, "  \"schema_version\": 1,\n");
-    fprintf(out, "  \"probe_version\": \"pm-probe-1.0\",\n");
+    fprintf(out, "  \"probe_version\": \"pm-probe-2.0\",\n");
     fprintf(out, "  \"device_tree_model\": "); json_escape(out, dtb_model); fprintf(out, ",\n");
     fprintf(out, "  \"abi\": {\n");
     fprintf(out, "    \"arch\": "); json_escape(out, uts.machine); fprintf(out, ",\n");
@@ -702,7 +914,11 @@ int main(int argc, char **argv) {
         fprintf(out, "      \"int_mops\": %.2f,\n", clusters[c].int_mops);
         fprintf(out, "      \"neon_mops\": %.2f,\n", clusters[c].neon_mops);
         fprintf(out, "      \"mem_mbps\": %.2f,\n", clusters[c].mem_mbps);
-        fprintf(out, "      \"composite_score\": %.2f\n", clusters[c].composite_score);
+        fprintf(out, "      \"ptr_chase_mops\": %.2f,\n", clusters[c].ptr_chase_mops);
+        fprintf(out, "      \"indirect_mops\": %.2f,\n", clusters[c].indirect_mops);
+        fprintf(out, "      \"fp_phys_mops\": %.2f,\n", clusters[c].fp_phys_mops);
+        fprintf(out, "      \"composite_score\": %.2f,\n", clusters[c].composite_score);
+        fprintf(out, "      \"game_score\": %.2f\n", clusters[c].game_score);
         fprintf(out, "    }%s\n", (c + 1 < nclusters) ? "," : "");
     }
     fprintf(out, "  ],\n");

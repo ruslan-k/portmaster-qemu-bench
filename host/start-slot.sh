@@ -112,9 +112,19 @@ QEMU_ARGS=(
 
 taskset -c "$CPUS" qemu-system-aarch64 "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"
 
-# Apply asymmetric big.LITTLE vCPU pinning &/or sub-frame 8ms rootless per-vCPU cgroup throttling
+# Apply asymmetric big.LITTLE OR uniform 1:1 non-SMT vCPU pinning & sub-frame 8ms rootless cgroup throttling
+PIN_BIG_CORES="${BIGLITTLE_BIG_CORES:-}"
+if [[ -z "${BIGLITTLE_LITTLE_COUNT:-}" && -z "$PIN_BIG_CORES" && "$MODE" == "accurate" ]]; then
+  _off="${HOST_CORE_OFFSET:-0}"
+  _cnt="${HOST_CORES_PER_SLOT:-2}"
+  if (( _cnt >= QEMU_SMP )); then
+    PIN_BIG_CORES=$(seq -s, "$_off" $((_off + _cnt - 1)))
+  fi
+fi
+
 if [[ -x "$BENCH_DIR/pin-biglittle.sh" && -f "$WORKDIR/qemu.pid" ]] && \
    { [[ -n "${BIGLITTLE_LITTLE_COUNT:-}" ]] || \
+     [[ -n "$PIN_BIG_CORES" ]] || \
      [[ -n "${UNIFORM_VCPU_CPU_MAX:-}" && "${UNIFORM_VCPU_CPU_MAX}" != "max" ]] || \
      [[ -n "${BIG_VCPU_CPU_MAX:-}" && "${BIG_VCPU_CPU_MAX}" != "max" ]]; }; then
   BIG_VCPU_CPU_MAX="${BIG_VCPU_CPU_MAX:-max}" \
@@ -124,7 +134,7 @@ if [[ -x "$BENCH_DIR/pin-biglittle.sh" && -f "$WORKDIR/qemu.pid" ]] && \
     "$(cat "$WORKDIR/qemu.pid")" \
     "${BIGLITTLE_LITTLE_COUNT:-0}" \
     "${BIGLITTLE_LITTLE_CORES:-2,3}" \
-    "${BIGLITTLE_BIG_CORES:-4,5,6,7}" \
+    "${PIN_BIG_CORES}" \
     "${LITTLE_VCPU_CPU_MAX:-3840 8000}" \
     "pm-${PROFILE}-slot-${SLOT}" 2>>"$WORKDIR/qemu.err" || true
 fi

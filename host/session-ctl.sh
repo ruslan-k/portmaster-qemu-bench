@@ -77,13 +77,33 @@ read_cal_fidelity_json() {
     local cf
     cf=$("$BENCH_DIR/calibrate-slot.py" --profile "$prof" --print-cal-path 2>/dev/null || true)
     if [[ -n "$cf" && -f "$cf" ]]; then
-      local fid ver preset
+      local fid ver preset scoring aot jit ratios
       fid=$(awk -F'"' '/^PM_CPU_FIDELITY=/{print $2}' "$cf" 2>/dev/null || true)
       ver=$(awk -F'"' '/^PM_CAL_VERIFIED=/{print $2}' "$cf" 2>/dev/null || echo "0")
-      preset=$(awk -F'"' '/^PM_CAL_PRESET=/{print $2}' "$cf" 2>/dev/null || echo "balanced")
+      preset=$(awk -F'"' '/^PM_CAL_PRESET=/{print $2}' "$cf" 2>/dev/null || echo "game_engine")
+      scoring=$(awk -F'"' '/^PM_CAL_SCORING=/{print $2}' "$cf" 2>/dev/null || echo "legacy")
+      aot=$(awk -F'"' '/^PM_HW_FPS_SCALE_AOT=/{print $2}' "$cf" 2>/dev/null || true)
+      jit=$(awk -F'"' '/^PM_HW_FPS_SCALE_JIT=/{print $2}' "$cf" 2>/dev/null || true)
+      ratios=$(awk -F'"' '/^PM_CPU_SUBSYSTEM_RATIOS=/{print $2}' "$cf" 2>/dev/null || true)
       if [[ -n "$fid" ]]; then
-        jq -n --argjson fid "$fid" --argjson ver "$([[ "$ver" == "1" ]] && echo true || echo false)" --arg preset "$preset" \
-          '{fidelity_ratio: $fid, verified: $ver, preset: $preset, recommend_hardware_ssh: ($fid < 0.75)}'
+        jq -n \
+          --argjson fid "$fid" \
+          --argjson ver "$([[ "$ver" == "1" ]] && echo true || echo false)" \
+          --arg preset "$preset" \
+          --arg scoring "$scoring" \
+          --arg aot "$aot" \
+          --arg jit "$jit" \
+          --arg ratios "$ratios" \
+          '{
+            fidelity_ratio: $fid,
+            verified: $ver,
+            preset: $preset,
+            scoring: $scoring,
+            recommend_hardware_ssh: ($fid < 0.75)
+          }
+          + (if $aot != "" then {hw_fps_scale_aot: ($aot|tonumber)} else {} end)
+          + (if $jit != "" then {hw_fps_scale_jit: ($jit|tonumber)} else {} end)
+          + (if $ratios != "" then {subsystem_ratios: $ratios} else {} end)'
         return 0
       fi
     fi
@@ -362,10 +382,13 @@ printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"g
 EOF
 )
 
-  local delta_txt audio_json fps_json
+  local delta_txt audio_json fps_json cal_json est_hw_json
   delta_txt=$(echo "$guest_raw" | jq -r '.delta_b64' | base64 -d 2>/dev/null || true)
   fps_json=$(echo "$guest_raw" | jq -r '.hud_b64 // ""' | base64 -d 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 20 2>/dev/null || echo 'null')
   [[ -n "$fps_json" ]] || fps_json="null"
+  cal_json=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
+  est_hw_json=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$fps_json" "$cal_json" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" 2>/dev/null || echo 'null')
+  [[ -n "$est_hw_json" ]] || est_hw_json="null"
   encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$frame_mode"
   audio_json=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
 
@@ -380,7 +403,8 @@ EOF
     --rawfile frame "$WORKDIR/frame.b64" \
     --argjson audio "$audio_json" \
     --argjson fps "$fps_json" \
-    'del(.delta_b64, .hud_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
+    --argjson est_hw "$est_hw_json" \
+    'del(.delta_b64, .hud_b64) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
 }
 
 case "$CMD" in
@@ -576,7 +600,7 @@ case "$CMD" in
 
   calibrate)
     PROF_ARG="${1:?profile required}"
-    PRESET_ARG="${2:-balanced}"
+    PRESET_ARG="${2:-game_engine}"
     VERIFY_ARG="${3:-1}"
     FP_ARG="${4:-}"
     CAL_ARGS=(--profile "$PROF_ARG" --preset "$PRESET_ARG")
@@ -912,12 +936,15 @@ EOF
       qmp_shot "$WORKDIR" "$WORKDIR/frame_b.png"
       FPS_HUD_JSON=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 30 2>/dev/null || echo 'null')
       [[ -n "$FPS_HUD_JSON" ]] || FPS_HUD_JSON="null"
+      CAL_JSON=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
+      EST_HW_JSON=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_HUD_JSON" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" 2>/dev/null || echo 'null')
+      [[ -n "$EST_HW_JSON" ]] || EST_HW_JSON="null"
       (( WAS_PAUSED == 1 )) && vm_pause
       cp -f "$WORKDIR/frame_b.png" "$WORKDIR/frame.png"
       VID_JSON=$("$BENCH_DIR/analyze-media.py" video "$WORKDIR/frame_a.png" "$WORKDIR/frame_b.png" "$DISPLAY_WIDTH" "$DISPLAY_HEIGHT")
       encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "compact"
-      jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson video "$VID_JSON" --argjson fps "$FPS_HUD_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
-        '{session_id: $sid, profile: $prof, inspect_kind: "video", video_analysis: $video, fps_hud: $fps, frame_mime: $fmime, frame_b64: $frame}'
+      jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson video "$VID_JSON" --argjson fps "$FPS_HUD_JSON" --argjson est_hw "$EST_HW_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+        '{session_id: $sid, profile: $prof, inspect_kind: "video", video_analysis: $video, fps_hud: $fps, estimated_hw_fps: $est_hw, frame_mime: $fmime, frame_b64: $frame}'
       exit 0
     fi
 
@@ -1018,6 +1045,9 @@ EOF
     "${SSH_CMD[@]}" "tar -C /tmp/port-shaders -cf - . 2>/dev/null" 2>/dev/null | tar -C "$WORKDIR/guest-shaders" -xf - 2>/dev/null || true
     SHADER_SPEC="${SHADER_VALIDATOR:-${MALI_CORE:-none}}"
     SHADER_JSON=$("$BENCH_DIR/analyze-media.py" shaders "$WORKDIR/guest-shaders" "$SHADER_SPEC" "${SHADER_MAX_FRAG_CYCLES:-0}" 2>/dev/null || echo '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
+    CAL_JSON=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
+    EST_HW_FINAL=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_FINAL" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "$SHADER_JSON" 2>/dev/null || echo 'null')
+    [[ -n "$EST_HW_FINAL" ]] || EST_HW_FINAL="null"
 
     OUT_JSON=$(jq -n \
       --arg sid "$SID" \
@@ -1026,6 +1056,7 @@ EOF
       --argjson shaders "$SHADER_JSON" \
       --argjson audio "$AUDIO_FINAL" \
       --argjson fps "$FPS_FINAL" \
+      --argjson est_hw "$EST_HW_FINAL" \
       --argjson teardown "$TEARDOWN_JSON" \
       --arg fmime "$FRAME_MIME" \
       --rawfile frame "$WORKDIR/frame.b64" \
@@ -1036,6 +1067,7 @@ EOF
         hotkey_exit_ok: $exit_ok,
         teardown_audit: $teardown,
         fps_summary: $fps,
+        estimated_hw_fps: $est_hw,
         audio_summary: $audio,
         shader_validation: $shaders,
         shader_errors: ($shaders.shader_errors // 0),

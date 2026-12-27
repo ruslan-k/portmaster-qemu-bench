@@ -119,6 +119,50 @@ def parse_gallium_hud_fps(raw_text: str, tail_n: int = 0) -> dict | None:
     }
 
 
+def estimate_hw_fps(
+    fps_hud: dict | None,
+    cal: dict | None,
+    display_refresh: int = 60,
+    mali_core: str = "",
+    shader_validation: dict | None = None,
+) -> dict | None:
+    """Project real handheld CPU-bound FPS range from VM fps_hud + Amdahl calibration fidelity."""
+    if not isinstance(fps_hud, dict) or not isinstance(cal, dict):
+        return None
+    avg = float(fps_hud.get("avg") or 0.0)
+    last = float(fps_hud.get("last") or avg)
+    if avg <= 0.0:
+        return None
+    fid = max(0.15, min(1.0, float(cal.get("fidelity_ratio") or 1.0)))
+    cap = max(30, int(display_refresh or 60))
+    scale_aot = float(cal.get("hw_fps_scale_aot") or (1.0 if fid >= 0.96 else round(1.0 / fid, 2)))
+    scale_jit = float(cal.get("hw_fps_scale_jit") or round(1.0 / max(0.12, fid * 0.78), 2))
+
+    est_aot = round(min(float(cap), avg * scale_aot), 1)
+    est_jit = round(min(float(cap), avg * scale_jit), 1)
+    sv = shader_validation if isinstance(shader_validation, dict) else {}
+    gpu_caution = bool(
+        sv.get("fillrate_bottleneck_1080p_risk")
+        or sv.get("heavy_fragment_shaders")
+        or sv.get("stack_spilling_shaders")
+    )
+    gpu_label = mali_core or sv.get("target_core") or "handheld GPU"
+    note = (
+        f"CPU-bound projection (AOT {scale_aot:.2f}x / JIT {scale_jit:.2f}x, capped at {cap} Hz); "
+        f"VirGL host GPU is faster than {gpu_label} on fillrate-heavy scenes."
+    )
+    return {
+        "vm_avg_fps": round(avg, 1),
+        "vm_last_fps": round(last, 1),
+        "fidelity_ratio": round(fid, 3),
+        "est_hw_fps_aot": est_aot,
+        "est_hw_fps_jit": est_jit,
+        "display_cap_hz": cap,
+        "gpu_fillrate_caution": gpu_caution,
+        "note": note,
+    }
+
+
 def analyze_frames(
     img_a_path: str,
     img_b_path: str | None = None,
@@ -823,3 +867,10 @@ if __name__ == "__main__":
         tail_n = int(sys.argv[3]) if len(sys.argv) > 3 else 0
         raw = sys.stdin.read() if src == "-" else (Path(src).read_text(encoding="utf-8", errors="replace") if os.path.exists(src) else "")
         print(json.dumps(parse_gallium_hud_fps(raw, tail_n)))
+    elif mode == "hw_fps_est":
+        fps_obj = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] not in ("", "null") else None
+        cal_obj = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] not in ("", "null") else None
+        hz = int(sys.argv[4]) if len(sys.argv) > 4 else 60
+        mali = sys.argv[5] if len(sys.argv) > 5 else ""
+        sv_obj = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "null") else None
+        print(json.dumps(estimate_hw_fps(fps_obj, cal_obj, hz, mali, sv_obj)))

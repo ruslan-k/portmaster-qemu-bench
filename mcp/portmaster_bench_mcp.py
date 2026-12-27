@@ -171,8 +171,8 @@ def call_list_profiles() -> dict:
 
 def call_calibrate_profile(args: dict) -> dict:
     profile = validate_profile(args["profile"])
-    preset = str(args.get("preset") or "balanced")
-    if preset not in ("balanced", "vector_heavy", "logic_heavy"):
+    preset = str(args.get("preset") or "game_engine")
+    if preset not in ("game_engine", "balanced", "vector_heavy", "logic_heavy"):
         raise ValueError(f"Invalid calibration preset: {preset}")
     verify = "1" if args.get("verify", True) else "0"
     fp_arg = str(args.get("fingerprint_path") or "")
@@ -443,9 +443,9 @@ TOOLS = [
                 },
                 "preset": {
                     "type": "string",
-                    "enum": ["balanced", "vector_heavy", "logic_heavy"],
-                    "default": "balanced",
-                    "description": "CPU benchmark weighting preset: balanced (50/30/20), vector_heavy (25/55/20), logic_heavy (70/15/15).",
+                    "enum": ["game_engine", "balanced", "vector_heavy", "logic_heavy"],
+                    "default": "game_engine",
+                    "description": "CPU Amdahl harmonic weighting preset: game_engine (default; avoids L3/NEON false throttling and uses pm-probe-2.0 ptr_chase/indirect/fp_phys when present), balanced, vector_heavy, logic_heavy.",
                 },
                 "verify": {
                     "type": "boolean",
@@ -726,7 +726,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.1.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.5.0"},
                 },
             })
         elif method == "notifications/initialized":

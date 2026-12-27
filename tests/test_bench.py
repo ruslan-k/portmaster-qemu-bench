@@ -385,6 +385,48 @@ class TestCalibrationAndProbe(unittest.TestCase):
         self.assertLess(q1, 4000)
         self.assertGreater(q1, 3000)
 
+    def test_amdahl_harmonic_prevents_l3_false_throttling_and_supports_v2(self):
+        # Real TSPS vs unthrottled Ryzen TCG: fast L3 mem_mbps (2.25x) + int_mops (2.04x), slow neon_mops (0.175x)
+        tsps_hw = {"int_mops": 1135.28, "neon_mops": 2181.16, "mem_mbps": 2226.98}
+        tsps_vm = {"int_mops": 2310.43, "neon_mops": 381.95, "mem_mbps": 5000.0}
+        ratio, sub = calibrate_slot.compute_amdahl_ratio(tsps_hw, tsps_vm, "game_engine")
+        self.assertLessEqual(ratio, 1.03, "Slow TCG NEON must prevent false throttling despite fast host L3 mem_mbps")
+        self.assertGreater(ratio, 0.85)
+        self.assertAlmostEqual(sub["neon"], 0.175, places=2)
+        q, fid = calibrate_slot.initial_quota_us(1.0, ratio)
+        self.assertIsNone(q, "Unthrottled VM below 1.0 Amdahl ratio must keep cpu.max = max")
+        self.assertAlmostEqual(fid, ratio, places=2)
+
+        # v2 6-subsystem fingerprint auto-detection
+        hw_v2 = {**tsps_hw, "ptr_chase_mops": 12.0, "indirect_mops": 90.0, "fp_phys_mops": 1200.0}
+        vm_v2 = {**tsps_vm, "ptr_chase_mops": 6.0, "indirect_mops": 45.0, "fp_phys_mops": 600.0}
+        ratio_v2, sub_v2 = calibrate_slot.compute_amdahl_ratio(hw_v2, vm_v2, "game_engine")
+        self.assertIn("ptr_chase", sub_v2)
+        self.assertIn("indirect", sub_v2)
+        self.assertIn("fp_phys", sub_v2)
+        self.assertLess(ratio_v2, 0.65)
+
+    def test_estimate_hw_fps_projection_and_gpu_caution(self):
+        fps = {"samples": 20, "avg": 20.0, "min": 16.0, "p1_low": 16.0, "max": 24.0, "last": 21.0}
+        cal = {"fidelity_ratio": 0.79, "hw_fps_scale_aot": 1.27, "hw_fps_scale_jit": 1.62}
+        est = analyze_media.estimate_hw_fps(fps, cal, display_refresh=60, mali_core="Mali-G57")
+        self.assertIsNotNone(est)
+        self.assertEqual(est["est_hw_fps_aot"], 25.4)
+        self.assertEqual(est["est_hw_fps_jit"], 32.4)
+        self.assertFalse(est["gpu_fillrate_caution"])
+
+        # High VM FPS caps cleanly at display refresh and flags heavy fragment shaders
+        est_cap = analyze_media.estimate_hw_fps(
+            {"avg": 58.0, "last": 59.0},
+            {"fidelity_ratio": 0.40},
+            display_refresh=60,
+            mali_core="Mali-G52",
+            shader_validation={"fillrate_bottleneck_1080p_risk": True},
+        )
+        self.assertEqual(est_cap["est_hw_fps_aot"], 60.0)
+        self.assertEqual(est_cap["est_hw_fps_jit"], 60.0)
+        self.assertTrue(est_cap["gpu_fillrate_caution"])
+
     def test_auto_qemu_ram_calculation(self):
         # 1024M probe VM had 780M free (244M guest OS overhead); real handheld has 820M free, 200M UMA tax
         ram = calibrate_slot.compute_qemu_ram_mb(
@@ -463,8 +505,14 @@ class TestCalibrationAndProbe(unittest.TestCase):
             )
             data = json.loads(out_json.read_text())
             self.assertEqual(data["schema_version"], 1)
+            self.assertEqual(data["probe_version"], "pm-probe-2.0")
             self.assertGreaterEqual(len(data["cpu_clusters"]), 1)
-            self.assertGreater(data["cpu_clusters"][0]["composite_score"], 0.0)
+            c0 = data["cpu_clusters"][0]
+            self.assertGreater(c0["composite_score"], 0.0)
+            self.assertGreater(c0["ptr_chase_mops"], 0.0)
+            self.assertGreater(c0["indirect_mops"], 0.0)
+            self.assertGreater(c0["fp_phys_mops"], 0.0)
+            self.assertGreater(c0["game_score"], 0.0)
             self.assertGreater(data["memory"]["mem_total_mb"], 0)
             self.assertTrue(data["storage_ports"]["ok"])
             self.assertGreater(data["storage_ports"]["seq_read_bps"], 0.0)
