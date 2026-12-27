@@ -23,14 +23,17 @@ jobs:
         run: |
           shellcheck -S error host/*.sh profiles/*/build-image.sh
 
-      - name: Compile guest/pm-vpad.c & guest/pm-probe.c (native x86_64 + static ARM64)
+      - name: Compile guest/pm-vpad.c, pm-probe.c & pm-glstats.c (native x86_64 + ARM64)
         run: |
           gcc -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad
           gcc -O2 -Wall -Wextra -Werror guest/pm-probe.c -o /tmp/pm-probe -lm
+          gcc -shared -fPIC -O2 -Wall -Wextra -Werror guest/pm-glstats.c -o /tmp/pm-glstats.so -ldl -lpthread
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad-arm64
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-probe.c -o /tmp/pm-probe-arm64 -lm
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Werror guest/pm-glstats.c -o /tmp/pm-glstats-arm64.so -ldl -lpthread
           file /tmp/pm-vpad-arm64 | grep -q "ARM aarch64"
           file /tmp/pm-probe-arm64 | grep -q "ARM aarch64"
+          file /tmp/pm-glstats-arm64.so | grep -q "ARM aarch64"
 
       - name: Run Python unit tests
         run: |

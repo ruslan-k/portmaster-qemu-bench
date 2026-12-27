@@ -381,9 +381,9 @@ class TestCalibrationAndProbe(unittest.TestCase):
         self.assertEqual(calibrate_slot.compute_composite_score(cluster, "vector_heavy"), 410.0)
         self.assertEqual(calibrate_slot.compute_composite_score(cluster, "logic_heavy"), 460.0)
 
-        # Host faster than device -> sub-frame 2000 us quota, fidelity 1.0
+        # Host faster than device -> sub-frame 4000 us quota, fidelity 1.0
         q0, fid = calibrate_slot.initial_quota_us(target_score=300.0, unthrottled_score=600.0)
-        self.assertEqual(q0, 1000)
+        self.assertEqual(q0, 2000)
         self.assertEqual(fid, 1.0)
 
         # Host slower than device -> unthrottled (None -> 'max'), fidelity < 1.0
@@ -482,13 +482,13 @@ class TestCalibrationAndProbe(unittest.TestCase):
                     dry_run_guest=g_path,
                 )
                 self.assertTrue(rep["ok"])
-                self.assertEqual(rep["uniform_cpu_max"], "1000 2000")
+                self.assertEqual(rep["uniform_cpu_max"], "2000 4000")
                 self.assertEqual(rep["calibration_fidelity"], 1.0)
                 self.assertFalse(rep["recommend_hardware_ssh"])
                 cal_file = Path(rep["cal_env_path"])
                 self.assertTrue(cal_file.is_file())
                 txt = cal_file.read_text()
-                self.assertIn('UNIFORM_VCPU_CPU_MAX="1000 2000"', txt)
+                self.assertIn('UNIFORM_VCPU_CPU_MAX="2000 4000"', txt)
                 self.assertIn('PM_CPU_FIDELITY="1.000"', txt)
                 self.assertIn('SD_BPS_READ="32000000"', txt)
             finally:
@@ -554,6 +554,167 @@ class TestCalibrationAndProbe(unittest.TestCase):
             self.assertGreaterEqual(len(fp["cpu_clusters"]), 1)
             self.assertGreater(fp["cpu_clusters"][0]["composite_score"], 100.0)
             self.assertTrue(fp["storage_ports"]["ok"])
+
+    def test_profile_spec_hash_invalidates_calibration_cache(self):
+        base_env = {
+            "QEMU_CPU": "cortex-a72",
+            "QEMU_SMP": "8",
+            "QEMU_RAM_MB": "3328",
+            "KERNEL_APPEND": "root=/dev/vda2 rw",
+            "QEMU_VIRGL_BLOB": "0",
+        }
+        h_base = calibrate_slot.profile_spec_hash(base_env)
+        h_cpu = calibrate_slot.profile_spec_hash({**base_env, "QEMU_CPU": "cortex-a76"})
+        h_kpti = calibrate_slot.profile_spec_hash({**base_env, "KERNEL_APPEND": "root=/dev/vda2 rw mitigations=off"})
+        h_blob = calibrate_slot.profile_spec_hash({**base_env, "QEMU_VIRGL_BLOB": "1"})
+        self.assertEqual(len({h_base, h_cpu, h_kpti, h_blob}), 4)
+
+        # Fingerprint content change also invalidates the hash
+        with tempfile.TemporaryDirectory() as tmp:
+            fp1 = Path(tmp) / "fp1.json"
+            fp2 = Path(tmp) / "fp2.json"
+            fp1.write_text('{"a":1}')
+            fp2.write_text('{"a":2}')
+            self.assertNotEqual(
+                calibrate_slot.profile_spec_hash(base_env, fp1),
+                calibrate_slot.profile_spec_hash(base_env, fp2),
+            )
+
+    def test_glstats_parse_uma_oom_risk_and_fbo_caution(self):
+        # Mix compositor (weston) + actual game process; compositor must be ignored
+        raw = "\n".join([
+            json.dumps({
+                "pid": 100, "comm": "weston", "frames": 500, "draw_calls_total": 1000,
+                "draw_calls_avg": 2.0, "draw_calls_max": 4, "recent_draw_calls_avg": 2.0, "recent_draw_calls_max": 4,
+                "fbo_switches_avg": 0.0, "fbo_switches_max": 0, "recent_fbo_switches_avg": 0.0, "recent_fbo_switches_max": 0,
+                "uma_vram_mb": 16.0, "uma_vram_peak_mb": 16.0, "tex_mb": 16.0, "buf_mb": 0.0, "rb_mb": 0.0,
+            }),
+            json.dumps({
+                "pid": 200, "comm": "Game.arm64", "frames": 120, "draw_calls_total": 72000,
+                "draw_calls_avg": 600.0, "draw_calls_max": 850, "recent_draw_calls_avg": 620.0, "recent_draw_calls_max": 850,
+                "fbo_switches_avg": 14.5, "fbo_switches_max": 18, "recent_fbo_switches_avg": 15.0, "recent_fbo_switches_max": 18,
+                "uma_vram_mb": 420.0, "uma_vram_peak_mb": 460.0, "tex_mb": 380.0, "buf_mb": 30.0, "rb_mb": 10.0,
+            }),
+        ])
+        # On 1 GB device (guest MemAvailable=160 MB, static tax=250 MB): 160 + 250 - 460 = -50 MB -> UMA_OOM_RISK!
+        gs = analyze_media.parse_glstats(raw, mem_avail_mb=160.0, uma_vram_tax_mb=250.0, device_ram_mb=1024.0, prefer_recent=True)
+        self.assertIsNotNone(gs)
+        self.assertEqual(gs["process"], "Game.arm64")
+        self.assertEqual(gs["draw_calls_avg"], 620.0)
+        self.assertEqual(gs["fbo_switches_avg"], 15.0)
+        self.assertTrue(gs["uma_oom_risk"])
+        self.assertIn("UMA_OOM_RISK", gs["uma_oom_warning"])
+
+        # Same game on 4 GB device (guest MemAvailable=2200 MB, tax=700 MB) -> no OOM risk
+        gs_4g = analyze_media.parse_glstats(raw, mem_avail_mb=2200.0, uma_vram_tax_mb=700.0, device_ram_mb=4096.0, prefer_recent=False)
+        self.assertFalse(gs_4g["uma_oom_risk"])
+        self.assertEqual(gs_4g["draw_calls_avg"], 600.0)
+
+        # Wired into estimate_hw_fps: triggers gpu_fillrate_caution for high FBO switches + Mali-G31 draw calls
+        est = analyze_media.estimate_hw_fps(
+            {"avg": 59.0, "last": 59.0},
+            {"fidelity_ratio": 1.0},
+            display_refresh=60,
+            mali_core="Mali-G31",
+            gl_stats=gs,
+        )
+        self.assertTrue(est["gpu_fillrate_caution"])
+        self.assertTrue(est["uma_oom_risk"])
+        self.assertIn("FBO switches", est["note"])
+        self.assertIn("draw-call", est["note"])
+
+    def test_compile_and_run_pm_glstats_preload(self):
+        import os
+        import subprocess
+
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            so_path = t / "pm-glstats.so"
+            mock_gl = t / "libmockgl.so"
+            driver = t / "driver"
+            out_dir = t / "out"
+            out_dir.mkdir()
+
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(REPO_ROOT / "guest" / "pm-glstats.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+                check=True,
+            )
+            # Minimal mock EGL/GLES library + app using direct calls, eglGetProcAddress, AND dlopen/dlsym
+            (t / "mockgl.c").write_text(
+                "#include <stddef.h>\n"
+                "#include <stdint.h>\n"
+                "#include <string.h>\n"
+                "unsigned int eglSwapBuffers(void *d, void *s) { (void)d; (void)s; return 1; }\n"
+                "void glDrawArrays(unsigned int m, int f, int c) { (void)m; (void)f; (void)c; }\n"
+                "void glDrawElements(unsigned int m, int c, unsigned int t, const void *i) { (void)m; (void)c; (void)t; (void)i; }\n"
+                "void glBindFramebuffer(unsigned int t, unsigned int fb) { (void)t; (void)fb; }\n"
+                "void glBindTexture(unsigned int t, unsigned int id) { (void)t; (void)id; }\n"
+                "void glBindBuffer(unsigned int t, unsigned int id) { (void)t; (void)id; }\n"
+                "void glTexImage2D(unsigned int t, int l, int ifmt, int w, int h, int b, unsigned int f, unsigned int ty, const void *p) { (void)t;(void)l;(void)ifmt;(void)w;(void)h;(void)b;(void)f;(void)ty;(void)p; }\n"
+                "void glBufferData(unsigned int t, ptrdiff_t sz, const void *d, unsigned int u) { (void)t;(void)sz;(void)d;(void)u; }\n"
+                "void glDeleteTextures(int n, const unsigned int *ids) { (void)n; (void)ids; }\n"
+                "void (*eglGetProcAddress(const char *name))(void) {\n"
+                "  if (strcmp(name, \"glDrawElements\") == 0) return (void(*)(void))glDrawElements;\n"
+                "  return NULL;\n"
+                "}\n"
+            )
+            (t / "driver.c").write_text(
+                "#include <dlfcn.h>\n"
+                "#include <stddef.h>\n"
+                "extern unsigned int eglSwapBuffers(void *, void *);\n"
+                "extern void (*eglGetProcAddress(const char *))(void);\n"
+                "extern void glDrawArrays(unsigned int, int, int);\n"
+                "extern void glBindFramebuffer(unsigned int, unsigned int);\n"
+                "extern void glBindTexture(unsigned int, unsigned int);\n"
+                "extern void glBindBuffer(unsigned int, unsigned int);\n"
+                "extern void glTexImage2D(unsigned int, int, int, int, int, int, unsigned int, unsigned int, const void *);\n"
+                "extern void glBufferData(unsigned int, ptrdiff_t, const void *, unsigned int);\n"
+                "extern void glDeleteTextures(int, const unsigned int *);\n"
+                "int main(void) {\n"
+                "  void (*draw_el)(unsigned int, int, unsigned int, const void *) = (void(*)(unsigned int, int, unsigned int, const void *))eglGetProcAddress(\"glDrawElements\");\n"
+                "  glBindTexture(0x0DE1, 1); glTexImage2D(0x0DE1, 0, 0x8058, 1024, 1024, 0, 0x1908, 0x1401, NULL); /* 4 MB */\n"
+                "  glBindTexture(0x0DE1, 2); glTexImage2D(0x0DE1, 0, 0x8058, 1024, 1024, 0, 0x1908, 0x1401, NULL); /* 4 MB */\n"
+                "  glBindBuffer(0x8892, 10); glBufferData(0x8892, 2 * 1024 * 1024, NULL, 0); /* 2 MB */\n"
+                "  for (int f = 0; f < 4; f++) {\n"
+                "    glBindFramebuffer(0x8D40, 1);\n"
+                "    glDrawArrays(4, 0, 6);\n"
+                "    draw_el(4, 36, 0x1403, NULL);\n"
+                "    glBindFramebuffer(0x8D40, 0);\n"
+                "    draw_el(4, 6, 0x1403, NULL);\n"
+                "    eglSwapBuffers(NULL, NULL);\n"
+                "  }\n"
+                "  unsigned int del = 2; glDeleteTextures(1, &del); /* drops live VRAM 10 -> 6 MB, peak stays 10 MB */\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-shared", "-fPIC", str(t / "mockgl.c"), "-o", str(mock_gl)], check=True)
+            subprocess.run(
+                ["gcc", str(t / "driver.c"), str(mock_gl), f"-Wl,-rpath,{t}", "-ldl", "-o", str(driver)],
+                check=True,
+            )
+            env = {**os.environ, "LD_PRELOAD": str(so_path), "PM_GLSTATS_DIR": str(out_dir)}
+            subprocess.run([str(driver)], env=env, check=True, timeout=10)
+            files = list(out_dir.glob("stats.*.json"))
+            self.assertEqual(len(files), 1)
+            data = json.loads(files[0].read_text())
+            self.assertEqual(data["frames"], 4)
+            self.assertAlmostEqual(data["draw_calls_avg"], 3.0, places=1)
+            self.assertAlmostEqual(data["fbo_switches_avg"], 2.0, places=1)
+            self.assertAlmostEqual(data["uma_vram_peak_mb"], 10.0, places=1)
+            self.assertAlmostEqual(data["uma_vram_mb"], 6.0, places=1)
+
+    def test_templates_include_v46_defaults(self):
+        for tpl_name in ("h700-muos.env", "a133p-crossmix.env", "rk3566-rocknix.env", "sm8250-rocknix.env"):
+            txt = (REPO_ROOT / "profiles" / "templates" / tpl_name).read_text()
+            self.assertIn("mitigations=off", txt, f"{tpl_name} missing mitigations=off")
+            self.assertIn("UMA_VRAM_TAX_MB=", txt, f"{tpl_name} missing UMA_VRAM_TAX_MB")
+            self.assertTrue(
+                'QEMU_VIRGL_BLOB="1"' in txt or 'QEMU_VIRGL_VENUS="1"' in txt,
+                f"{tpl_name} missing VirGL blob/venus zero-copy",
+            )
 
 
 if __name__ == "__main__":

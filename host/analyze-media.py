@@ -148,6 +148,83 @@ MALI_DRAW_CALL_BUDGET = {
     "Mali-G52": 900.0,
 }
 
+MALI_FBO_SWITCH_BUDGET = 12.0
+_COMPOSITOR_COMMS = {"sway", "weston", "cage", "wayfire", "labwc"}
+
+
+def parse_glstats(
+    raw_jsonl: str,
+    mem_avail_mb: float | None = None,
+    uma_vram_tax_mb: float = 0.0,
+    device_ram_mb: float = 0.0,
+    prefer_recent: bool = True,
+) -> dict | None:
+    """Parse per-PID JSON records from guest pm-glstats.so and compute UMA_OOM_RISK."""
+    entries: list[dict] = []
+    for line in (raw_jsonl or "").splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and int(obj.get("frames") or 0) > 0:
+                entries.append(obj)
+        except Exception:
+            continue
+    if not entries:
+        return None
+
+    non_comp = [e for e in entries if str(e.get("comm", "")).lower() not in _COMPOSITOR_COMMS]
+    pool = non_comp if non_comp else entries
+    primary = max(
+        pool,
+        key=lambda e: (
+            int(e.get("draw_calls_total") or 0),
+            float(e.get("uma_vram_peak_mb") or 0.0),
+            int(e.get("frames") or 0),
+        ),
+    )
+
+    dc_avg = float(primary.get("recent_draw_calls_avg" if prefer_recent else "draw_calls_avg") or primary.get("draw_calls_avg") or 0.0)
+    dc_max = float(primary.get("recent_draw_calls_max" if prefer_recent else "draw_calls_max") or primary.get("draw_calls_max") or 0.0)
+    fbo_avg = float(primary.get("recent_fbo_switches_avg" if prefer_recent else "fbo_switches_avg") or primary.get("fbo_switches_avg") or 0.0)
+    fbo_max = float(primary.get("recent_fbo_switches_max" if prefer_recent else "fbo_switches_max") or primary.get("fbo_switches_max") or 0.0)
+    vram_cur = round(float(primary.get("uma_vram_mb") or 0.0), 1)
+    vram_peak = round(float(primary.get("uma_vram_peak_mb") or vram_cur), 1)
+
+    out: dict = {
+        "process": str(primary.get("comm") or "unknown"),
+        "pid": int(primary.get("pid") or 0),
+        "frames": int(primary.get("frames") or 0),
+        "draw_calls_avg": round(dc_avg, 1),
+        "draw_calls_max": round(dc_max, 1),
+        "fbo_switches_avg": round(fbo_avg, 1),
+        "fbo_switches_max": round(fbo_max, 1),
+        "estimated_uma_vram_mb": vram_cur,
+        "estimated_uma_vram_peak_mb": vram_peak,
+        "tex_mb": round(float(primary.get("tex_mb") or 0.0), 1),
+        "buf_mb": round(float(primary.get("buf_mb") or 0.0), 1),
+        "rb_mb": round(float(primary.get("rb_mb") or 0.0), 1),
+        "uma_oom_risk": False,
+    }
+
+    if mem_avail_mb is not None and mem_avail_mb >= 0.0:
+        est_hw_avail = round(float(mem_avail_mb) + float(uma_vram_tax_mb) - vram_peak, 1)
+        oom_risk = (est_hw_avail < 96.0) or (device_ram_mb > 0.0 and vram_peak > device_ram_mb * 0.55)
+        out["estimated_hw_mem_avail_mb"] = est_hw_avail
+        out["uma_oom_risk"] = bool(oom_risk)
+        if oom_risk:
+            out["uma_oom_warning"] = (
+                f"UMA_OOM_RISK: peak VRAM {vram_peak:.1f} MB leaves ~{est_hw_avail:.0f} MB on physical device "
+                f"(guest MemAvailable={mem_avail_mb:.0f} MB + static_tax={uma_vram_tax_mb:.0f} MB)"
+            )
+    elif device_ram_mb > 0.0 and vram_peak > device_ram_mb * 0.55:
+        out["uma_oom_risk"] = True
+        out["uma_oom_warning"] = (
+            f"UMA_OOM_RISK: peak VRAM {vram_peak:.1f} MB exceeds 55% of {device_ram_mb:.0f} MB device RAM"
+        )
+    return out
+
 
 def estimate_hw_fps(
     fps_hud: dict | None,
@@ -155,6 +232,7 @@ def estimate_hw_fps(
     display_refresh: int = 60,
     mali_core: str = "",
     shader_validation: dict | None = None,
+    gl_stats: dict | None = None,
 ) -> dict | None:
     """Project real handheld CPU-bound FPS range from VM fps_hud + Amdahl calibration fidelity."""
     if not isinstance(fps_hud, dict) or not isinstance(cal, dict):
@@ -171,15 +249,20 @@ def estimate_hw_fps(
     est_aot = round(min(float(cap), avg * scale_aot), 1)
     est_jit = round(min(float(cap), avg * scale_jit), 1)
     sv = shader_validation if isinstance(shader_validation, dict) else {}
+    gs = gl_stats if isinstance(gl_stats, dict) else {}
     gpu_label = mali_core or sv.get("target_core") or "handheld GPU"
-    dc_avg = float(fps_hud.get("draw_calls_avg") or 0.0)
+    dc_avg = float(fps_hud.get("draw_calls_avg") or gs.get("draw_calls_avg") or 0.0)
+    fbo_avg = float(gs.get("fbo_switches_avg") or 0.0)
     dc_budget = MALI_DRAW_CALL_BUDGET.get(gpu_label, 800.0)
     high_draws = dc_avg > dc_budget
+    high_fbos = fbo_avg > MALI_FBO_SWITCH_BUDGET
+    uma_oom = bool(gs.get("uma_oom_risk"))
     gpu_caution = bool(
         sv.get("fillrate_bottleneck_1080p_risk")
         or sv.get("heavy_fragment_shaders")
         or sv.get("stack_spilling_shaders")
         or high_draws
+        or high_fbos
     )
     note = (
         f"CPU-bound projection (AOT {scale_aot:.2f}x / JIT {scale_jit:.2f}x, capped at {cap} Hz); "
@@ -187,6 +270,10 @@ def estimate_hw_fps(
     )
     if high_draws:
         note += f" High draw-call load ({dc_avg:.0f}/frame > {dc_budget:.0f} budget for {gpu_label})."
+    if high_fbos:
+        note += f" High FBO switches ({fbo_avg:.1f}/frame > {MALI_FBO_SWITCH_BUDGET:.0f}, Mali TBDR tile-flush risk)."
+    if uma_oom:
+        note += f" {gs.get('uma_oom_warning', 'UMA_OOM_RISK detected')}."
     out = {
         "vm_avg_fps": round(avg, 1),
         "vm_last_fps": round(last, 1),
@@ -199,6 +286,10 @@ def estimate_hw_fps(
     }
     if dc_avg > 0.0:
         out["draw_calls_avg"] = round(dc_avg, 1)
+    if fbo_avg > 0.0:
+        out["fbo_switches_avg"] = round(fbo_avg, 1)
+    if uma_oom:
+        out["uma_oom_risk"] = True
     return out
 
 
@@ -926,10 +1017,27 @@ if __name__ == "__main__":
                 except Exception:
                     raw_ft = ""
         print(json.dumps(parse_gallium_hud_fps(raw, tail_n, raw_dc, raw_ft)))
+    elif mode == "glstats":
+        src = sys.argv[2] if len(sys.argv) > 2 else "-"
+        if src == "-":
+            raw = sys.stdin.read()
+        elif os.path.exists(src):
+            raw = Path(src).read_text(encoding="utf-8", errors="replace")
+        else:
+            try:
+                raw = base64.b64decode(src).decode("utf-8", errors="replace")
+            except Exception:
+                raw = ""
+        mem_avail = float(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] not in ("", "null", "-1") else None
+        uma_tax = float(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] not in ("", "null") else 0.0
+        dev_ram = float(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] not in ("", "null") else 0.0
+        recent = (sys.argv[6] != "0") if len(sys.argv) > 6 else True
+        print(json.dumps(parse_glstats(raw, mem_avail, uma_tax, dev_ram, recent)))
     elif mode == "hw_fps_est":
         fps_obj = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] not in ("", "null") else None
         cal_obj = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] not in ("", "null") else None
         hz = int(sys.argv[4]) if len(sys.argv) > 4 else 60
         mali = sys.argv[5] if len(sys.argv) > 5 else ""
         sv_obj = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "null") else None
-        print(json.dumps(estimate_hw_fps(fps_obj, cal_obj, hz, mali, sv_obj)))
+        gs_obj = json.loads(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] not in ("", "null") else None
+        print(json.dumps(estimate_hw_fps(fps_obj, cal_obj, hz, mali, sv_obj, gs_obj)))

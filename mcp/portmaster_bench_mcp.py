@@ -430,9 +430,10 @@ TOOLS = [
         "name": "pm_calibrate_profile",
         "description": (
             "Run closed-loop Hardware-Twin auto-calibration (host/calibrate-slot.py) against a physical device's "
-            "profiles/<profile>/fingerprint.json: solves sub-frame 8ms cgroup v2 cpu.max quotas per cluster via "
-            "damped secant iterations, computes exact QEMU -m RAM minus UMA VRAM tax, tunes microSD throttling, "
-            "writes host-local ~/.cache/portmaster-bench/<host-id>/<profile>.cal.env, and reports calibration_fidelity."
+            "profiles/<profile>/fingerprint.json: solves sub-frame 4ms cgroup v2 cpu.max quotas per cluster via "
+            "Amdahl harmonic scoring + damped secant iterations, computes exact QEMU -m RAM minus UMA VRAM tax, "
+            "tunes microSD throttling, writes host-local ~/.cache/portmaster-bench/<host-id>/<profile>-<hash>.cal.env, "
+            "and reports calibration_fidelity."
         ),
         "inputSchema": {
             "type": "object",

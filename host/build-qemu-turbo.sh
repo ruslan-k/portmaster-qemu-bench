@@ -1,21 +1,57 @@
 #!/usr/bin/env bash
-# Build an optimized host-native (-O3 -march=native --enable-lto) qemu-system-aarch64 binary
-# for PortMaster QEMU Bench with:
+# Build an optimized host-native (-O3 -march=native --enable-lto, optional 2-stage --pgo)
+# qemu-system-aarch64 binary for PortMaster QEMU Bench with:
 #   1. TB_JMP_CACHE_BITS 12 -> 14 (16,384 entries = 256 KB/vCPU, fits in Zen 4 1 MB L2)
 #   2. CPU_TLB_DYN_MIN_BITS 6 -> 10, DEFAULT_BITS 8 -> 12 (cuts SoftMMU TLB thrashing)
 #   3. Lazy glReadPixels in ui/egl-headless.c (skips per-frame readback when idle,
 #      flushing on-demand for QMP screendump and active VNC clients)
+#   4. Optional --pgo: 2-stage Profile-Guided Optimization (-fprofile-generate -> live VM
+#      training with pm-probe + optional real game port -> -fprofile-use) targeting hot
+#      TCG C paths (helper_lookup_tb_ptr, tb_htable_lookup, softfloat, cputlb).
 #
 # Output: ${PM_BENCH_DIR:-$HOME/pm-bench}/bin/qemu-system-aarch64 (auto-detected by host/start-slot.sh)
-# Usage: ./host/build-qemu-turbo.sh [qemu_version=10.2.2] [march=native]
+# Usage:
+#   ./host/build-qemu-turbo.sh [qemu_version=10.2.2] [march=native]
+#   ./host/build-qemu-turbo.sh --version 10.2.2 --march znver4 --pgo
+#   ./host/build-qemu-turbo.sh --pgo --pgo-profile rgvitapro-rocknix --pgo-port-disk laika-rgvitapro --pgo-launch "Laika Aged Through Blood.sh"
 set -euo pipefail
 
-QEMU_VER="${1:-10.2.2}"
-MARCH="${2:-native}"
+QEMU_VER="10.2.2"
+MARCH="native"
+ENABLE_PGO=0
+PGO_PROFILE=""
+PGO_PORT_DISK=""
+PGO_LAUNCH=""
+PGO_TRAIN_SEC=40
+KEEP_WORK=0
+
+POS=()
+while (( $# > 0 )); do
+  case "$1" in
+    --version)        QEMU_VER="${2:?}"; shift 2 ;;
+    --march)          MARCH="${2:?}"; shift 2 ;;
+    --pgo)            ENABLE_PGO=1; shift ;;
+    --pgo-profile)    PGO_PROFILE="${2:?}"; shift 2 ;;
+    --pgo-port-disk)  PGO_PORT_DISK="${2:?}"; shift 2 ;;
+    --pgo-launch)     PGO_LAUNCH="${2:?}"; shift 2 ;;
+    --pgo-train-sec)  PGO_TRAIN_SEC="${2:?}"; shift 2 ;;
+    --keep-work)      KEEP_WORK=1; shift ;;
+    -h|--help)
+      sed -n '2,18p' "$0"
+      exit 0
+      ;;
+    *)
+      POS+=("$1"); shift ;;
+  esac
+done
+(( ${#POS[@]} >= 1 )) && QEMU_VER="${POS[0]}"
+(( ${#POS[@]} >= 2 )) && MARCH="${POS[1]}"
+
 BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
 [[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
 WORK_DIR="$BENCH_DIR/work/qemu-build"
 SRC_DIR="$WORK_DIR/qemu-${QEMU_VER}"
+PGO_DIR="$WORK_DIR/pgo-data"
 OUT_BIN="$BENCH_DIR/bin/qemu-system-aarch64"
 
 mkdir -p "$WORK_DIR" "$BENCH_DIR/bin"
@@ -34,7 +70,7 @@ python3 - <<'PY'
 import re
 from pathlib import Path
 
-# 1. Enlarge per-vCPU TB jump cache (4096 -> 16384)
+# 1. Enlarge per-vCPU TB jump cache (4096 -> 16384; note QEMU 10.2.2 tb-hash.h already XOR-mixes page bits)
 p = Path("accel/tcg/tb-jmp-cache.h")
 s = p.read_text()
 if "#define TB_JMP_CACHE_BITS 12" in s:
@@ -155,36 +191,205 @@ if "pm_vnc_active_clients" not in s:
     p.write_text(s)
 PY
 
-BUILD_DIR="$SRC_DIR/build-turbo"
-rm -rf "$BUILD_DIR" && mkdir -p "$BUILD_DIR" && cd "$BUILD_DIR"
+BASE_CFLAGS="-O3 -march=${MARCH} -mtune=${MARCH} -fno-plt -fno-semantic-interposition"
+BASE_CXXFLAGS="-O3 -march=${MARCH} -mtune=${MARCH} -fno-plt"
 
-CFLAGS="-O3 -march=${MARCH} -mtune=${MARCH} -fno-plt -fno-semantic-interposition" \
-CXXFLAGS="-O3 -march=${MARCH} -mtune=${MARCH} -fno-plt" \
-../configure \
-  --target-list=aarch64-softmmu \
-  --disable-modules \
-  --enable-lto \
-  --enable-opengl \
-  --enable-virglrenderer \
-  --enable-slirp \
-  --enable-vnc \
-  --enable-vnc-jpeg \
-  --enable-png \
-  --enable-fdt=system \
-  --enable-linux-io-uring \
-  --enable-cap-ng \
-  --enable-attr \
-  --enable-zstd \
-  --disable-docs \
-  --disable-guest-agent \
-  --disable-debug-info \
-  --disable-qom-cast-debug \
-  --disable-werror \
-  --enable-trace-backends=nop \
-  --disable-gtk --disable-sdl --disable-spice --disable-curses --disable-brlapi --disable-xen --disable-vhost-user
+configure_and_build() {
+  local bdir="$1" extra_c="$2" extra_ld="$3"
+  rm -rf "$bdir" && mkdir -p "$bdir"
+  (
+    cd "$bdir"
+    CFLAGS="${BASE_CFLAGS}${extra_c:+ ${extra_c}}" \
+    CXXFLAGS="${BASE_CXXFLAGS}${extra_c:+ ${extra_c}}" \
+    LDFLAGS="${extra_ld}" \
+    ../configure \
+      --target-list=aarch64-softmmu \
+      --disable-modules \
+      --enable-lto \
+      --enable-opengl \
+      --enable-virglrenderer \
+      --enable-slirp \
+      --enable-vnc \
+      --enable-vnc-jpeg \
+      --enable-png \
+      --enable-fdt=system \
+      --enable-linux-io-uring \
+      --enable-cap-ng \
+      --enable-attr \
+      --enable-zstd \
+      --disable-docs \
+      --disable-guest-agent \
+      --disable-debug-info \
+      --disable-qom-cast-debug \
+      --disable-werror \
+      --enable-trace-backends=nop \
+      --disable-gtk --disable-sdl --disable-spice --disable-curses --disable-brlapi --disable-xen --disable-vhost-user
+    ninja -j"$(nproc)" qemu-system-aarch64
+  )
+}
 
-ninja -j"$(nproc)" qemu-system-aarch64
-cp -f qemu-system-aarch64 "$OUT_BIN"
-chmod +x "$OUT_BIN"
-echo "[build-qemu-turbo] Installed: $OUT_BIN ($(du -h "$OUT_BIN" | awk '{print $1}'))"
+run_pgo_training() {
+  local stage1_bin="$1"
+  local prof="$PGO_PROFILE"
+  if [[ -z "$prof" ]]; then
+    for cand in rgvitapro-rocknix tsps-spruce r36s-archr; do
+      if [[ -f "$BENCH_DIR/base/${cand}/sys-golden.qcow2" && -f "$BENCH_DIR/profiles/${cand}/profile.env" ]]; then
+        prof="$cand"; break
+      fi
+    done
+  fi
+  if [[ -z "$prof" || ! -f "$BENCH_DIR/profiles/${prof}/profile.env" ]]; then
+    echo "[build-qemu-turbo] ERROR: No golden VM profile found for --pgo training (pass --pgo-profile)" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$BENCH_DIR/profiles/${prof}/profile.env"
+
+  # Auto-pick a real cached port disk for Mono/Unity/VirGL training if not explicitly specified
+  if [[ -z "$PGO_PORT_DISK" ]]; then
+    if [[ "$prof" == "rgvitapro-rocknix" && -f "$BENCH_DIR/port-disks/laika-rgvitapro.qcow2" ]]; then
+      PGO_PORT_DISK="laika-rgvitapro"
+      PGO_LAUNCH="${PGO_LAUNCH:-Laika Aged Through Blood.sh}"
+    elif [[ "$prof" == "tsps-spruce" && -f "$BENCH_DIR/port-disks/corpseparty-tsps.qcow2" ]]; then
+      PGO_PORT_DISK="corpseparty-tsps"
+      PGO_LAUNCH="${PGO_LAUNCH:-Corpse Party.sh}"
+    fi
+  fi
+
+  local slot=8
+  local workdir="/dev/shm/pm-${prof}-slot-${slot}"
+  local ssh_port=$((SSH_PORT_BASE + slot))
+  local ssh_opts=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5)
+
+  echo "[build-qemu-turbo] PGO training on profile=${prof} (slot ${slot}, port_disk=${PGO_PORT_DISK:-none})..."
+  PM_QEMU_BIN="$stage1_bin" PM_SKIP_CAL_ENV=1 "$BENCH_DIR/start-slot.sh" "$slot" accurate "$prof"
+
+  local booted=0
+  for _ in $(seq 1 120); do
+    if ssh "${ssh_opts[@]}" -p "$ssh_port" root@127.0.0.1 "true" 2>/dev/null; then
+      booted=1; break
+    fi
+    sleep 1
+  done
+  if (( booted == 0 )); then
+    echo "[build-qemu-turbo] ERROR: PGO Stage-1 VM failed to boot within 120s" >&2
+    [[ -f "$workdir/qemu.pid" ]] && kill "$(cat "$workdir/qemu.pid")" 2>/dev/null || true
+    rm -rf "$workdir"
+    exit 1
+  fi
+
+  if [[ -n "${GUEST_WAYLAND_DISPLAY:-}" ]]; then
+    for _ in $(seq 1 30); do
+      ssh "${ssh_opts[@]}" -p "$ssh_port" root@127.0.0.1 "test -S '${GUEST_XDG_RUNTIME_DIR}/${GUEST_WAYLAND_DISPLAY}'" 2>/dev/null && break
+      sleep 1
+    done
+  fi
+  local prep="${PROFILE_PREPARE_CMD:-true}"
+  ssh "${ssh_opts[@]}" -p "$ssh_port" root@127.0.0.1 "${prep}; mkdir -p '${GUEST_PORTS_DIR}'" 2>/dev/null || true
+
+  # 1. Run pm-probe-2.0 microbenchmarks (trains INT, NEON gvec, 32 MiB SoftMMU ptr_chase, indirect jump table, fp_phys softfloat)
+  local probe_bin="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/pm-probe.aarch64"
+  if [[ -x "$probe_bin" ]]; then
+    echo "[build-qemu-turbo] PGO training step 1: pm-probe-2.0 inside guest..."
+    scp -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -P "$ssh_port" "$probe_bin" root@127.0.0.1:/tmp/pm-probe
+    ssh "${ssh_opts[@]}" -p "$ssh_port" root@127.0.0.1 "chmod +x /tmp/pm-probe && /tmp/pm-probe --out /tmp/pgo-fp.json --ports-dir '${GUEST_PORTS_DIR}' --duration-ms 1200 --skip-io" >/dev/null 2>&1 || true
+  fi
+
+  # 2. Optional real game workload (trains helper_lookup_tb_ptr / tb_htable_lookup / VirGL / FMOD audio)
+  if [[ -n "$PGO_PORT_DISK" && -n "$PGO_LAUNCH" && -f "$BENCH_DIR/port-disks/${PGO_PORT_DISK}.qcow2" ]]; then
+    echo "[build-qemu-turbo] PGO training step 2: real game (${PGO_PORT_DISK} / ${PGO_LAUNCH}) for ${PGO_TRAIN_SEC}s..."
+    qemu-img create -q -f qcow2 -b "$BENCH_DIR/port-disks/${PGO_PORT_DISK}.qcow2" -F qcow2 "$workdir/game.qcow2"
+    "$BENCH_DIR/analyze-media.py" qmp_hotplug_scsi "$workdir/qmp.sock" "$workdir/game.qcow2" sdcard_io >/dev/null
+    local roms_root roms_q launch_q ports_q
+    roms_root="$(dirname "$GUEST_PORTS_DIR")"
+    roms_q="$(printf '%q' "$roms_root")"
+    ports_q="$(printf '%q' "$GUEST_PORTS_DIR")"
+    launch_q="$(printf '%q' "$PGO_LAUNCH")"
+    ssh "${ssh_opts[@]}" -p "$ssh_port" root@127.0.0.1 "
+      for _ in \$(seq 1 30); do [ -b /dev/sda ] && break; sleep 0.1; done
+      udevadm settle --timeout=3 2>/dev/null || sleep 0.3
+      modprobe exfat 2>/dev/null || true
+      systemctl stop storage-roms.mount 2>/dev/null || true
+      for _ in 1 2 3; do umount -l ${roms_q} 2>/dev/null || break; done
+      mkdir -p ${roms_q}
+      mount -t exfat -o umask=000 /dev/sda ${roms_q}
+      chmod +x ${ports_q}/${launch_q} 2>/dev/null || true
+      export HOME='${GUEST_HOME}' XDG_RUNTIME_DIR='${GUEST_XDG_RUNTIME_DIR}' MESA_GLES_VERSION_OVERRIDE=3.1
+      [[ -n '${GUEST_WAYLAND_DISPLAY:-}' ]] && export WAYLAND_DISPLAY='${GUEST_WAYLAND_DISPLAY:-}'
+      for kv in ${PROFILE_ENV_VARS:-}; do [[ \"\$kv\" == *=* ]] && export \"\$kv\"; done
+      cd ${ports_q}
+      nohup ./${launch_q} >/tmp/pgo-game.log 2>&1 </dev/null &
+      echo \$! > /tmp/pgo-game.pid
+    " || true
+    # Wait for load + send a few gamepad taps + grab one VNC frame so VNC/egl readback paths get profiled too
+    local half=$(( PGO_TRAIN_SEC / 2 ))
+    sleep "$half"
+    if [[ -S "$workdir/vpad.sock" ]]; then
+      local acts_b64
+      acts_b64=$(printf 'tap A 150\nsleep 2\ntap A 150\nsleep 2\nstick L 28000 0\nsleep 1\nstick L 0 0\n' | base64 -w0)
+      "$BENCH_DIR/analyze-media.py" vpad_run "$workdir/vpad.sock" "$workdir/qmp.sock" "$workdir" "$acts_b64" >/dev/null 2>&1 || true
+    fi
+    "$BENCH_DIR/analyze-media.py" qmp_shot "$workdir/qmp.sock" "$workdir/pgo_snap.png" >/dev/null 2>&1 || true
+    sleep "$(( PGO_TRAIN_SEC - half ))"
+    ssh "${ssh_opts[@]}" -p "$ssh_port" root@127.0.0.1 "pid=\$(cat /tmp/pgo-game.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -TERM \$pid 2>/dev/null || true" || true
+    sleep 1
+  fi
+
+  # 3. Graceful QMP quit is REQUIRED so __gcov_exit() flushes all .gcda files!
+  local qpid
+  qpid=$(cat "$workdir/qemu.pid" 2>/dev/null || echo 0)
+  echo "[build-qemu-turbo] Sending graceful QMP quit (PID ${qpid}) to flush .gcda profile counters..."
+  python3 - "$workdir/qmp.sock" <<'PY' || true
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
+s.connect(sys.argv[1])
+f = s.makefile("rwb", buffering=0)
+f.readline()
+f.write(b'{"execute":"qmp_capabilities"}\n'); f.readline()
+f.write(b'{"execute":"quit"}\n'); f.readline()
+s.close()
+PY
+  for _ in $(seq 1 30); do
+    [[ "$qpid" -gt 0 ]] && kill -0 "$qpid" 2>/dev/null || break
+    sleep 0.5
+  done
+  if [[ "$qpid" -gt 0 ]] && kill -0 "$qpid" 2>/dev/null; then
+    kill -TERM "$qpid" 2>/dev/null || true
+    sleep 2
+  fi
+  rm -rf "$workdir"
+}
+
+if (( ENABLE_PGO == 1 )); then
+  rm -rf "$PGO_DIR" && mkdir -p "$PGO_DIR"
+  echo "[build-qemu-turbo] === Stage 1/2: Building PGO-instrumented QEMU (${QEMU_VER}, march=${MARCH}) ==="
+  configure_and_build "$SRC_DIR/build-pgo-gen" "-fprofile-generate=${PGO_DIR} -fprofile-update=atomic" "-fprofile-generate=${PGO_DIR}"
+  run_pgo_training "$SRC_DIR/build-pgo-gen/qemu-system-aarch64"
+
+  GCDA_CNT=$(find "$PGO_DIR" -name '*.gcda' 2>/dev/null | wc -l)
+  echo "[build-qemu-turbo] Collected ${GCDA_CNT} .gcda profile files in ${PGO_DIR}"
+  if (( GCDA_CNT == 0 )); then
+    echo "[build-qemu-turbo] ERROR: Zero .gcda files produced — aborting Stage 2" >&2
+    exit 1
+  fi
+
+  echo "[build-qemu-turbo] === Stage 2/2: Building PGO+LTO optimized QEMU (${QEMU_VER}, march=${MARCH}) ==="
+  configure_and_build "$SRC_DIR/build-pgo-use" "-fprofile-use=${PGO_DIR} -fprofile-correction -Wno-error=missing-profile -Wno-error=coverage-mismatch" "-fprofile-use=${PGO_DIR}"
+  BUILT_BIN="$SRC_DIR/build-pgo-use/qemu-system-aarch64"
+else
+  echo "[build-qemu-turbo] Building LTO host-native QEMU (${QEMU_VER}, march=${MARCH})..."
+  configure_and_build "$SRC_DIR/build-turbo" "" ""
+  BUILT_BIN="$SRC_DIR/build-turbo/qemu-system-aarch64"
+fi
+
+# Atomic install avoids ETXTBSY when warm-pool slots are currently running the previous binary
+cp -f "$BUILT_BIN" "${OUT_BIN}.new"
+chmod +x "${OUT_BIN}.new"
+mv -f "${OUT_BIN}.new" "$OUT_BIN"
+echo "[build-qemu-turbo] Installed: $OUT_BIN ($(du -h "$OUT_BIN" | awk '{print $1}'), PGO=${ENABLE_PGO})"
 "$OUT_BIN" --version
+
+if (( KEEP_WORK == 0 )); then
+  rm -rf "$WORK_DIR"
+fi

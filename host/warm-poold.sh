@@ -40,6 +40,10 @@ while true; do
 
       READY_OK=0
       for _ in $(seq 1 65); do
+        if grep -q 'Freezing execution\.' "$WORKDIR/console.log" 2>/dev/null; then
+          echo "[warm-poold:${PROFILE}] Slot $s hit guest PID1 freeze during boot — retrying immediately" >&2
+          break
+        fi
         if ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" root@127.0.0.1 "true" 2>/dev/null; then
           READY_OK=1
           break
@@ -65,6 +69,11 @@ while true; do
           PREP_CMD="systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true"
         fi
         ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" root@127.0.0.1 "
+          for _ in \$(seq 1 40); do
+            st=\$(systemctl show -p ActiveState --value rocknix-autostart.service 2>/dev/null || echo inactive)
+            [[ \"\$st\" == \"activating\" ]] || break
+            sleep 0.5
+          done
           ${PREP_CMD:-true}
           systemctl stop systemd-timesyncd chronyd 2>/dev/null || true
           XDG_RUNTIME_DIR='${GUEST_XDG_RUNTIME_DIR}' pw-metadata -n settings 0 clock.force-quantum 2048 >/dev/null 2>&1 || true

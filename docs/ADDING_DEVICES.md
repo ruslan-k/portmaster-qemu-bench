@@ -65,7 +65,7 @@ systemctl --user enable --now portmaster-warm-poold@mydevice-mycfw.service
 
 ## Hardware-Twin Fingerprinting & Host Auto-Calibration
 
-> **Configuration separation rule:** commit only immutable physical device specs into Git (`profiles/<device>/fingerprint.json`, `profile.env`, `build-image.sh`). Host-specific CPU quotas (`cpu.max`) and adjusted `QEMU_RAM_MB` are generated locally in `~/.cache/portmaster-bench/<host-id>/<device>.cal.env` and automatically sourced by `host/start-slot.sh`.
+> **Configuration separation rule:** commit only immutable physical device specs into Git (`profiles/<device>/fingerprint.json`, `profile.env`, `build-image.sh`). Host-specific CPU quotas (`cpu.max`) and adjusted `QEMU_RAM_MB` are generated locally in `~/.cache/portmaster-bench/<host-id>/<device>-<profile-hash>.cal.env` and automatically sourced by `host/start-slot.sh`. Editing `QEMU_CPU`, `KERNEL_APPEND`, `QEMU_VIRGL_BLOB`, `fingerprint.json`, or rebuilding QEMU automatically invalidates stale calibration caches.
 
 ### Step A: Capture `fingerprint.json` from the Physical Handheld
 
@@ -93,26 +93,37 @@ Ensure the handheld is charged, cool (not thermal-throttling), running its stand
 ### Step B: Run Closed-Loop Calibration on Your Worker Host
 
 ```bash
-# Solves sub-frame 8ms (8000 us) per-cluster cgroup v2 cpu.max quotas via damped secant
-# iterations, auto-computes QEMU -m minus UMA_VRAM_TAX_MB, sets microSD throttle-group,
-# writes ~/.cache/portmaster-bench/<host-id>/<device>.cal.env, and verifies tolerances:
-./host/calibrate-slot.py --profile <device> --preset balanced --verify
+# Solves sub-frame 4ms (4000 us) per-cluster cgroup v2 cpu.max quotas via Amdahl's Law
+# weighted harmonic mean + damped secant iterations, auto-computes QEMU -m minus UMA_VRAM_TAX_MB,
+# sets microSD throttle-group, writes ~/.cache/portmaster-bench/<host-id>/<device>-<hash>.cal.env,
+# and verifies tolerances:
+./host/calibrate-slot.py --profile <device> --preset game_engine --verify
 
 # Or invoke directly from an AI agent via MCP:
-# pm_calibrate_profile(profile="<device>", preset="balanced", verify=True)
+# pm_calibrate_profile(profile="<device>", preset="game_engine", verify=True)
 ```
 
 Available workload presets:
-- `balanced` (`0.50 INT / 0.30 NEON / 0.20 MEM`) — default general-purpose calibration.
+- `game_engine` (default, Amdahl harmonic mean across INT / NEON / MEM + `pm-probe-2.0` SoftMMU `ptr_chase` / JIT `indirect` / Box2D `fp_phys`) — prevents fast host L3 `mem_mbps` from masking slow TCG NEON and causing false throttling.
+- `balanced` (`0.50 INT / 0.30 NEON / 0.20 MEM`) — general-purpose calibration.
 - `vector_heavy` (`0.25 INT / 0.55 NEON / 0.20 MEM`) — software renderers, audio mixers, SIMD-heavy games.
 - `logic_heavy` (`0.70 INT / 0.15 NEON / 0.15 MEM`) — GML, Lua, Mono, and script-heavy VMs.
+
+### Step B.1: v4.6+ Performance & Telemetry Defaults for New Profiles
+
+When creating a new `profile.env`, keep these defaults enabled (already synced into `profiles/templates/*.env`):
+- **`KERNEL_APPEND`:** add `mitigations=off nosoftlockup` (disables ARM64 KPTI page-table switches in TCG SoftMMU; on Arch/ROCKNIX systemd images you can also add `audit=0 nowatchdog`, while Ubuntu-based `systemd 255` images should omit `audit=0 nowatchdog`).
+- **VirGL zero-copy (`QEMU_VIRGL_BLOB="1"`, `QEMU_VIRGL_HOSTMEM="256M"`):** enables host-visible `virgl` blob resources over shared `memfd` for zero-copy texture/UBO uploads (or `QEMU_VIRGL_VENUS="1"` for Vulkan + blob on 4 GB+ devices).
+- **Host-optimized QEMU binary (`./host/build-qemu-turbo.sh --pgo`):** builds `-O3 -march=native --enable-lto` + optional 2-stage PGO QEMU 10.2.2 with `TB_JMP_CACHE_BITS=14`, larger dynamic SoftMMU TLB, and lazy on-demand `glReadPixels`, auto-detected by `host/start-slot.sh`.
+- **Automatic GLES/EGL profiling (`guest/pm-glstats.c`):** preloaded transparently by `host/session-ctl.sh` (`PM_DISABLE_GLSTATS=1` to opt out) to capture real `draw_calls_avg`/`draw_calls_max`, `fbo_switches_avg` (Mali TBDR tile-flush detector), and `estimated_uma_vram_mb` / `UMA_OOM_RISK` (guards against hidden texture/VBO OOM on 1 GB handhelds).
+- **Headless Radeon iGPU stability (`sudo ./host/tune-host-zen4.sh`):** allocates 2 MiB HugePages, unlocks `EPP=performance`, and sets Radeon DPM `profile_standard` to eliminate idle clock dips on `frametime_p99_ms`.
 
 ### Step C: Calibration Verification Criteria (`--verify`)
 
 | Check | Target Tolerance | Notes |
 |---|---|---|
 | **CPU cluster score** | Within **±7%** of physical `fingerprint.json` (or `fidelity_ratio >= 0.85`) | If host TCG is slower than the physical core (`S_unthrottled < S_target`), quota stays `max` and `calibration_fidelity` (`η`) is surfaced in MCP responses (`recommend_hardware_ssh: true` when `η < 0.75`). |
-| **Idle `MemAvailable`** | Within **±16 MiB** of `target_mem_avail_idle_mb - UMA_VRAM_TAX_MB` | `UMA_VRAM_TAX_MB` defaults to ~`200` (480p), `350` (720p), or `700` (1080p) and can be overridden in `profile.env`. |
+| **Idle `MemAvailable`** | Within **±32 MiB** of `target_mem_avail_idle_mb - UMA_VRAM_TAX_MB` | `UMA_VRAM_TAX_MB` defaults to ~`200` (480p), `350` (720p), or `700` (1080p) and can be overridden in `profile.env`. |
 | **microSD exFAT I/O** | Within **±12%** of `storage_ports` after `drop_caches` | Derived directly from `seq_read_bps`, `seq_write_bps`, and `rand_4k_iops`. |
 | **Static GLIBC lint** | `pm_lint_port(source_path, profile="<device>")` | Automatically reads `abi.max_glibc` from `fingerprint.json` (falling back to `MAX_GLIBC_VER` in `profile.env`). |
 
@@ -135,8 +146,8 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 - **Hardware:** Rockchip RK3576 (4× Cortex-A53 @ 1.8 GHz + 4× Cortex-A72 @ 2.2 GHz), Mali-G52 MC3 @ 950 MHz (~2.85 GPix/s), 4 GB LPDDR4X (`3328M` UMA on 2 MiB HugePages), `1920×1080` 16:9 IPS/OLED.
 - **Asymmetric big.LITTLE & 1:1 Performance Tuning (`v4.1.0`):**
   - `build-image.sh` patches `capacity-dmips-mhz = <0x1e5>` (485) on `cpu@0..3` and `<0x400>` (1024) on `cpu@4..7` in `virt-device.dtb` so ROCKNIX enables true Linux EAS scheduling (`cat /sys/devices/system/cpu/cpu*/cpu_capacity`).
-  - `host/pin-biglittle.sh` pins `vCPU 4..7` 1:1 to 4 exclusive physical host cores (`4,5,6,7`, first SMT thread only, no quota) and puts each little `vCPU 0..3` in its own rootless threaded cgroup v2 (`cpu.max = 48000 100000`, 48% of A72).
-  - Run `sudo ./host/tune-host-zen4.sh` once per boot on x86_64 hosts to enable 2 MiB HugePages (`QEMU_USE_HUGEPAGES=1`) + `EPP=performance` (boosts Nine Sols on virtual RG Vita PRO from `24–28 FPS` to **`53–64 FPS`**, matching real hardware!).
+  - `host/pin-biglittle.sh` pins `vCPU 4..7` 1:1 to 4 exclusive physical host cores (`4,5,6,7`, first SMT thread only, no quota), puts each little `vCPU 0..3` in its own rootless threaded cgroup v2 (`cpu.max = 1920 4000`, 48% on a sub-frame 4 ms period), and isolates QEMU/VirGL helper threads onto free physical cores so vCPU SMT siblings remain 100% idle.
+  - Run `sudo ./host/tune-host-zen4.sh` once per boot on x86_64 hosts to enable 2 MiB HugePages (`QEMU_USE_HUGEPAGES=1`), `EPP=performance`, and Radeon `profile_standard` DPM stability.
   - Enables `QEMU_TB_SIZE_MB="2048"`, Vulkan Venus (`QEMU_VIRGL_VENUS="1"` → `cap set 4`), `SHADER_MAX_FRAG_CYCLES="18"` (`fillrate_bottleneck_1080p_risk` in `malioc --format json`), and optional Radeon fillrate capping via `PM_GPU_DPM=low` (drops Nine Sols to `36–40 FPS` worst-case fillrate mode).
 - **Double-JIT (`box64`/`box86`) Final FPS Sign-Off:** See [`profiles/templates/rgvitapro-hardware-ssh.env`](../profiles/templates/rgvitapro-hardware-ssh.env) for deploying `pm-vpad` onto a Wi-Fi-connected physical RG Vita PRO or RK3576/RK3588 KVM SBC (e.g. Radxa ROCK 4D) when benchmarking x86-on-ARM double-JIT games.
 - **CFW:** Official **ROCKNIX RK3576** (`ROCKNIX-RK3576.aarch64-*.img.gz`).
