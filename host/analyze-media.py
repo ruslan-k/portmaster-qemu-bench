@@ -149,6 +149,13 @@ MALI_DRAW_CALL_BUDGET = {
 }
 
 MALI_FBO_SWITCH_BUDGET = 12.0
+MALI_MAX_TEX_DIM = {
+    "Mali-400": 4096,
+    "Mali-450": 4096,
+    "Mali-G31": 8192,
+    "Mali-G52": 8192,
+    "Mali-G57": 8192,
+}
 _COMPOSITOR_COMMS = {"sway", "weston", "cage", "wayfire", "labwc"}
 
 
@@ -158,8 +165,9 @@ def parse_glstats(
     uma_vram_tax_mb: float = 0.0,
     device_ram_mb: float = 0.0,
     prefer_recent: bool = True,
+    mali_core: str = "",
 ) -> dict | None:
-    """Parse per-PID JSON records from guest pm-glstats.so and compute UMA_OOM_RISK."""
+    """Parse per-PID JSON records from guest pm-glstats.so and evaluate Mali/UMA/ext4 risks."""
     entries: list[dict] = []
     for line in (raw_jsonl or "").splitlines():
         line = line.strip()
@@ -189,8 +197,58 @@ def parse_glstats(
     dc_max = float(primary.get("recent_draw_calls_max" if prefer_recent else "draw_calls_max") or primary.get("draw_calls_max") or 0.0)
     fbo_avg = float(primary.get("recent_fbo_switches_avg" if prefer_recent else "fbo_switches_avg") or primary.get("fbo_switches_avg") or 0.0)
     fbo_max = float(primary.get("recent_fbo_switches_max" if prefer_recent else "fbo_switches_max") or primary.get("fbo_switches_max") or 0.0)
+    stalls_avg = float(primary.get("recent_pipeline_stalls_avg" if prefer_recent else "pipeline_stalls_avg") or primary.get("pipeline_stalls_avg") or 0.0)
+    stalls_max = float(primary.get("recent_pipeline_stalls_max" if prefer_recent else "pipeline_stalls_max") or primary.get("pipeline_stalls_max") or 0.0)
     vram_cur = round(float(primary.get("uma_vram_mb") or 0.0), 1)
     vram_peak = round(float(primary.get("uma_vram_peak_mb") or vram_cur), 1)
+
+    max_tex_dim = int(primary.get("max_tex_dim") or 0)
+    d_s3tc = int(primary.get("desktop_tex_s3tc") or 0)
+    d_bptc = int(primary.get("desktop_tex_bptc") or 0)
+    d_rgtc = int(primary.get("desktop_tex_rgtc") or 0)
+    desktop_fmts = {k: v for k, v in (("s3tc", d_s3tc), ("bptc", d_bptc), ("rgtc", d_rgtc)) if v > 0}
+    late_sh = int(primary.get("late_shader_compiles") or 0)
+    late_pr = int(primary.get("late_program_links") or 0)
+    case_mm = primary.get("enoent_case_mismatches") or []
+    enoent_spam = primary.get("enoent_spam") or []
+
+    is_mali = bool(mali_core and mali_core.lower().startswith("mali"))
+    tex_limit = MALI_MAX_TEX_DIM.get(mali_core, 8192 if is_mali else 0)
+    desktop_tex_risk = bool(desktop_fmts) and (is_mali or not mali_core)
+    tex_size_risk = bool(tex_limit > 0 and max_tex_dim > tex_limit)
+    stall_risk = (stalls_avg >= 0.5) or (stalls_max >= 2.0)
+    late_shader_risk = (late_sh >= 5) or (late_pr >= 5)
+
+    warnings: list[str] = []
+    if desktop_tex_risk:
+        fmt_desc = ", ".join(f"{k.upper()}={v}" for k, v in desktop_fmts.items())
+        warnings.append(
+            f"MALI_DESKTOP_TEX_RISK: uploaded desktop-compressed textures ({fmt_desc}); "
+            f"real {mali_core or 'Mali'} GLES lacks hardware BC/S3TC/BPTC (expect GL_INVALID_ENUM or black sprites)"
+        )
+    if tex_size_risk:
+        warnings.append(
+            f"MALI_TEX_SIZE_RISK: max texture dimension {max_tex_dim}px exceeds {mali_core} GL_MAX_TEXTURE_SIZE ({tex_limit}px)"
+        )
+    if stall_risk:
+        warnings.append(
+            f"MALI_PIPELINE_STALL_RISK: {stalls_avg:.2f} stalls/frame (max {stalls_max:.0f}; "
+            f"glReadPixels={int(primary.get('readpixels_total') or 0)}, glFinish={int(primary.get('glfinish_total') or 0)})"
+        )
+    if late_shader_risk:
+        warnings.append(
+            f"LATE_SHADER_STUTTER_RISK: {late_sh} shaders / {late_pr} programs compiled during active gameplay (frame >= 120)"
+        )
+    if case_mm:
+        warnings.append(
+            f"CASE_MISMATCH_ENOENT: {len(case_mm)} asset path(s) failed ENOENT on ext4 but exist under different case "
+            f"(e.g. {case_mm[0].get('requested')} -> {case_mm[0].get('actual')})"
+        )
+    if enoent_spam:
+        warnings.append(
+            f"ENOENT_POLL_SPAM: {len(enoent_spam)} missing port path(s) polled >=20x "
+            f"(top: {enoent_spam[0].get('path')} x{enoent_spam[0].get('count')})"
+        )
 
     out: dict = {
         "process": str(primary.get("comm") or "unknown"),
@@ -200,12 +258,29 @@ def parse_glstats(
         "draw_calls_max": round(dc_max, 1),
         "fbo_switches_avg": round(fbo_avg, 1),
         "fbo_switches_max": round(fbo_max, 1),
+        "pipeline_stalls_avg": round(stalls_avg, 2),
+        "pipeline_stalls_max": round(stalls_max, 1),
+        "readpixels_total": int(primary.get("readpixels_total") or 0),
+        "glfinish_total": int(primary.get("glfinish_total") or 0),
+        "max_tex_dim": max_tex_dim,
+        "desktop_tex_formats": desktop_fmts,
+        "shaders_compiled_total": int(primary.get("shaders_compiled_total") or 0),
+        "programs_linked_total": int(primary.get("programs_linked_total") or 0),
+        "late_shader_compiles": late_sh,
+        "late_program_links": late_pr,
         "estimated_uma_vram_mb": vram_cur,
         "estimated_uma_vram_peak_mb": vram_peak,
         "tex_mb": round(float(primary.get("tex_mb") or 0.0), 1),
         "buf_mb": round(float(primary.get("buf_mb") or 0.0), 1),
         "rb_mb": round(float(primary.get("rb_mb") or 0.0), 1),
         "uma_oom_risk": False,
+        "desktop_tex_compression_risk": desktop_tex_risk,
+        "tex_size_limit_risk": tex_size_risk,
+        "pipeline_stall_risk": stall_risk,
+        "late_shader_stutter_risk": late_shader_risk,
+        "enoent_ports_total": int(primary.get("enoent_ports_total") or 0),
+        "enoent_case_mismatches": case_mm,
+        "enoent_spam": enoent_spam,
     }
 
     if mem_avail_mb is not None and mem_avail_mb >= 0.0:
@@ -214,15 +289,78 @@ def parse_glstats(
         out["estimated_hw_mem_avail_mb"] = est_hw_avail
         out["uma_oom_risk"] = bool(oom_risk)
         if oom_risk:
-            out["uma_oom_warning"] = (
+            w = (
                 f"UMA_OOM_RISK: peak VRAM {vram_peak:.1f} MB leaves ~{est_hw_avail:.0f} MB on physical device "
                 f"(guest MemAvailable={mem_avail_mb:.0f} MB + static_tax={uma_vram_tax_mb:.0f} MB)"
             )
+            out["uma_oom_warning"] = w
+            warnings.append(w)
     elif device_ram_mb > 0.0 and vram_peak > device_ram_mb * 0.55:
         out["uma_oom_risk"] = True
-        out["uma_oom_warning"] = (
-            f"UMA_OOM_RISK: peak VRAM {vram_peak:.1f} MB exceeds 55% of {device_ram_mb:.0f} MB device RAM"
+        w = f"UMA_OOM_RISK: peak VRAM {vram_peak:.1f} MB exceeds 55% of {device_ram_mb:.0f} MB device RAM"
+        out["uma_oom_warning"] = w
+        warnings.append(w)
+
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def analyze_io_streaming(
+    read_bytes_delta: int,
+    read_ios_delta: int,
+    dt_sec: float,
+    sd_bps_read: int = 35_000_000,
+    sd_iops: int = 1500,
+) -> dict | None:
+    """Evaluate steady-state block-layer disk streaming (/sys/block/*/stat) vs microSD card budget."""
+    if dt_sec < 1.0 or read_bytes_delta < 0 or read_ios_delta < 0:
+        return None
+    read_mb_s = round(read_bytes_delta / (1048576.0 * dt_sec), 2)
+    read_iops = round(read_ios_delta / dt_sec, 1)
+    budget_mb_s = round(max(12.0, min(35.0, (max(1, sd_bps_read) * 0.75) / 1e6)), 1)
+    budget_iops = round(max(600.0, min(2000.0, max(1, sd_iops) * 0.75)), 0)
+    risk = (read_mb_s > budget_mb_s) or (read_iops > budget_iops)
+    out: dict = {
+        "window_sec": round(dt_sec, 1),
+        "read_mb_s": read_mb_s,
+        "read_iops": read_iops,
+        "sd_read_budget_mb_s": budget_mb_s,
+        "sd_iops_budget": budget_iops,
+        "sdcard_streaming_risk": risk,
+    }
+    if risk:
+        out["warning"] = (
+            f"SDCARD_STREAMING_RISK: sustained {read_mb_s:.1f} MB/s & {read_iops:.0f} block read IOPS "
+            f"(budget {budget_mb_s:.1f} MB/s, {budget_iops:.0f} IOPS) — may stutter on A1 microSD"
         )
+    return out
+
+
+def parse_qmp_jit_info(raw_text: str, baseline: dict | None = None) -> dict:
+    """Parse QEMU HMP `info jit` output into structured TCG JIT / SMC invalidation telemetry."""
+    def _m_int(pat: str) -> int | None:
+        m = re.search(pat, raw_text)
+        return int(m.group(1)) if m else None
+
+    m_gen = re.search(r"gen code size\s+(\d+)\s*/\s*(\d+)", raw_text)
+    used_mb = round(int(m_gen.group(1)) / 1048576.0, 1) if m_gen else None
+    max_mb = round(int(m_gen.group(2)) / 1048576.0, 1) if m_gen else None
+
+    out: dict = {
+        "code_gen_used_mb": used_mb,
+        "code_gen_max_mb": max_mb,
+        "tb_count": _m_int(r"TB count\s+(\d+)"),
+        "tb_flush_count": _m_int(r"TB flush count\s+(\d+)"),
+        "tb_invalidate_count": _m_int(r"TB invalidate count\s+(\d+)"),
+        "tlb_full_flushes": _m_int(r"TLB full flushes\s+(\d+)"),
+        "tlb_partial_flushes": _m_int(r"TLB partial flushes\s+(\d+)"),
+        "tlb_elided_flushes": _m_int(r"TLB elided flushes\s+(\d+)"),
+    }
+    if isinstance(baseline, dict):
+        for k in ("tb_count", "tb_flush_count", "tb_invalidate_count", "tlb_full_flushes"):
+            if out.get(k) is not None and baseline.get(k) is not None:
+                out[f"{k}_delta"] = max(0, int(out[k]) - int(baseline[k]))
     return out
 
 
@@ -257,12 +395,18 @@ def estimate_hw_fps(
     high_draws = dc_avg > dc_budget
     high_fbos = fbo_avg > MALI_FBO_SWITCH_BUDGET
     uma_oom = bool(gs.get("uma_oom_risk"))
+    pipe_stall = bool(gs.get("pipeline_stall_risk"))
+    desk_tex = bool(gs.get("desktop_tex_compression_risk"))
+    tex_size = bool(gs.get("tex_size_limit_risk"))
     gpu_caution = bool(
         sv.get("fillrate_bottleneck_1080p_risk")
         or sv.get("heavy_fragment_shaders")
         or sv.get("stack_spilling_shaders")
         or high_draws
         or high_fbos
+        or pipe_stall
+        or desk_tex
+        or tex_size
     )
     note = (
         f"CPU-bound projection (AOT {scale_aot:.2f}x / JIT {scale_jit:.2f}x, capped at {cap} Hz); "
@@ -272,6 +416,12 @@ def estimate_hw_fps(
         note += f" High draw-call load ({dc_avg:.0f}/frame > {dc_budget:.0f} budget for {gpu_label})."
     if high_fbos:
         note += f" High FBO switches ({fbo_avg:.1f}/frame > {MALI_FBO_SWITCH_BUDGET:.0f}, Mali TBDR tile-flush risk)."
+    if pipe_stall:
+        note += f" Synchronous mid-frame stalls ({float(gs.get('pipeline_stalls_avg') or 0.0):.2f}/frame glReadPixels/glFinish)."
+    if desk_tex:
+        note += " Desktop-compressed textures (S3TC/BPTC/RGTC) detected — unsupported on native Mali GLES."
+    if tex_size:
+        note += f" Texture size {gs.get('max_tex_dim')}px exceeds {gpu_label} hardware limit."
     if uma_oom:
         note += f" {gs.get('uma_oom_warning', 'UMA_OOM_RISK detected')}."
     out = {
@@ -823,6 +973,21 @@ def qmp_listvm(qmp_sock: str) -> list[str]:
     return names
 
 
+def qmp_jit_stats(qmp_sock: str, baseline_path: str = "") -> dict:
+    rep = _qmp_exec(
+        qmp_sock,
+        [{"execute": "human-monitor-command", "arguments": {"command-line": "info jit"}}],
+        timeout=8.0,
+    )[0]["return"]
+    base = None
+    if baseline_path and os.path.isfile(baseline_path):
+        try:
+            base = json.loads(Path(baseline_path).read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            base = None
+    return parse_qmp_jit_info(rep, base)
+
+
 def vpad_run(vpad_sock: str, qmp_sock: str, workdir: str, actions_b64: str) -> dict:
     """Execute gamepad/mouse/keyboard actions & capture checkpoints directly over virtio-serial (<1ms, zero SSH)."""
     if not os.path.exists(vpad_sock):
@@ -984,6 +1149,16 @@ if __name__ == "__main__":
         print(json.dumps(qmp_delvm(sys.argv[2], sys.argv[3])))
     elif mode == "qmp_listvm":
         print(json.dumps(qmp_listvm(sys.argv[2])))
+    elif mode == "qmp_jit":
+        base_p = sys.argv[3] if len(sys.argv) > 3 else ""
+        print(json.dumps(qmp_jit_stats(sys.argv[2], base_p)))
+    elif mode == "io_stream":
+        rb = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+        ri = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+        dt = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+        sd = int(sys.argv[5]) if len(sys.argv) > 5 else 35_000_000
+        si = int(sys.argv[6]) if len(sys.argv) > 6 else 1500
+        print(json.dumps(analyze_io_streaming(rb, ri, dt, sd, si)))
     elif mode == "vpad_run":
         print(json.dumps(vpad_run(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])))
     elif mode == "encode_frame":
@@ -1032,7 +1207,8 @@ if __name__ == "__main__":
         uma_tax = float(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] not in ("", "null") else 0.0
         dev_ram = float(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] not in ("", "null") else 0.0
         recent = (sys.argv[6] != "0") if len(sys.argv) > 6 else True
-        print(json.dumps(parse_glstats(raw, mem_avail, uma_tax, dev_ram, recent)))
+        mali = sys.argv[7] if len(sys.argv) > 7 else ""
+        print(json.dumps(parse_glstats(raw, mem_avail, uma_tax, dev_ram, recent, mali)))
     elif mode == "hw_fps_est":
         fps_obj = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] not in ("", "null") else None
         cal_obj = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] not in ("", "null") else None

@@ -28,6 +28,11 @@ for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
   [[ -w "$f" ]] && echo "$EPP" > "$f" 2>/dev/null || true
 done
 
+echo "[tune-host] Tightening CFS bandwidth slice to 1000 us (matches 4 ms sub-frame cgroup quotas)..."
+if [[ -w /proc/sys/kernel/sched_cfs_bandwidth_slice_us ]]; then
+  echo 1000 > /proc/sys/kernel/sched_cfs_bandwidth_slice_us 2>/dev/null || true
+fi
+
 echo "[tune-host] Configuring GPU DPM permissions (0664 video) & headless stability level=${GPU_DPM}..."
 for p in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
   [[ -e "$p" ]] || continue
@@ -40,4 +45,4 @@ for p in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
   fi
 done
 
-echo "[tune-host] Done. cpu0 EPP=$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo n/a) | card0 DPM=$(cat /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || echo n/a)"
+echo "[tune-host] Done. cpu0 EPP=$(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo n/a) | cfs_slice=$(cat /proc/sys/kernel/sched_cfs_bandwidth_slice_us 2>/dev/null || echo n/a)us | card0 DPM=$(cat /sys/class/drm/card0/device/power_dpm_force_performance_level 2>/dev/null || echo n/a)"

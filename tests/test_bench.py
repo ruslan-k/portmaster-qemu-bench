@@ -642,7 +642,11 @@ class TestCalibrationAndProbe(unittest.TestCase):
                  str(REPO_ROOT / "guest" / "pm-glstats.c"), "-o", str(so_path), "-ldl", "-lpthread"],
                 check=True,
             )
-            # Minimal mock EGL/GLES library + app using direct calls, eglGetProcAddress, AND dlopen/dlsym
+            # Minimal mock EGL/GLES library + app using direct calls, eglGetProcAddress, Mali traps & ENOENT cases
+            ports_dir = t / "ports"
+            (ports_dir / "mygame" / "audio").mkdir(parents=True)
+            (ports_dir / "mygame" / "audio" / "hit.wav").write_bytes(b"RIFF")
+
             (t / "mockgl.c").write_text(
                 "#include <stddef.h>\n"
                 "#include <stdint.h>\n"
@@ -654,16 +658,26 @@ class TestCalibrationAndProbe(unittest.TestCase):
                 "void glBindTexture(unsigned int t, unsigned int id) { (void)t; (void)id; }\n"
                 "void glBindBuffer(unsigned int t, unsigned int id) { (void)t; (void)id; }\n"
                 "void glTexImage2D(unsigned int t, int l, int ifmt, int w, int h, int b, unsigned int f, unsigned int ty, const void *p) { (void)t;(void)l;(void)ifmt;(void)w;(void)h;(void)b;(void)f;(void)ty;(void)p; }\n"
+                "void glCompressedTexImage2D(unsigned int t, int l, unsigned int ifmt, int w, int h, int b, int sz, const void *p) { (void)t;(void)l;(void)ifmt;(void)w;(void)h;(void)b;(void)sz;(void)p; }\n"
                 "void glBufferData(unsigned int t, ptrdiff_t sz, const void *d, unsigned int u) { (void)t;(void)sz;(void)d;(void)u; }\n"
                 "void glDeleteTextures(int n, const unsigned int *ids) { (void)n; (void)ids; }\n"
+                "void glReadPixels(int x, int y, int w, int h, unsigned int f, unsigned int ty, void *p) { (void)x;(void)y;(void)w;(void)h;(void)f;(void)ty;(void)p; }\n"
+                "void glFinish(void) {}\n"
+                "void glCompileShader(unsigned int s) { (void)s; }\n"
+                "void glLinkProgram(unsigned int p) { (void)p; }\n"
                 "void (*eglGetProcAddress(const char *name))(void) {\n"
                 "  if (strcmp(name, \"glDrawElements\") == 0) return (void(*)(void))glDrawElements;\n"
+                "  if (strcmp(name, \"glReadPixels\") == 0) return (void(*)(void))glReadPixels;\n"
+                "  if (strcmp(name, \"glCompileShader\") == 0) return (void(*)(void))glCompileShader;\n"
                 "  return NULL;\n"
                 "}\n"
             )
             (t / "driver.c").write_text(
                 "#include <dlfcn.h>\n"
+                "#include <fcntl.h>\n"
                 "#include <stddef.h>\n"
+                "#include <stdio.h>\n"
+                "#include <unistd.h>\n"
                 "extern unsigned int eglSwapBuffers(void *, void *);\n"
                 "extern void (*eglGetProcAddress(const char *))(void);\n"
                 "extern void glDrawArrays(unsigned int, int, int);\n"
@@ -671,22 +685,38 @@ class TestCalibrationAndProbe(unittest.TestCase):
                 "extern void glBindTexture(unsigned int, unsigned int);\n"
                 "extern void glBindBuffer(unsigned int, unsigned int);\n"
                 "extern void glTexImage2D(unsigned int, int, int, int, int, int, unsigned int, unsigned int, const void *);\n"
+                "extern void glCompressedTexImage2D(unsigned int, int, unsigned int, int, int, int, int, const void *);\n"
                 "extern void glBufferData(unsigned int, ptrdiff_t, const void *, unsigned int);\n"
                 "extern void glDeleteTextures(int, const unsigned int *);\n"
-                "int main(void) {\n"
+                "extern void glFinish(void);\n"
+                "extern void glLinkProgram(unsigned int);\n"
+                "int main(int argc, char **argv) {\n"
+                "  (void)argc;\n"
                 "  void (*draw_el)(unsigned int, int, unsigned int, const void *) = (void(*)(unsigned int, int, unsigned int, const void *))eglGetProcAddress(\"glDrawElements\");\n"
+                "  void (*read_px)(int, int, int, int, unsigned int, unsigned int, void *) = (void(*)(int, int, int, int, unsigned int, unsigned int, void *))eglGetProcAddress(\"glReadPixels\");\n"
+                "  void (*comp_sh)(unsigned int) = (void(*)(unsigned int))eglGetProcAddress(\"glCompileShader\");\n"
                 "  glBindTexture(0x0DE1, 1); glTexImage2D(0x0DE1, 0, 0x8058, 1024, 1024, 0, 0x1908, 0x1401, NULL); /* 4 MB */\n"
                 "  glBindTexture(0x0DE1, 2); glTexImage2D(0x0DE1, 0, 0x8058, 1024, 1024, 0, 0x1908, 0x1401, NULL); /* 4 MB */\n"
+                "  glBindTexture(0x0DE1, 3); glCompressedTexImage2D(0x0DE1, 0, 0x8E8C, 16384, 512, 0, 1048576, NULL); /* BC7 + >8192px, 1 MB */\n"
                 "  glBindBuffer(0x8892, 10); glBufferData(0x8892, 2 * 1024 * 1024, NULL, 0); /* 2 MB */\n"
-                "  for (int f = 0; f < 4; f++) {\n"
+                "  comp_sh(1); glLinkProgram(1);\n"
+                "  /* Trigger Windows->Linux ext4 case mismatch & ENOENT spam under ports dir */\n"
+                "  char p1[512], p2[512];\n"
+                "  snprintf(p1, sizeof(p1), \"%s/mygame/Audio/Hit.wav\", argv[1]);\n"
+                "  snprintf(p2, sizeof(p2), \"%s/mygame/missing.dat\", argv[1]);\n"
+                "  FILE *f0 = fopen(p1, \"rb\"); if (f0) fclose(f0);\n"
+                "  for (int k = 0; k < 25; k++) { int fd = open(p2, O_RDONLY); if (fd >= 0) close(fd); }\n"
+                "  for (int f = 0; f < 125; f++) {\n"
                 "    glBindFramebuffer(0x8D40, 1);\n"
                 "    glDrawArrays(4, 0, 6);\n"
                 "    draw_el(4, 36, 0x1403, NULL);\n"
                 "    glBindFramebuffer(0x8D40, 0);\n"
                 "    draw_el(4, 6, 0x1403, NULL);\n"
+                "    if (f == 0) { read_px(0, 0, 4, 4, 0x1908, 0x1401, NULL); glFinish(); }\n"
+                "    if (f >= 120) { comp_sh((unsigned int)f); glLinkProgram((unsigned int)f); }\n"
                 "    eglSwapBuffers(NULL, NULL);\n"
                 "  }\n"
-                "  unsigned int del = 2; glDeleteTextures(1, &del); /* drops live VRAM 10 -> 6 MB, peak stays 10 MB */\n"
+                "  unsigned int del = 2; glDeleteTextures(1, &del); /* drops live VRAM 11 -> 7 MB, peak stays 11 MB */\n"
                 "  return 0;\n"
                 "}\n"
             )
@@ -695,16 +725,76 @@ class TestCalibrationAndProbe(unittest.TestCase):
                 ["gcc", str(t / "driver.c"), str(mock_gl), f"-Wl,-rpath,{t}", "-ldl", "-o", str(driver)],
                 check=True,
             )
-            env = {**os.environ, "LD_PRELOAD": str(so_path), "PM_GLSTATS_DIR": str(out_dir)}
-            subprocess.run([str(driver)], env=env, check=True, timeout=10)
+            env = {
+                **os.environ,
+                "LD_PRELOAD": str(so_path),
+                "PM_GLSTATS_DIR": str(out_dir),
+                "PM_GLSTATS_PORTS_DIR": str(ports_dir),
+            }
+            subprocess.run([str(driver), str(ports_dir)], env=env, check=True, timeout=10)
             files = list(out_dir.glob("stats.*.json"))
             self.assertEqual(len(files), 1)
-            data = json.loads(files[0].read_text())
-            self.assertEqual(data["frames"], 4)
+            raw_json = files[0].read_text()
+            data = json.loads(raw_json)
+            self.assertEqual(data["frames"], 125)
             self.assertAlmostEqual(data["draw_calls_avg"], 3.0, places=1)
             self.assertAlmostEqual(data["fbo_switches_avg"], 2.0, places=1)
-            self.assertAlmostEqual(data["uma_vram_peak_mb"], 10.0, places=1)
-            self.assertAlmostEqual(data["uma_vram_mb"], 6.0, places=1)
+            self.assertAlmostEqual(data["uma_vram_peak_mb"], 11.0, places=1)
+            self.assertAlmostEqual(data["uma_vram_mb"], 7.0, places=1)
+            self.assertEqual(data["max_tex_dim"], 16384)
+            self.assertEqual(data["desktop_tex_bptc"], 1)
+            self.assertEqual(data["readpixels_total"], 1)
+            self.assertEqual(data["glfinish_total"], 1)
+            self.assertEqual(data["late_shader_compiles"], 5)
+            self.assertEqual(data["late_program_links"], 5)
+            self.assertEqual(len(data["enoent_case_mismatches"]), 1)
+            self.assertEqual(data["enoent_case_mismatches"][0]["requested"], "mygame/Audio/Hit.wav")
+            self.assertEqual(data["enoent_case_mismatches"][0]["actual"], "mygame/audio/hit.wav")
+            self.assertEqual(len(data["enoent_spam"]), 1)
+            self.assertEqual(data["enoent_spam"][0]["count"], 25)
+
+            # Verify analyze_media.parse_glstats raises all Mali + ext4 risk flags
+            parsed = analyze_media.parse_glstats(raw_json, mem_avail_mb=400.0, uma_vram_tax_mb=200.0, device_ram_mb=1024.0, prefer_recent=False, mali_core="Mali-G52")
+            self.assertTrue(parsed["desktop_tex_compression_risk"])
+            self.assertTrue(parsed["tex_size_limit_risk"])
+            self.assertTrue(parsed["pipeline_stall_risk"])
+            self.assertTrue(parsed["late_shader_stutter_risk"])
+            self.assertTrue(any("MALI_DESKTOP_TEX_RISK" in w for w in parsed["warnings"]))
+            self.assertTrue(any("MALI_TEX_SIZE_RISK" in w for w in parsed["warnings"]))
+            self.assertTrue(any("CASE_MISMATCH_ENOENT" in w for w in parsed["warnings"]))
+            self.assertTrue(any("ENOENT_POLL_SPAM" in w for w in parsed["warnings"]))
+
+    def test_qmp_jit_parser_and_io_streaming_risk(self):
+        sample_jit = (
+            "Accelerator settings:\n"
+            "Translation buffer state:\n"
+            "gen code size       349343107/2147155968\n"
+            "TB count            660504\n"
+            "Statistics:\n"
+            "TB flush count      0\n"
+            "TB invalidate count 13608\n"
+            "TLB full flushes    0\n"
+            "TLB partial flushes 91695\n"
+            "TLB elided flushes  521744\n"
+        )
+        base = {"tb_count": 400000, "tb_flush_count": 0, "tb_invalidate_count": 10000, "tlb_full_flushes": 0}
+        jit = analyze_media.parse_qmp_jit_info(sample_jit, base)
+        self.assertAlmostEqual(jit["code_gen_used_mb"], 333.2, places=1)
+        self.assertEqual(jit["tb_invalidate_count"], 13608)
+        self.assertEqual(jit["tb_invalidate_count_delta"], 3608)
+        self.assertEqual(jit["tb_flush_count_delta"], 0)
+
+        # Safe block-layer streaming vs microSD streaming risk
+        io_ok = analyze_media.analyze_io_streaming(read_bytes_delta=4 * 1048576, read_ios_delta=200, dt_sec=10.0, sd_bps_read=22_300_000, sd_iops=1738)
+        self.assertIsNotNone(io_ok)
+        self.assertFalse(io_ok["sdcard_streaming_risk"])
+
+        io_bad = analyze_media.analyze_io_streaming(read_bytes_delta=250 * 1048576, read_ios_delta=25000, dt_sec=10.0, sd_bps_read=22_300_000, sd_iops=1738)
+        self.assertTrue(io_bad["sdcard_streaming_risk"])
+        self.assertIn("SDCARD_STREAMING_RISK", io_bad["warning"])
+
+        # Too short window returns None (avoids burst noise)
+        self.assertIsNone(analyze_media.analyze_io_streaming(1048576, 100, 0.2, 22_300_000, 1738))
 
     def test_templates_include_v46_defaults(self):
         for tpl_name in ("h700-muos.env", "a133p-crossmix.env", "rk3566-rocknix.env", "sm8250-rocknix.env"):
