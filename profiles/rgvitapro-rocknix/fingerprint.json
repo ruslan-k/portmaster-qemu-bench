@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "probe_version": "pm-probe-1.0",
+  "device_tree_model": "Anbernic RG Vita Pro",
+  "abi": {
+    "arch": "aarch64",
+    "kernel_release": "7.3.5",
+    "pagesize": 4096,
+    "max_glibc": "unknown",
+    "compat_armhf": true,
+    "neon_enabled": true,
+    "display_backend": "kmsdrm"
+  },
+  "cpu_clusters": [
+    {
+      "index": 0,
+      "cpus": [0, 1, 2, 3],
+      "count": 4,
+      "capacity": 442,
+      "max_khz": 2016000,
+      "int_mops": 1107.53,
+      "neon_mops": 2068.26,
+      "mem_mbps": 1706.89,
+      "composite_score": 1515.62
+    },
+    {
+      "index": 1,
+      "cpus": [4, 5, 6, 7],
+      "count": 4,
+      "capacity": 1024,
+      "max_khz": 2208000,
+      "int_mops": 1898.79,
+      "neon_mops": 5575.63,
+      "mem_mbps": 3878.01,
+      "composite_score": 3397.69
+    }
+  ],
+  "memory": {
+    "mem_total_mb": 3923,
+    "mem_avail_idle_mb": 3381,
+    "zram_mb": 3923
+  },
+  "storage_ports": {
+    "ok": true,
+    "dir": "/storage/roms/ports",
+    "seq_read_bps": 22310444,
+    "seq_write_bps": 21303817,
+    "rand_4k_iops": 2144.9
+  },
+  "display": {
+    "width": 1080,
+    "height": 1920,
+    "refresh_hz": 60
+  },
+  "gamepad": {
+    "name": "MCU Joypad",
+    "vendor": "0x0000",
+    "product": "0x0000"
+  }
+}

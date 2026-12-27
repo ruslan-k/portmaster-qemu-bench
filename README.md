@@ -57,7 +57,7 @@ For heavy **double-JIT (`box64`/`box86`)** ports or true native speed, `host/sta
 
 | Profile ID | Handheld & SoC | CFW | CPU / RAM (QEMU) | Display | Shader Validator / Exit Hotkey | Status |
 |---|---|---|---|---|---|---|
-| **`rgvitapro-rocknix`** | **Anbernic RG Vita PRO** (RK3576) | **ROCKNIX** | `4× A53 (cap 485, cgroup 48%) + 4× A72 (cap 1024, 1:1 exclusive cores)`, `3328 MiB` 2M HugePages, `tb-size=2048`, Venus | `1920×1080` (16:9) | `malioc:Mali-G52` (≤18 cyc 1080p budget) / `SELECT+START` | **Verified live (53–64 FPS Nine Sols)** |
+| **`rgvitapro-rocknix`** | **Anbernic RG Vita PRO** (RK3576) | **ROCKNIX** | `4× A53 (cap 442/485) + 4× A72 (cap 1024, 1:1 exclusive cores)`, `3248 MiB` calibrated (`±5 MiB`), 2M HugePages, `tb-size=2048`, Venus, `22.3/21.3 MB/s` microSD | `1920×1080` (16:9) | `malioc:Mali-G52` (≤18 cyc 1080p budget) / `SELECT+START` | **Verified live + physical `fingerprint.json` (`η=0.596` on Ryzen 7 255)** |
 | **`r36s-archr`** | **R36S** (Rockchip RK3326) | **Arch-R 3.3.1** | `4× Cortex-A35`, `768 MiB` UMA + `1 GiB` ZRAM (cores `0..1`) | `640×480` (4:3) | `malioc:Mali-G31` / `SELECT+START` | **Verified live** |
 | `rk3566-rocknix` *(template)* | Powkiddy RGB30 / X55 / RG353 | ROCKNIX | `4× Cortex-A55`, `896 MiB` | `720×720` / `1280×720` | `malioc:Mali-G52` / `SELECT+START` | Template |
 | `h700-muos` *(template)* | Anbernic RG35XX Plus / H / SP / RG40XX | muOS (`kmsdrm`) | `4× Cortex-A53`, `896 MiB` | `640×480` | `malioc:Mali-G31` / `GUIDE+START` | Template |
@@ -231,7 +231,8 @@ To keep virtual handheld profiles portable across different worker CPUs and QEMU
   - Weighted engine presets (`balanced`, `vector_heavy`, `logic_heavy`) + damped secant quota solver (`Q_{k+1} = Q_k * (0.3 + 0.7 * S_target / S_guest)`).
   - Automatic `QEMU_RAM_MB` calculation from live idle `MemAvailable` minus resolution-scaled `UMA_VRAM_TAX_MB`, plus microSD `throttle-group` derivation.
   - **`calibration_fidelity` (`η = S_unthrottled / S_target`)** surfaced in `pm_list_profiles` / `pm_session_start` whenever TCG hits host single-thread ceiling (recommending `hardware-ssh` if `η < 0.75`).
-- [ ] **Verified Physical Fingerprint Database**: capture and commit real `fingerprint.json` passports on physical hardware (`r36s-archr`, `rgvitapro-rocknix`, `h700-muos`, `a133p-crossmix`, `rk3566-rocknix`, `sm8250-rocknix`) and validate with `./host/calibrate-slot.py --profile <id> --verify`.
+- [x] **Physical Fingerprint — `rgvitapro-rocknix`** ([`profiles/rgvitapro-rocknix/fingerprint.json`](profiles/rgvitapro-rocknix/fingerprint.json)): captured on real Anbernic RG Vita PRO (`RK3576`, ROCKNIX `7.3.5`, `4×A53 @ 2016 MHz` score `1515.6` + `4×A72 @ 2208 MHz` score `3397.7`, `3923 MiB` RAM / `3381 MiB` idle, `22.3 / 21.3 MB/s` & `2145 IOPS` microSD) and cross-validated 1:1 against real hardware (`QEMU_RAM_MB=3248` within `±5 MiB`, `PM_CPU_FIDELITY=0.596` on Ryzen 7 255).
+- [ ] **Remaining Physical Fingerprint Database**: capture and commit real `fingerprint.json` passports on physical hardware (`r36s-archr`, `h700-muos`, `a133p-crossmix`, `rk3566-rocknix`, `sm8250-rocknix`) and validate with `./host/calibrate-slot.py --profile <id> --verify`.
 
 ## Adding Your Own Device / CFW
 
