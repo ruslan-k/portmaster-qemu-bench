@@ -469,6 +469,23 @@ class TestCalibrationAndProbe(unittest.TestCase):
             self.assertTrue(data["storage_ports"]["ok"])
             self.assertGreater(data["storage_ports"]["seq_read_bps"], 0.0)
 
+    def test_hardware_ssh_frontend_restore_safety(self):
+        cap = (REPO_ROOT / "host" / "capture-fingerprint.sh").read_text()
+        hw = (REPO_ROOT / "host" / "hw-ssh-run.sh").read_text()
+        tpl = (REPO_ROOT / "profiles" / "templates" / "rgvitapro-hardware-ssh.env").read_text()
+
+        for name, txt in (("capture-fingerprint.sh", cap), ("hw-ssh-run.sh", hw)):
+            self.assertIn("essway", txt, f"{name} must auto-detect ROCKNIX essway.service")
+            self.assertIn("trap restore_frontend EXIT INT TERM", txt, f"{name} must install host-side restore trap")
+            self.assertIn("systemctl is-active --quiet", txt, f"{name} must verify frontend is active after restore")
+            self.assertIsNone(
+                re.search(r"^\s*[^#\n]*\bpkill\b[^\n]*-f\b", txt, re.MULTILINE),
+                f"{name} must not use self-killing pkill -f over SSH",
+            )
+
+        self.assertIn('GUEST_LAUNCHER_SVC="essway"', tpl)
+        self.assertIn("PROFILE_RESTORE_CMD=", tpl)
+
 
 if __name__ == "__main__":
     unittest.main()
