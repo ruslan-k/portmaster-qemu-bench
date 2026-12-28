@@ -17,6 +17,12 @@
  *   zig cc -target aarch64-linux-gnu.2.28 -shared -fPIC -O2 -s -Wall -Wextra -Werror \
  *     guest/pm-glstats.c -o pm-glstats.aarch64.so -ldl -lpthread
  */
+#ifdef _TIME_BITS
+#undef _TIME_BITS
+#endif
+#ifdef _FILE_OFFSET_BITS
+#undef _FILE_OFFSET_BITS
+#endif
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -293,11 +299,13 @@ static uint32_t g_comp_fmts_masked = 0;
 /* Real function pointer cache */
 static void *(*real_dlsym_fn)(void *, const char *) = NULL;
 static int (*real_open)(const char *, int, ...) = NULL;
-static int (*real_open64)(const char *, int, ...) = NULL;
 static int (*real_openat)(int, const char *, int, ...) = NULL;
-static int (*real_openat64)(int, const char *, int, ...) = NULL;
 static FILE *(*real_fopen)(const char *, const char *) = NULL;
+#if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
+static int (*real_open64)(const char *, int, ...) = NULL;
+static int (*real_openat64)(int, const char *, int, ...) = NULL;
 static FILE *(*real_fopen64)(const char *, const char *) = NULL;
+#endif
 
 static egl_proc_t (*real_eglGetProcAddress)(const char *) = NULL;
 static EGLBoolean (*real_eglBindAPI)(EGLenum) = NULL;
@@ -1230,6 +1238,7 @@ int open(const char *pathname, int flags, ...) {
     return fd;
 }
 
+#if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
 int open64(const char *pathname, int flags, ...) {
     RESOLVE_LIBC(open64);
     mode_t mode = 0;
@@ -1244,6 +1253,7 @@ int open64(const char *pathname, int flags, ...) {
     if (fd < 0 && errno == ENOENT && !(flags & O_CREAT)) record_enoent(AT_FDCWD, pathname);
     return fd;
 }
+#endif
 
 int openat(int dirfd, const char *pathname, int flags, ...) {
     RESOLVE_LIBC(openat);
@@ -1260,6 +1270,7 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     return fd;
 }
 
+#if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
 int openat64(int dirfd, const char *pathname, int flags, ...) {
     RESOLVE_LIBC(openat64);
     mode_t mode = 0;
@@ -1274,6 +1285,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
     if (fd < 0 && errno == ENOENT && !(flags & O_CREAT)) record_enoent(dirfd, pathname);
     return fd;
 }
+#endif
 
 FILE *fopen(const char *pathname, const char *mode) {
     RESOLVE_LIBC(fopen);
@@ -1283,6 +1295,7 @@ FILE *fopen(const char *pathname, const char *mode) {
     return fp;
 }
 
+#if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
 FILE *fopen64(const char *pathname, const char *mode) {
     RESOLVE_LIBC(fopen64);
     if (!real_fopen64) { errno = ENOSYS; return NULL; }
@@ -1290,6 +1303,7 @@ FILE *fopen64(const char *pathname, const char *mode) {
     if (!fp && errno == ENOENT && mode && mode[0] == 'r') record_enoent(AT_FDCWD, pathname);
     return fp;
 }
+#endif
 
 /* ---- Exported GLES / EGL hooks ---- */
 
