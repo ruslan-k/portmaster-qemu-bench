@@ -15,20 +15,21 @@ description: >-
   port (native, SDL2, Unity, Godot, GameMaker, Mono, or Box64).
 ---
 
-# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.9)
+# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.10)
 
 ## 1. Static Pre-Flight First (`pm_lint_port`)
 Always run `pm_lint_port(source_path=..., profile="<target_profile>")` before booting a VM. Fix all static errors and warnings first:
 - CRLF endings, symlinks, `.gitkeep` files, exFAT↔ext4 case collisions, `shellcheck -S error`.
 - Mandatory `control.txt` / `get_controls` / `pm_finish`, `port.json` `attr.runtime` and `attr.arch` ELF `e_machine` alignment.
 - **`gptokeyb` / `gptokeyb2` static audit**: catches missing background `&`, broken or case-mismatched `-c <file.gptk>` paths on ext4, `.sh` wrapper targets, and process names exceeding Linux's 15-byte `/proc/<pid>/comm` limit (`TASK_COMM_LEN - 1`).
+- **Dual-SD & `DT_NEEDED` audit**: flags hardcoded `/roms/ports` / `/storage/roms/ports` paths (use `$GAMEDIR` / `$directory`) and unresolved `DT_NEEDED` shared libraries missing from port `libs/` that may not exist on minimal CFWs (muOS/CrossMix).
 - **Forbidden system GPU/display driver libs** (`libEGL.so*`, `libGLESv2.so*`, `libgbm.so*`, `libdrm.so*`, `libwayland-client.so*`, `libmali.so*`) accidentally bundled in `libs/` — breaks real handheld `libmali`/Wayland even when Mesa in QEMU tolerates them.
 - Hardcoded build-host `RPATH`/`RUNPATH` (`/home/...`, `/tmp/...`), `MAX_GLIBC_VER` ceiling, and `$HOME/.config` save leaks missing `bind_directories`.
 
-## 2. Smart Session Start & Default Mali-Strict Mode
+## 2. Smart Session Start & Default Mali-Strict Mode (GLES + Vulkan Venus)
 - Small ports (< 300 MB): pass `source_path` directly (guest `drop_caches` runs automatically after tar unpack).
 - Large ports (>= 500 MB): stage once via `make-port-disk.sh` and launch in ~0.1s with `port_disk="<name>"`.
-- **`PM_MALI_STRICT=1` is enabled by default on all Mali profiles** (override with `env={"PM_MALI_STRICT": "0"}` only for rare debug runs): hides VirGL `S3TC`/`DXT`/`BPTC`/`RGTC`/`LATC` extensions AND `GL_COMPRESSED_TEXTURE_FORMATS` enum values, clamps `GL_MAX_TEXTURE_SIZE` (`8192` Bifrost / `4096` Utgard), and rejects `eglBindAPI(EGL_OPENGL_API)` unless `PM_ALLOW_DESKTOP_GL=1` is set.
+- **`PM_MALI_STRICT=1` is enabled by default on all Mali profiles** (disabled on Adreno `sm8250-rocknix`, overridable via `env={"PM_MALI_STRICT": "0"}`): hides VirGL `S3TC`/`DXT`/`BPTC`/`RGTC`/`LATC` extensions + `GL_COMPRESSED_TEXTURE_FORMATS`, masks Vulkan `textureCompressionBC` + BC1..BC7 format properties, clamps `GL_MAX_TEXTURE_SIZE`/`maxImageDimension2D` (`8192` Bifrost / `4096` Utgard), and rejects `eglBindAPI(EGL_OPENGL_API)` unless `PM_ALLOW_DESKTOP_GL=1` is set. Also tracks Vulkan render passes (`fbo_switches_avg`), splits mapped vs unmapped `vk_vram` in `UMA_OOM_RISK`, and auto-scrubs `LD_PRELOAD` for `box64`/`box86` internal loaders.
 - **Parallel cross-profile sessions:** `rgvitapro-rocknix` and `tsps-spruce` share host physical cores `4..7`; `session-ctl.sh` serializes active steps via a cross-profile `flock` and flags `CPU_CORE_CONTENTION` if two unpaused `accurate` sessions overlap — always use `freeze_on_think: true` when keeping both open.
 - Iterate via `pm_session_patch` + `pm_session_relaunch`; save warm shader/progress checkpoints with `pm_session_checkpoint`.
 
@@ -60,6 +61,8 @@ Inspect `gl_stats`, `io_streaming`, `estimated_hw_fps`, `tcg_jit_summary`, and `
 | `SDCARD_STREAMING_RISK` | Block-layer `read_mb_s` or `read_iops` exceeds 75% of real microSD budget | Repackage large streaming audio/asset bundles into smaller chunks or preload hot banks |
 | `TCG_TB_PRESSURE` | QEMU `code_gen_buffer >= 85%` or `tb_flush_count_delta > 0` | Raise `QEMU_TB_SIZE_MB` (1024/2048) in `profile.env` (host-only RAM) |
 | `CPU_CORE_CONTENTION` | Two unpaused `accurate` sessions overlap host cores `4..7` | Use `freeze_on_think: true` or close the overlapping session for repeatable FPS/p99 |
+| `MAGENTA_SHADER_FALLBACK_RISK` | `>= 0.5%` of frame is pure `#FF00FF` (Unity `Hidden/InternalErrorShader`) despite `shader_errors: 0` | Inspect/patch missing GLES3/Vulkan shader variants in AssetBundle |
+| `AUDIO_STATIC_NOISE_RISK` | Full-scale PCM clipping (`clip_ratio >= 15%`), DC offset, or loud white noise (`F32LE -> S16LE` mismatch) | Fix audio sample format / ALSA sink / ARM Vorbis/ADPCM decoder |
 
 ## 6. Mandatory Relaunch, A/B Diff, Teardown & Hardware Cross-Check
 1. Run `pm_session_relaunch` once to confirm save persistence, `.installed` idempotency, and clean exit.

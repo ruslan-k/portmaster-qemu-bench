@@ -51,13 +51,15 @@ typedef unsigned int EGLenum;
 typedef int32_t EGLint;
 typedef void (*egl_proc_t)(void);
 
-/* Minimal Vulkan ABI types (zero vulkan/vulkan.h build dependency, 32/64-bit exact) */
+/* Minimal Vulkan ABI types (zero vulkan/vulkan.h build dependency, Khronos 32/64-bit exact) */
 typedef int32_t  pm_VkResult;
 typedef void    *pm_VkInstance;
+typedef void    *pm_VkPhysicalDevice;
 typedef void    *pm_VkDevice;
 typedef void    *pm_VkQueue;
 typedef void    *pm_VkCommandBuffer;
 typedef uint64_t pm_VkDeviceMemory;
+typedef uint64_t pm_VkImage;
 typedef void   (*pm_PFN_vkVoidFunction)(void);
 
 typedef struct {
@@ -66,6 +68,72 @@ typedef struct {
     uint64_t    allocationSize;
     uint32_t    memoryTypeIndex;
 } pm_VkMemoryAllocateInfo;
+
+/* VkPhysicalDeviceFeatures: 55 VkBool32 fields; index 22 == textureCompressionBC */
+typedef struct {
+    uint32_t fields[55];
+} pm_VkPhysicalDeviceFeatures;
+
+typedef struct {
+    uint32_t sType;
+    void    *pNext;
+    pm_VkPhysicalDeviceFeatures features;
+} pm_VkPhysicalDeviceFeatures2;
+
+/* Prefix of VkPhysicalDeviceLimits (uint64_t ensures exact 8-byte alignment across x86_64/aarch64/armhf) */
+typedef struct {
+    uint32_t maxImageDimension1D;
+    uint32_t maxImageDimension2D;
+    uint32_t maxImageDimension3D;
+    uint32_t maxImageDimensionCube;
+    uint32_t maxImageArrayLayers;
+    uint32_t _pad_u32[6];
+    uint64_t bufferImageGranularity;
+} pm_VkPhysicalDeviceLimitsPrefix;
+
+typedef struct {
+    uint32_t apiVersion;
+    uint32_t driverVersion;
+    uint32_t vendorID;
+    uint32_t deviceID;
+    uint32_t deviceType;
+    char     deviceName[256];
+    uint8_t  pipelineCacheUUID[16];
+    pm_VkPhysicalDeviceLimitsPrefix limits;
+} pm_VkPhysicalDevicePropertiesPrefix;
+
+typedef struct {
+    uint32_t sType;
+    void    *pNext;
+    pm_VkPhysicalDevicePropertiesPrefix properties;
+} pm_VkPhysicalDeviceProperties2Prefix;
+
+typedef struct {
+    uint32_t linearTilingFeatures;
+    uint32_t optimalTilingFeatures;
+    uint32_t bufferFeatures;
+} pm_VkFormatProperties;
+
+typedef struct {
+    uint32_t sType;
+    void    *pNext;
+    pm_VkFormatProperties formatProperties;
+} pm_VkFormatProperties2;
+
+typedef struct {
+    uint32_t    sType;
+    const void *pNext;
+    uint32_t    flags;
+    uint32_t    imageType;
+    uint32_t    format;
+    uint32_t    extent_w;
+    uint32_t    extent_h;
+    uint32_t    extent_d;
+} pm_VkImageCreateInfoPrefix;
+
+#define PM_VK_FEAT_IDX_TEX_COMP_BC 22u
+#define PM_VK_FMT_BC1_FIRST        131u
+#define PM_VK_FMT_BC7_LAST         146u
 
 /* EGL constants */
 #define EGL_FALSE                       0u
@@ -176,6 +244,7 @@ typedef struct {
     uint8_t  used;
     uint8_t  kind;
     uint8_t  has_mips;
+    uint8_t  mapped;
 } obj_entry_t;
 
 typedef struct {
@@ -191,8 +260,10 @@ static uint64_t g_tex_bytes = 0;
 static uint64_t g_buf_bytes = 0;
 static uint64_t g_rb_bytes  = 0;
 static uint64_t g_vk_bytes  = 0;
+static uint64_t g_vk_mapped_bytes = 0;
 static uint64_t g_vk_vram_peak = 0;
 static uint64_t g_vram_peak = 0;
+static uint32_t g_vk_bc_masked = 0;
 
 /* Hot per-frame & Mali compatibility counters (lock-free atomics) */
 static uint64_t g_frame_draws  = 0;
@@ -352,9 +423,26 @@ static void (*real_glGetIntegerv)(GLenum, GLint *) = NULL;
 /* Vulkan real function pointers (guarded to Khronos libvulkan.so loader only) */
 static pm_PFN_vkVoidFunction (*real_vkGetInstanceProcAddr)(pm_VkInstance, const char *) = NULL;
 static pm_PFN_vkVoidFunction (*real_vkGetDeviceProcAddr)(pm_VkDevice, const char *) = NULL;
+static void (*real_vkGetPhysicalDeviceFeatures)(pm_VkPhysicalDevice, pm_VkPhysicalDeviceFeatures *) = NULL;
+static void (*real_vkGetPhysicalDeviceFeatures2)(pm_VkPhysicalDevice, pm_VkPhysicalDeviceFeatures2 *) = NULL;
+static void (*real_vkGetPhysicalDeviceFeatures2KHR)(pm_VkPhysicalDevice, pm_VkPhysicalDeviceFeatures2 *) = NULL;
+static void (*real_vkGetPhysicalDeviceProperties)(pm_VkPhysicalDevice, pm_VkPhysicalDevicePropertiesPrefix *) = NULL;
+static void (*real_vkGetPhysicalDeviceProperties2)(pm_VkPhysicalDevice, pm_VkPhysicalDeviceProperties2Prefix *) = NULL;
+static void (*real_vkGetPhysicalDeviceProperties2KHR)(pm_VkPhysicalDevice, pm_VkPhysicalDeviceProperties2Prefix *) = NULL;
+static void (*real_vkGetPhysicalDeviceFormatProperties)(pm_VkPhysicalDevice, uint32_t, pm_VkFormatProperties *) = NULL;
+static void (*real_vkGetPhysicalDeviceFormatProperties2)(pm_VkPhysicalDevice, uint32_t, pm_VkFormatProperties2 *) = NULL;
+static void (*real_vkGetPhysicalDeviceFormatProperties2KHR)(pm_VkPhysicalDevice, uint32_t, pm_VkFormatProperties2 *) = NULL;
+static pm_VkResult (*real_vkCreateImage)(pm_VkDevice, const pm_VkImageCreateInfoPrefix *, const void *, pm_VkImage *) = NULL;
 static pm_VkResult (*real_vkAllocateMemory)(pm_VkDevice, const pm_VkMemoryAllocateInfo *, const void *, pm_VkDeviceMemory *) = NULL;
 static void (*real_vkFreeMemory)(pm_VkDevice, pm_VkDeviceMemory, const void *) = NULL;
+static pm_VkResult (*real_vkMapMemory)(pm_VkDevice, pm_VkDeviceMemory, uint64_t, uint64_t, uint32_t, void **) = NULL;
+static void (*real_vkUnmapMemory)(pm_VkDevice, pm_VkDeviceMemory) = NULL;
 static pm_VkResult (*real_vkQueuePresentKHR)(pm_VkQueue, const void *) = NULL;
+static void (*real_vkCmdBeginRenderPass)(pm_VkCommandBuffer, const void *, uint32_t) = NULL;
+static void (*real_vkCmdBeginRenderPass2)(pm_VkCommandBuffer, const void *, const void *) = NULL;
+static void (*real_vkCmdBeginRenderPass2KHR)(pm_VkCommandBuffer, const void *, const void *) = NULL;
+static void (*real_vkCmdBeginRendering)(pm_VkCommandBuffer, const void *) = NULL;
+static void (*real_vkCmdBeginRenderingKHR)(pm_VkCommandBuffer, const void *) = NULL;
 static void (*real_vkCmdDraw)(pm_VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) = NULL;
 static void (*real_vkCmdDrawIndexed)(pm_VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) = NULL;
 static void (*real_vkCmdDrawIndirect)(pm_VkCommandBuffer, uint64_t, uint64_t, uint32_t, uint32_t) = NULL;
@@ -600,8 +688,9 @@ static uint64_t *kind_total_ptr(uint32_t kind) {
 }
 
 static void update_peak_locked(void) {
-    if (g_vk_bytes > g_vk_vram_peak) g_vk_vram_peak = g_vk_bytes;
-    uint64_t tot = g_tex_bytes + g_buf_bytes + g_rb_bytes + g_vk_bytes;
+    uint64_t vk_dev = (g_vk_bytes >= g_vk_mapped_bytes) ? (g_vk_bytes - g_vk_mapped_bytes) : 0u;
+    if (vk_dev > g_vk_vram_peak) g_vk_vram_peak = vk_dev;
+    uint64_t tot = g_tex_bytes + g_buf_bytes + g_rb_bytes + vk_dev;
     if (tot > g_vram_peak) g_vram_peak = tot;
 }
 
@@ -619,6 +708,7 @@ static void obj_set_bytes(uint32_t kind, uint64_t id, uint64_t bytes, int is_mip
             g_obj_map[s].used = 1;
             g_obj_map[s].kind = (uint8_t)kind;
             g_obj_map[s].has_mips = (uint8_t)(is_mip_add ? 1 : 0);
+            g_obj_map[s].mapped = 0;
             *tot += bytes;
             update_peak_locked();
             pthread_mutex_unlock(&g_obj_lock);
@@ -637,12 +727,39 @@ static void obj_set_bytes(uint32_t kind, uint64_t id, uint64_t bytes, int is_mip
                 g_obj_map[s].base_bytes = bytes;
                 g_obj_map[s].has_mips = 0;
             }
+            if (kind == KIND_VK_MEM && g_obj_map[s].mapped) {
+                if (g_vk_mapped_bytes >= old) g_vk_mapped_bytes -= old; else g_vk_mapped_bytes = 0;
+                g_vk_mapped_bytes += next;
+            }
             if (*tot >= old) *tot -= old; else *tot = 0;
             *tot += next;
             g_obj_map[s].bytes = next;
             update_peak_locked();
             pthread_mutex_unlock(&g_obj_lock);
             return;
+        }
+    }
+    pthread_mutex_unlock(&g_obj_lock);
+}
+
+static void obj_set_vk_mapped(uint64_t id, int mapped) {
+    if (id == 0) return;
+    pthread_mutex_lock(&g_obj_lock);
+    uint32_t idx = obj_hash_key(KIND_VK_MEM, id);
+    for (uint32_t probe = 0; probe < OBJ_MAP_CAP; probe++) {
+        uint32_t s = (idx + probe) & OBJ_MAP_MASK;
+        if (!g_obj_map[s].used) break;
+        if (g_obj_map[s].kind == (uint8_t)KIND_VK_MEM && g_obj_map[s].key == id) {
+            if (mapped && !g_obj_map[s].mapped) {
+                g_obj_map[s].mapped = 1;
+                g_vk_mapped_bytes += g_obj_map[s].bytes;
+            } else if (!mapped && g_obj_map[s].mapped) {
+                g_obj_map[s].mapped = 0;
+                if (g_vk_mapped_bytes >= g_obj_map[s].bytes) g_vk_mapped_bytes -= g_obj_map[s].bytes;
+                else g_vk_mapped_bytes = 0;
+                update_peak_locked();
+            }
+            break;
         }
     }
     pthread_mutex_unlock(&g_obj_lock);
@@ -677,6 +794,10 @@ static void obj_delete_one_locked(uint32_t kind, uint64_t id) {
         uint32_t s = (idx + probe) & OBJ_MAP_MASK;
         if (!g_obj_map[s].used) return;
         if (g_obj_map[s].kind == (uint8_t)kind && g_obj_map[s].key == id) {
+            if (kind == KIND_VK_MEM && g_obj_map[s].mapped) {
+                if (g_vk_mapped_bytes >= g_obj_map[s].bytes) g_vk_mapped_bytes -= g_obj_map[s].bytes;
+                else g_vk_mapped_bytes = 0;
+            }
             if (*tot >= g_obj_map[s].bytes) *tot -= g_obj_map[s].bytes; else *tot = 0;
             uint32_t hole = s;
             for (uint32_t step = 1; step < OBJ_MAP_CAP; step++) {
@@ -694,6 +815,7 @@ static void obj_delete_one_locked(uint32_t kind, uint64_t id) {
             g_obj_map[hole].kind = 0;
             g_obj_map[hole].key = 0;
             g_obj_map[hole].bytes = 0;
+            g_obj_map[hole].mapped = 0;
             return;
         }
     }
@@ -983,18 +1105,20 @@ static void flush_stats_locked(void) {
     if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk)) return;
     load_comm_once();
 
-    uint64_t tex_b, buf_b, rb_b, vk_b, vk_peak_b, peak_b;
+    uint64_t tex_b, buf_b, rb_b, vk_tot_b, vk_map_b, vk_peak_b, peak_b;
     pthread_mutex_lock(&g_obj_lock);
     tex_b = g_tex_bytes;
     buf_b = g_buf_bytes;
     rb_b  = g_rb_bytes;
-    vk_b  = g_vk_bytes;
+    vk_tot_b = g_vk_bytes;
+    vk_map_b = g_vk_mapped_bytes;
     vk_peak_b = g_vk_vram_peak;
     peak_b = g_vram_peak;
     pthread_mutex_unlock(&g_obj_lock);
-    uint64_t cur_b = tex_b + buf_b + rb_b + vk_b;
+    uint64_t vk_dev_b = (vk_tot_b >= vk_map_b) ? (vk_tot_b - vk_map_b) : 0u;
+    uint64_t cur_b = tex_b + buf_b + rb_b + vk_dev_b;
     if (cur_b > peak_b) peak_b = cur_b;
-    if (vk_b > vk_peak_b) vk_peak_b = vk_b;
+    if (vk_dev_b > vk_peak_b) vk_peak_b = vk_dev_b;
 
     uint64_t rec_d_sum = 0, rec_d_max = 0, rec_f_sum = 0, rec_f_max = 0, rec_s_sum = 0, rec_s_max = 0;
     for (uint32_t i = 0; i < g_recent_count; i++) {
@@ -1057,11 +1181,12 @@ static void flush_stats_locked(void) {
         "\"desktop_gl_context\":%s,\"desktop_gl_api_calls\":%llu,\"desktop_gl_rejected\":%llu,"
         "\"shaders_compiled_total\":%llu,\"programs_linked_total\":%llu,"
         "\"late_shader_compiles\":%llu,\"late_program_links\":%llu,"
-        "\"mali_strict\":%s,\"mali_masked_exts\":%u,\"mali_masked_comp_fmts\":%u,"
+        "\"mali_strict\":%s,\"mali_masked_exts\":%u,\"mali_masked_comp_fmts\":%u,\"mali_vk_bc_masked\":%u,"
         "\"surface_w\":%d,\"surface_h\":%d,\"fbo0_vp\":[%d,%d,%d,%d],"
         "\"uma_vram_mb\":%.1f,\"uma_vram_peak_mb\":%.1f,"
         "\"tex_mb\":%.1f,\"buf_mb\":%.1f,\"rb_mb\":%.1f,"
-        "\"vk_active\":%s,\"vk_frames\":%llu,\"vk_vram_mb\":%.1f,\"vk_vram_peak_mb\":%.1f",
+        "\"vk_active\":%s,\"vk_frames\":%llu,\"vk_vram_mb\":%.1f,\"vk_vram_peak_mb\":%.1f,"
+        "\"vk_vram_mapped_mb\":%.1f,\"vk_vram_total_mb\":%.1f",
         (int)pid, g_comm, (unsigned long long)g_frames,
         (unsigned long long)g_draws_total, d_avg, (unsigned long long)g_draws_max,
         rd_avg, (unsigned long long)rec_d_max,
@@ -1075,6 +1200,7 @@ static void flush_stats_locked(void) {
         (unsigned long long)sh_tot, (unsigned long long)pr_tot,
         (unsigned long long)sh_late, (unsigned long long)pr_late,
         g_mali_strict ? "true" : "false", masked_exts, masked_cfmt,
+        __atomic_load_n(&g_vk_bc_masked, __ATOMIC_RELAXED),
         (int)g_surf_w, (int)g_surf_h,
         g_fbo0_vp_valid ? (int)g_fbo0_vp_x : 0,
         g_fbo0_vp_valid ? (int)g_fbo0_vp_y : 0,
@@ -1082,8 +1208,9 @@ static void flush_stats_locked(void) {
         g_fbo0_vp_valid ? (int)g_fbo0_vp_h : 0,
         (double)cur_b / 1048576.0, (double)peak_b / 1048576.0,
         (double)tex_b / 1048576.0, (double)buf_b / 1048576.0, (double)rb_b / 1048576.0,
-        (g_vk_frames > 0 || vk_peak_b > 0) ? "true" : "false", (unsigned long long)g_vk_frames,
-        (double)vk_b / 1048576.0, (double)vk_peak_b / 1048576.0
+        (g_vk_frames > 0 || vk_peak_b > 0 || vk_tot_b > 0) ? "true" : "false", (unsigned long long)g_vk_frames,
+        (double)vk_dev_b / 1048576.0, (double)vk_peak_b / 1048576.0,
+        (double)vk_map_b / 1048576.0, (double)vk_tot_b / 1048576.0
     );
 
     if (gl_ver_copy[0] != '\0') {
@@ -1208,6 +1335,41 @@ static void on_frame_swap_ex(int is_vk, int32_t surf_w, int32_t surf_h, int vp_v
         flush_stats_locked();
     }
     pthread_mutex_unlock(&g_stat_lock);
+}
+
+__attribute__((constructor))
+static void pm_glstats_init(void) {
+    /* For box64/box86, ld-linux already preloaded us into the native ARM process; scrub our
+     * own $PLATFORM token from LD_PRELOAD so box64's internal x86_64 loader stays warning-free. */
+    load_comm_once();
+    if (strncmp(g_comm, "box64", 5) == 0 || strncmp(g_comm, "box86", 5) == 0) {
+        const char *lp = getenv("LD_PRELOAD");
+        if (lp && strstr(lp, "pm-glstats") != NULL) {
+            char cleaned[1024];
+            size_t out = 0;
+            const char *p = lp;
+            while (*p) {
+                while (*p == ':' || *p == ' ' || *p == '\t') p++;
+                if (!*p) break;
+                const char *st = p;
+                while (*p && *p != ':' && *p != ' ' && *p != '\t') p++;
+                size_t len = (size_t)(p - st);
+                char tok[256];
+                if (len >= sizeof(tok)) len = sizeof(tok) - 1u;
+                memcpy(tok, st, len);
+                tok[len] = '\0';
+                if (strstr(tok, "pm-glstats") != NULL) continue;
+                if (out + len + 2u < sizeof(cleaned)) {
+                    if (out > 0) cleaned[out++] = ':';
+                    memcpy(cleaned + out, tok, len);
+                    out += len;
+                }
+            }
+            cleaned[out] = '\0';
+            if (out > 0) setenv("LD_PRELOAD", cleaned, 1);
+            else unsetenv("LD_PRELOAD");
+        }
+    }
 }
 
 __attribute__((destructor))
@@ -1835,7 +1997,102 @@ EGLBoolean eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, const
     return real_eglSwapBuffersWithDamageEXT ? real_eglSwapBuffersWithDamageEXT(dpy, surface, rects, n_rects) : 0;
 }
 
-/* ---- Lightweight Vulkan telemetry hooks (libvulkan.so loader only, zero ICD interference) ---- */
+/* ---- Lightweight Vulkan telemetry & Mali-Strict hooks (libvulkan.so loader only) ---- */
+
+static inline void apply_vk_mali_strict_features(pm_VkPhysicalDeviceFeatures *f) {
+    ensure_env_loaded();
+    if (g_mali_strict && f && f->fields[PM_VK_FEAT_IDX_TEX_COMP_BC]) {
+        f->fields[PM_VK_FEAT_IDX_TEX_COMP_BC] = 0u;
+        __atomic_fetch_add(&g_vk_bc_masked, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static inline void apply_vk_mali_strict_props(pm_VkPhysicalDevicePropertiesPrefix *p) {
+    ensure_env_loaded();
+    if (!g_mali_strict || !p) return;
+    uint32_t lim = (g_mali_max_tex_dim > 0) ? (uint32_t)g_mali_max_tex_dim : 8192u;
+    if (p->limits.maxImageDimension2D > lim) p->limits.maxImageDimension2D = lim;
+    if (p->limits.maxImageDimensionCube > lim) p->limits.maxImageDimensionCube = lim;
+}
+
+static inline void apply_vk_mali_strict_fmt(uint32_t fmt, pm_VkFormatProperties *fp) {
+    ensure_env_loaded();
+    if (g_mali_strict && fp && fmt >= PM_VK_FMT_BC1_FIRST && fmt <= PM_VK_FMT_BC7_LAST) {
+        if (fp->linearTilingFeatures || fp->optimalTilingFeatures || fp->bufferFeatures) {
+            __atomic_fetch_add(&g_vk_bc_masked, 1, __ATOMIC_RELAXED);
+        }
+        fp->linearTilingFeatures = 0u;
+        fp->optimalTilingFeatures = 0u;
+        fp->bufferFeatures = 0u;
+    }
+}
+
+void vkGetPhysicalDeviceFeatures(pm_VkPhysicalDevice pd, pm_VkPhysicalDeviceFeatures *pFeatures) {
+    RESOLVE_VK(vkGetPhysicalDeviceFeatures);
+    if (real_vkGetPhysicalDeviceFeatures) real_vkGetPhysicalDeviceFeatures(pd, pFeatures);
+    apply_vk_mali_strict_features(pFeatures);
+}
+
+void vkGetPhysicalDeviceFeatures2(pm_VkPhysicalDevice pd, pm_VkPhysicalDeviceFeatures2 *pFeatures) {
+    RESOLVE_VK(vkGetPhysicalDeviceFeatures2);
+    if (real_vkGetPhysicalDeviceFeatures2) real_vkGetPhysicalDeviceFeatures2(pd, pFeatures);
+    if (pFeatures) apply_vk_mali_strict_features(&pFeatures->features);
+}
+
+void vkGetPhysicalDeviceFeatures2KHR(pm_VkPhysicalDevice pd, pm_VkPhysicalDeviceFeatures2 *pFeatures) {
+    RESOLVE_VK(vkGetPhysicalDeviceFeatures2KHR);
+    if (real_vkGetPhysicalDeviceFeatures2KHR) real_vkGetPhysicalDeviceFeatures2KHR(pd, pFeatures);
+    if (pFeatures) apply_vk_mali_strict_features(&pFeatures->features);
+}
+
+void vkGetPhysicalDeviceProperties(pm_VkPhysicalDevice pd, pm_VkPhysicalDevicePropertiesPrefix *pProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceProperties);
+    if (real_vkGetPhysicalDeviceProperties) real_vkGetPhysicalDeviceProperties(pd, pProps);
+    apply_vk_mali_strict_props(pProps);
+}
+
+void vkGetPhysicalDeviceProperties2(pm_VkPhysicalDevice pd, pm_VkPhysicalDeviceProperties2Prefix *pProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceProperties2);
+    if (real_vkGetPhysicalDeviceProperties2) real_vkGetPhysicalDeviceProperties2(pd, pProps);
+    if (pProps) apply_vk_mali_strict_props(&pProps->properties);
+}
+
+void vkGetPhysicalDeviceProperties2KHR(pm_VkPhysicalDevice pd, pm_VkPhysicalDeviceProperties2Prefix *pProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceProperties2KHR);
+    if (real_vkGetPhysicalDeviceProperties2KHR) real_vkGetPhysicalDeviceProperties2KHR(pd, pProps);
+    if (pProps) apply_vk_mali_strict_props(&pProps->properties);
+}
+
+void vkGetPhysicalDeviceFormatProperties(pm_VkPhysicalDevice pd, uint32_t format, pm_VkFormatProperties *pFmtProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceFormatProperties);
+    if (real_vkGetPhysicalDeviceFormatProperties) real_vkGetPhysicalDeviceFormatProperties(pd, format, pFmtProps);
+    apply_vk_mali_strict_fmt(format, pFmtProps);
+}
+
+void vkGetPhysicalDeviceFormatProperties2(pm_VkPhysicalDevice pd, uint32_t format, pm_VkFormatProperties2 *pFmtProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceFormatProperties2);
+    if (real_vkGetPhysicalDeviceFormatProperties2) real_vkGetPhysicalDeviceFormatProperties2(pd, format, pFmtProps);
+    if (pFmtProps) apply_vk_mali_strict_fmt(format, &pFmtProps->formatProperties);
+}
+
+void vkGetPhysicalDeviceFormatProperties2KHR(pm_VkPhysicalDevice pd, uint32_t format, pm_VkFormatProperties2 *pFmtProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceFormatProperties2KHR);
+    if (real_vkGetPhysicalDeviceFormatProperties2KHR) real_vkGetPhysicalDeviceFormatProperties2KHR(pd, format, pFmtProps);
+    if (pFmtProps) apply_vk_mali_strict_fmt(format, &pFmtProps->formatProperties);
+}
+
+pm_VkResult vkCreateImage(pm_VkDevice device, const pm_VkImageCreateInfoPrefix *pCreateInfo, const void *pAllocator, pm_VkImage *pImage) {
+    RESOLVE_VK(vkCreateImage);
+    if (!real_vkCreateImage) return -1;
+    if (stats_enabled() && pCreateInfo) {
+        update_max_tex_dim((GLsizei)pCreateInfo->extent_w, (GLsizei)pCreateInfo->extent_h);
+        uint32_t f = pCreateInfo->format;
+        if (f >= 131u && f <= 138u) __atomic_fetch_add(&g_desktop_tex_s3tc, 1, __ATOMIC_RELAXED);
+        else if (f >= 139u && f <= 142u) __atomic_fetch_add(&g_desktop_tex_rgtc, 1, __ATOMIC_RELAXED);
+        else if (f >= 143u && f <= 146u) __atomic_fetch_add(&g_desktop_tex_bptc, 1, __ATOMIC_RELAXED);
+    }
+    return real_vkCreateImage(device, pCreateInfo, pAllocator, pImage);
+}
 
 pm_VkResult vkAllocateMemory(pm_VkDevice device, const pm_VkMemoryAllocateInfo *pAllocateInfo, const void *pAllocator, pm_VkDeviceMemory *pMemory) {
     RESOLVE_VK(vkAllocateMemory);
@@ -1855,6 +2112,24 @@ void vkFreeMemory(pm_VkDevice device, pm_VkDeviceMemory memory, const void *pAll
     if (real_vkFreeMemory) real_vkFreeMemory(device, memory, pAllocator);
 }
 
+pm_VkResult vkMapMemory(pm_VkDevice device, pm_VkDeviceMemory memory, uint64_t offset, uint64_t size, uint32_t flags, void **ppData) {
+    RESOLVE_VK(vkMapMemory);
+    if (!real_vkMapMemory) return -1;
+    pm_VkResult res = real_vkMapMemory(device, memory, offset, size, flags, ppData);
+    if (res == 0 && stats_enabled() && memory != 0) {
+        obj_set_vk_mapped(memory, 1);
+    }
+    return res;
+}
+
+void vkUnmapMemory(pm_VkDevice device, pm_VkDeviceMemory memory) {
+    RESOLVE_VK(vkUnmapMemory);
+    if (stats_enabled() && memory != 0) {
+        obj_set_vk_mapped(memory, 0);
+    }
+    if (real_vkUnmapMemory) real_vkUnmapMemory(device, memory);
+}
+
 pm_VkResult vkQueuePresentKHR(pm_VkQueue queue, const void *pPresentInfo) {
     RESOLVE_VK(vkQueuePresentKHR);
     if (!real_vkQueuePresentKHR) return -1;
@@ -1865,6 +2140,36 @@ pm_VkResult vkQueuePresentKHR(pm_VkQueue queue, const void *pPresentInfo) {
         tl_in_swap = 0;
     }
     return res;
+}
+
+void vkCmdBeginRenderPass(pm_VkCommandBuffer cb, const void *pRPB, uint32_t contents) {
+    RESOLVE_VK(vkCmdBeginRenderPass);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdBeginRenderPass) real_vkCmdBeginRenderPass(cb, pRPB, contents);
+}
+
+void vkCmdBeginRenderPass2(pm_VkCommandBuffer cb, const void *pRPB, const void *pSBI) {
+    RESOLVE_VK(vkCmdBeginRenderPass2);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdBeginRenderPass2) real_vkCmdBeginRenderPass2(cb, pRPB, pSBI);
+}
+
+void vkCmdBeginRenderPass2KHR(pm_VkCommandBuffer cb, const void *pRPB, const void *pSBI) {
+    RESOLVE_VK(vkCmdBeginRenderPass2KHR);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdBeginRenderPass2KHR) real_vkCmdBeginRenderPass2KHR(cb, pRPB, pSBI);
+}
+
+void vkCmdBeginRendering(pm_VkCommandBuffer cb, const void *pRI) {
+    RESOLVE_VK(vkCmdBeginRendering);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdBeginRendering) real_vkCmdBeginRendering(cb, pRI);
+}
+
+void vkCmdBeginRenderingKHR(pm_VkCommandBuffer cb, const void *pRI) {
+    RESOLVE_VK(vkCmdBeginRenderingKHR);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdBeginRenderingKHR) real_vkCmdBeginRenderingKHR(cb, pRI);
 }
 
 void vkCmdDraw(pm_VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
@@ -1902,11 +2207,28 @@ pm_PFN_vkVoidFunction vkGetInstanceProcAddr(pm_VkInstance instance, const char *
 } while (0)
 
 static pm_PFN_vkVoidFunction intercept_vk_proc(const char *pName, void *real_p) {
-    if (!pName || !real_p || !stats_enabled()) return (pm_PFN_vkVoidFunction)real_p;
+    if (!pName || !real_p || !hooks_active()) return (pm_PFN_vkVoidFunction)real_p;
     HOOK_VK_PROC(vkGetDeviceProcAddr);
+    HOOK_VK_PROC(vkGetPhysicalDeviceFeatures);
+    HOOK_VK_PROC(vkGetPhysicalDeviceFeatures2);
+    HOOK_VK_PROC(vkGetPhysicalDeviceFeatures2KHR);
+    HOOK_VK_PROC(vkGetPhysicalDeviceProperties);
+    HOOK_VK_PROC(vkGetPhysicalDeviceProperties2);
+    HOOK_VK_PROC(vkGetPhysicalDeviceProperties2KHR);
+    HOOK_VK_PROC(vkGetPhysicalDeviceFormatProperties);
+    HOOK_VK_PROC(vkGetPhysicalDeviceFormatProperties2);
+    HOOK_VK_PROC(vkGetPhysicalDeviceFormatProperties2KHR);
+    HOOK_VK_PROC(vkCreateImage);
     HOOK_VK_PROC(vkAllocateMemory);
     HOOK_VK_PROC(vkFreeMemory);
+    HOOK_VK_PROC(vkMapMemory);
+    HOOK_VK_PROC(vkUnmapMemory);
     HOOK_VK_PROC(vkQueuePresentKHR);
+    HOOK_VK_PROC(vkCmdBeginRenderPass);
+    HOOK_VK_PROC(vkCmdBeginRenderPass2);
+    HOOK_VK_PROC(vkCmdBeginRenderPass2KHR);
+    HOOK_VK_PROC(vkCmdBeginRendering);
+    HOOK_VK_PROC(vkCmdBeginRenderingKHR);
     HOOK_VK_PROC(vkCmdDraw);
     HOOK_VK_PROC(vkCmdDrawIndexed);
     HOOK_VK_PROC(vkCmdDrawIndirect);
@@ -1948,12 +2270,29 @@ egl_proc_t eglGetProcAddress(const char *procname);
 static void *intercept_symbol(const char *procname, void *real_p) {
     if (!procname || !real_p) return real_p;
     if (procname[0] == 'v' && procname[1] == 'k') {
-        if (!stats_enabled() || !is_vulkan_loader_sym(real_p)) return real_p;
+        if (!hooks_active() || !is_vulkan_loader_sym(real_p)) return real_p;
         HOOK_PROC(vkGetInstanceProcAddr);
         HOOK_PROC(vkGetDeviceProcAddr);
+        HOOK_PROC(vkGetPhysicalDeviceFeatures);
+        HOOK_PROC(vkGetPhysicalDeviceFeatures2);
+        HOOK_PROC(vkGetPhysicalDeviceFeatures2KHR);
+        HOOK_PROC(vkGetPhysicalDeviceProperties);
+        HOOK_PROC(vkGetPhysicalDeviceProperties2);
+        HOOK_PROC(vkGetPhysicalDeviceProperties2KHR);
+        HOOK_PROC(vkGetPhysicalDeviceFormatProperties);
+        HOOK_PROC(vkGetPhysicalDeviceFormatProperties2);
+        HOOK_PROC(vkGetPhysicalDeviceFormatProperties2KHR);
+        HOOK_PROC(vkCreateImage);
         HOOK_PROC(vkAllocateMemory);
         HOOK_PROC(vkFreeMemory);
+        HOOK_PROC(vkMapMemory);
+        HOOK_PROC(vkUnmapMemory);
         HOOK_PROC(vkQueuePresentKHR);
+        HOOK_PROC(vkCmdBeginRenderPass);
+        HOOK_PROC(vkCmdBeginRenderPass2);
+        HOOK_PROC(vkCmdBeginRenderPass2KHR);
+        HOOK_PROC(vkCmdBeginRendering);
+        HOOK_PROC(vkCmdBeginRenderingKHR);
         HOOK_PROC(vkCmdDraw);
         HOOK_PROC(vkCmdDrawIndexed);
         HOOK_PROC(vkCmdDrawIndirect);

@@ -1165,6 +1165,212 @@ class TestCalibrationAndProbe(unittest.TestCase):
             self.assertTrue(res2["ok"], f"Unexpected errors: {res2['errors']}")
             self.assertFalse(any("gptokeyb" in w.lower() for w in res2["warnings"]), f"Unexpected warnings: {res2['warnings']}")
 
+    def test_v410_vulkan_mali_strict_renderpass_and_mapped_vram(self):
+        import os
+        import subprocess
+
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            so_path = t / "pm-glstats.so"
+            mock_vk = t / "libvulkan.so.1"
+            driver = t / "vkdriver"
+            out_dir = t / "out"
+            out_dir.mkdir()
+
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(REPO_ROOT / "guest" / "pm-glstats.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+                check=True,
+            )
+            (t / "mockvk.c").write_text(
+                "#include <stdint.h>\n"
+                "#include <string.h>\n"
+                "typedef struct { uint32_t f[55]; } Feats;\n"
+                "typedef struct { uint32_t sType; void *pNext; Feats features; } Feats2;\n"
+                "typedef struct { uint32_t d1, d2, d3, dc, al, pad[6]; uint64_t gran; } Lims;\n"
+                "typedef struct { uint32_t a,b,c,d,e; char name[256]; uint8_t uuid[16]; Lims limits; } Props;\n"
+                "typedef struct { uint32_t sType; void *pNext; Props properties; } Props2;\n"
+                "typedef struct { uint32_t lin, opt, buf; } FmtProps;\n"
+                "typedef struct { uint32_t sType; const void *pNext; uint64_t size; uint32_t mti; } AllocInfo;\n"
+                "typedef struct { uint32_t sType; const void *pNext; uint32_t fl, it, fmt, w, h, d; } ImgInfo;\n"
+                "void vkGetPhysicalDeviceFeatures(void *pd, Feats *f) { (void)pd; memset(f, 0, sizeof(*f)); f->f[20]=1; f->f[21]=1; f->f[22]=1; }\n"
+                "void vkGetPhysicalDeviceFeatures2(void *pd, Feats2 *f) { vkGetPhysicalDeviceFeatures(pd, &f->features); }\n"
+                "void vkGetPhysicalDeviceProperties(void *pd, Props *p) { (void)pd; memset(p, 0, sizeof(*p)); p->limits.d2 = 16384; p->limits.dc = 16384; }\n"
+                "void vkGetPhysicalDeviceProperties2(void *pd, Props2 *p) { vkGetPhysicalDeviceProperties(pd, &p->properties); }\n"
+                "void vkGetPhysicalDeviceFormatProperties(void *pd, uint32_t fmt, FmtProps *fp) { (void)pd; (void)fmt; fp->lin=1; fp->opt=7; fp->buf=1; }\n"
+                "int32_t vkCreateImage(void *d, const ImgInfo *ci, const void *a, uint64_t *im) { (void)d; (void)ci; (void)a; *im=99; return 0; }\n"
+                "static uint64_t g_mem_id = 100;\n"
+                "int32_t vkAllocateMemory(void *d, const AllocInfo *ai, const void *a, uint64_t *m) { (void)d; (void)ai; (void)a; *m=++g_mem_id; return 0; }\n"
+                "void vkFreeMemory(void *d, uint64_t m, const void *a) { (void)d; (void)m; (void)a; }\n"
+                "int32_t vkMapMemory(void *d, uint64_t m, uint64_t o, uint64_t s, uint32_t f, void **p) { (void)d;(void)m;(void)o;(void)s;(void)f; *p=(void*)0x1000; return 0; }\n"
+                "void vkUnmapMemory(void *d, uint64_t m) { (void)d; (void)m; }\n"
+                "void vkCmdBeginRenderPass(void *cb, const void *r, uint32_t c) { (void)cb;(void)r;(void)c; }\n"
+                "void vkCmdBeginRendering(void *cb, const void *r) { (void)cb;(void)r; }\n"
+                "void vkCmdDraw(void *cb, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)cb;(void)a;(void)b;(void)c;(void)d; }\n"
+                "int32_t vkQueuePresentKHR(void *q, const void *pi) { (void)q;(void)pi; return 0; }\n"
+            )
+            (t / "vkdriver.c").write_text(
+                "#include <stdio.h>\n"
+                "#include <stdint.h>\n"
+                "#include <unistd.h>\n"
+                "typedef struct { uint32_t f[55]; } Feats;\n"
+                "typedef struct { uint32_t sType; void *pNext; Feats features; } Feats2;\n"
+                "typedef struct { uint32_t d1, d2, d3, dc, al, pad[6]; uint64_t gran; } Lims;\n"
+                "typedef struct { uint32_t a,b,c,d,e; char name[256]; uint8_t uuid[16]; Lims limits; } Props;\n"
+                "typedef struct { uint32_t sType; void *pNext; Props properties; } Props2;\n"
+                "typedef struct { uint32_t lin, opt, buf; } FmtProps;\n"
+                "typedef struct { uint32_t sType; const void *pNext; uint64_t size; uint32_t mti; } AllocInfo;\n"
+                "typedef struct { uint32_t sType; const void *pNext; uint32_t fl, it, fmt, w, h, d; } ImgInfo;\n"
+                "extern void vkGetPhysicalDeviceFeatures(void*, Feats*);\n"
+                "extern void vkGetPhysicalDeviceFeatures2(void*, Feats2*);\n"
+                "extern void vkGetPhysicalDeviceProperties(void*, Props*);\n"
+                "extern void vkGetPhysicalDeviceProperties2(void*, Props2*);\n"
+                "extern void vkGetPhysicalDeviceFormatProperties(void*, uint32_t, FmtProps*);\n"
+                "extern int32_t vkCreateImage(void*, const ImgInfo*, const void*, uint64_t*);\n"
+                "extern int32_t vkAllocateMemory(void*, const AllocInfo*, const void*, uint64_t*);\n"
+                "extern int32_t vkMapMemory(void*, uint64_t, uint64_t, uint64_t, uint32_t, void**);\n"
+                "extern void vkCmdBeginRenderPass(void*, const void*, uint32_t);\n"
+                "extern void vkCmdBeginRendering(void*, const void*);\n"
+                "extern void vkCmdDraw(void*, uint32_t, uint32_t, uint32_t, uint32_t);\n"
+                "extern int32_t vkQueuePresentKHR(void*, const void*);\n"
+                "int main(void) {\n"
+                "  Feats f; Feats2 f2 = {0}; Props p; Props2 p2 = {0}; FmtProps fp_bc, fp_astc;\n"
+                "  vkGetPhysicalDeviceFeatures(NULL, &f);\n"
+                "  vkGetPhysicalDeviceFeatures2(NULL, &f2);\n"
+                "  vkGetPhysicalDeviceProperties(NULL, &p);\n"
+                "  vkGetPhysicalDeviceProperties2(NULL, &p2);\n"
+                "  vkGetPhysicalDeviceFormatProperties(NULL, 137, &fp_bc);\n"
+                "  vkGetPhysicalDeviceFormatProperties(NULL, 157, &fp_astc);\n"
+                "  printf(\"BC=%u BC2=%u ASTC=%u DIM2D=%u DIM2D2=%u FP_BC=%u FP_ASTC=%u\\n\",\n"
+                "    f.f[22], f2.features.f[22], f.f[21], p.limits.d2, p2.properties.limits.d2, fp_bc.opt, fp_astc.opt);\n"
+                "  ImgInfo ci = {0, NULL, 0, 1, 137, 9000, 512, 1}; uint64_t img = 0;\n"
+                "  vkCreateImage(NULL, &ci, NULL, &img);\n"
+                "  AllocInfo a_dev = {0, NULL, 10ULL*1048576ULL, 0}, a_map = {0, NULL, 4ULL*1048576ULL, 1};\n"
+                "  uint64_t m_dev = 0, m_map = 0; void *ptr = NULL;\n"
+                "  vkAllocateMemory(NULL, &a_dev, NULL, &m_dev);\n"
+                "  vkAllocateMemory(NULL, &a_map, NULL, &m_map);\n"
+                "  vkMapMemory(NULL, m_map, 0, 4ULL*1048576ULL, 0, &ptr);\n"
+                "  for (int i = 0; i < 3; i++) {\n"
+                "    vkCmdBeginRenderPass(NULL, NULL, 0);\n"
+                "    vkCmdBeginRendering(NULL, NULL);\n"
+                "    vkCmdDraw(NULL, 3, 1, 0, 0);\n"
+                "    vkQueuePresentKHR(NULL, NULL);\n"
+                "    usleep(5000);\n"
+                "  }\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libvulkan.so.1", str(t / "mockvk.c"), "-o", str(mock_vk)], check=True)
+            subprocess.run(["gcc", str(t / "vkdriver.c"), str(mock_vk), f"-Wl,-rpath,{t}", "-o", str(driver)], check=True)
+            env = {
+                **os.environ,
+                "LD_PRELOAD": str(so_path),
+                "PM_GLSTATS_DIR": str(out_dir),
+                "PM_MALI_STRICT": "1",
+                "PM_MALI_MAX_TEX_DIM": "8192",
+            }
+            out = subprocess.run([str(driver)], env=env, check=True, capture_output=True, text=True, timeout=10).stdout
+            self.assertIn("BC=0 BC2=0 ASTC=1 DIM2D=8192 DIM2D2=8192 FP_BC=0 FP_ASTC=7\n", out)
+            stats = json.loads(next(out_dir.glob("stats.*.json")).read_text())
+            self.assertTrue(stats["vk_active"])
+            self.assertEqual(stats["vk_frames"], 3)
+            self.assertGreaterEqual(stats["mali_vk_bc_masked"], 3)
+            self.assertEqual(stats["desktop_tex_s3tc"], 1)
+            self.assertEqual(stats["max_tex_dim"], 9000)
+            self.assertAlmostEqual(stats["fbo_switches_avg"], 2.0, places=1)
+            self.assertAlmostEqual(stats["vk_vram_mb"], 10.0, places=1)
+            self.assertAlmostEqual(stats["vk_vram_mapped_mb"], 4.0, places=1)
+            self.assertAlmostEqual(stats["vk_vram_total_mb"], 14.0, places=1)
+            self.assertAlmostEqual(stats["uma_vram_mb"], 10.0, places=1)
+
+    def test_v410_magenta_audio_noise_multipid_merge_and_lint_sd_needed(self):
+        import random
+        import subprocess
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 1) Magenta Unity fallback shader detector
+            ok_img = t / "ok.png"
+            Image.new("RGB", (160, 120), (30, 80, 140)).save(ok_img)
+            v_ok = analyze_media.analyze_frames(str(ok_img), expected_w=160, expected_h=120)
+            self.assertFalse(v_ok["magenta_shader_fallback_risk"])
+
+            bad_im = Image.new("RGB", (160, 120), (30, 80, 140))
+            for y in range(20, 50):
+                for x in range(20, 60):
+                    bad_im.putpixel((x, y), (255, 0, 255))
+            bad_img = t / "magenta.png"
+            bad_im.save(bad_img)
+            v_bad = analyze_media.analyze_frames(str(bad_img), expected_w=160, expected_h=120)
+            self.assertTrue(v_bad["magenta_shader_fallback_risk"])
+            self.assertGreater(v_bad["magenta_pixel_ratio"], 0.05)
+            hints = analyze_media.build_remediation_hints(video=v_bad)
+            self.assertIn("MAGENTA_SHADER_FALLBACK_RISK", {h["code"] for h in hints})
+
+            # 2) Full-scale static/clipping noise detector in WAV
+            noise_wav = t / "noise.wav"
+            rng = random.Random(42)
+            pcm = bytearray()
+            for _ in range(44100):
+                s = 32767 if rng.random() > 0.5 else -32768
+                pcm.extend(struct.pack("<hh", s, s))
+            with wave.open(str(noise_wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes(bytes(pcm))
+            aud = analyze_media.analyze_wav_live(str(noise_wav), tail_sec=1.0)
+            self.assertTrue(aud["audio_static_noise_warning"])
+            self.assertGreater(aud["clip_ratio"], 0.9)
+            self.assertIn("AUDIO_STATIC_NOISE_RISK", {h["code"] for h in analyze_media.build_remediation_hints(audio=aud)})
+
+            # 3) Multi-PID merge: splash renders frames, main binary aborts on Desktop GL + catches case mismatch
+            raw_multi = "\n".join([
+                json.dumps({"pid": 10, "comm": "splash", "frames": 8, "draw_calls_total": 16, "draw_calls_avg": 2.0}),
+                json.dumps({
+                    "pid": 11, "comm": "gamebin", "frames": 0,
+                    "desktop_gl_rejected": 1, "desktop_gl_context": False,
+                    "enoent_case_mismatches": [{"requested": "Data/UI.png", "actual": "data/ui.png", "count": 2}],
+                }),
+            ])
+            gs = analyze_media.parse_glstats(raw_multi, mali_core="Mali-G57")
+            self.assertTrue(gs["desktop_gl_context_risk"])
+            self.assertEqual(len(gs["enoent_case_mismatches"]), 1)
+
+            # 4) lint_port dual-SD hardcoded path + unresolved DT_NEEDED audit
+            root = t / "pkg"
+            pdir = root / "mygame"
+            (pdir / "libs").mkdir(parents=True)
+            (pdir / "licenses").mkdir(parents=True)
+            (pdir / "licenses" / "LICENSE.txt").write_text("MIT\n")
+            (pdir / "port.json").write_text(json.dumps({
+                "version": 3, "items": ["My Game.sh", "mygame"],
+                "attr": {"title": "My Game", "arch": ["aarch64"]},
+            }))
+            (root / "My Game.sh").write_text(
+                "#!/bin/bash\n"
+                "if [ -d '/roms/ports/PortMaster' ]; then controlfolder='/roms/ports/PortMaster'; fi\n"
+                "source $controlfolder/control.txt\n"
+                "get_controls\n"
+                "cp /storage/roms/ports/mygame/save.dat /tmp/\n"
+                "pm_finish\n"
+            )
+            if shutil.which("gcc") and shutil.which("readelf"):
+                (t / "dep.c").write_text("int dep_fn(void){return 42;}\n")
+                (t / "app.c").write_text("extern int dep_fn(void); int main(void){return dep_fn();}\n")
+                dep_so = t / "libmissing_niche.so.9"
+                subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libmissing_niche.so.9", str(t / "dep.c"), "-o", str(dep_so)], check=True)
+                subprocess.run(["gcc", str(t / "app.c"), str(dep_so), "-o", str(pdir / "gamebin")], check=True)
+            lres = lint_port.lint_port_dir(str(root))
+            warns = "\n".join(lres["warnings"])
+            self.assertIn("hardcoded path '/storage/roms/ports/'", warns)
+            self.assertNotIn("/roms/ports/PortMaster", warns)
+            if shutil.which("gcc") and shutil.which("readelf"):
+                self.assertIn("unresolved DT_NEEDED 'libmissing_niche.so.9'", warns)
+
 
 if __name__ == "__main__":
     unittest.main()

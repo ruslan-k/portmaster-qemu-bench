@@ -643,9 +643,14 @@ EOF
   [[ -n "$est_hw_json" ]] || est_hw_json="null"
   encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$frame_mode"
   audio_json=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
+  local vid_quick="null"
+  if [[ -s "$WORKDIR/frame.png" ]]; then
+    vid_quick=$("$BENCH_DIR/analyze-media.py" video "$WORKDIR/frame.png" "-" "$DISPLAY_WIDTH" "$DISPLAY_HEIGHT" 2>/dev/null || echo 'null')
+    vid_quick=$(sanitize_json "$vid_quick" "null")
+  fi
   cont_peers=$(detect_core_contention_json 2>/dev/null || echo '[]')
   local hints_json
-  hints_json=$("$BENCH_DIR/analyze-media.py" remediation "$glstats_json" "$io_json" "null" "$audio_json" "null" 2>/dev/null || echo '[]')
+  hints_json=$("$BENCH_DIR/analyze-media.py" remediation "$glstats_json" "$io_json" "null" "$audio_json" "null" "$vid_quick" 2>/dev/null || echo '[]')
   [[ -n "$hints_json" ]] || hints_json="[]"
   if [[ "$(echo "$cont_peers" | jq 'length')" -gt 0 ]]; then
     hints_json=$(echo "$hints_json" | jq '. + [{code:"CPU_CORE_CONTENTION", action:"Another active unpaused accurate session overlaps physical host cores (e.g. rgvitapro-rocknix + tsps-spruce on cores 4..7); pass freeze_on_think=true or close the peer session for repeatable FPS/p99."}]')
@@ -1483,6 +1488,14 @@ EOF
       fi
     fi
     cp -f "$CUR_REPORT_PATH" "$LATEST_REPORT_PATH" 2>/dev/null || true
+    # Ring-buffer retention: keep latest N per-session reports (+ *.latest.json) to prevent disk growth
+    REPORT_KEEP="${PM_REPORT_KEEP:-10}"
+    if [[ "$REPORT_KEEP" =~ ^[0-9]+$ ]] && (( REPORT_KEEP > 0 )); then
+      mapfile -t _old_reps < <(find "$REPORT_DIR" -maxdepth 1 -type f -name '*.json' ! -name '*.latest.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk -v k="$REPORT_KEEP" 'NR > k {print $2}')
+      if (( ${#_old_reps[@]} > 0 )); then
+        rm -f "${_old_reps[@]}" 2>/dev/null || true
+      fi
+    fi
 
     OUT_JSON=$(printf '%s\n' "$COMPACT_JSON" | jq \
       --arg rpath "$CUR_REPORT_PATH" \

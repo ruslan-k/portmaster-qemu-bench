@@ -41,12 +41,25 @@ def analyze_wav_live(path: str, tail_sec: float = 3.0) -> dict:
     samples = struct.unpack(f"<{count}h", raw)
     peak = max(abs(s) for s in samples)
     nonzero = sum(1 for s in samples if abs(s) > 4)
+    mean_val = sum(samples) / count
     mean_sq = sum(s * s for s in samples) / count
     rms = math.sqrt(mean_sq) / 32768.0
     rms_dbfs = round(20.0 * math.log10(rms), 2) if rms > 1e-9 else -120.0
+    clip_cnt = sum(1 for s in samples if abs(s) >= 32760)
+    clip_ratio = round(clip_cnt / count, 4)
+    dc_offset_norm = round(abs(mean_val) / 32768.0, 4)
 
     # Detect ALSA XRUN / audio dropouts: short near-zero gaps (2..25 ms) flanked by active audio (> -42 dBFS)
     ch = max(1, channels)
+    ch0 = samples[0::ch]
+    zcr = 0.0
+    if len(ch0) > 1:
+        zc = sum(1 for i in range(1, len(ch0)) if (ch0[i] >= 0) != (ch0[i - 1] >= 0))
+        zcr = round(zc / (len(ch0) - 1), 4)
+    has_audible = rms_dbfs > -58.0 and (nonzero / count) > 0.01
+    static_noise_warn = bool(
+        has_audible and (clip_ratio >= 0.15 or dc_offset_norm >= 0.25 or (rms_dbfs > -6.0 and zcr > 0.35))
+    )
     ms_samples = max(ch, (max(8000, sample_rate) // 1000) * ch)
     ms_peaks: list[int] = []
     for i in range(0, count - ms_samples + 1, ms_samples):
@@ -80,7 +93,11 @@ def analyze_wav_live(path: str, tail_sec: float = 3.0) -> dict:
         "tail_rms_dbfs": rms_dbfs,
         "tail_peak_norm": round(peak / 32768.0, 4),
         "nonzero_sample_ratio": round(nonzero / count, 4),
-        "has_audible_signal": rms_dbfs > -58.0 and (nonzero / count) > 0.01,
+        "has_audible_signal": has_audible,
+        "clip_ratio": clip_ratio,
+        "dc_offset_norm": dc_offset_norm,
+        "zero_crossing_rate": zcr,
+        "audio_static_noise_warning": static_noise_warn,
         "dropout_events": dropout_events,
         "dropout_total_ms": dropout_total_ms,
         "audio_underrun_warning": dropout_events >= 2,
@@ -319,7 +336,24 @@ def parse_glstats(
     gl_version = str(primary.get("gl_version") or "")
     late_sh = int(primary.get("late_shader_compiles") or 0)
     late_pr = int(primary.get("late_program_links") or 0)
-    case_mm = primary.get("enoent_case_mismatches") or []
+    # Merge critical risk flags across all non-compositor child PIDs (e.g. splash -> crashed main binary)
+    case_mm_seen: set[tuple[str, str]] = set()
+    case_mm: list[dict] = []
+    any_child_dgl_abort = False
+    for entry in pool:
+        if entry is not primary:
+            if bool(entry.get("desktop_gl_context")):
+                desktop_gl_ctx = True
+            if int(entry.get("desktop_gl_rejected") or 0) > 0 and int(entry.get("frames") or 0) == 0:
+                any_child_dgl_abort = True
+                desktop_gl_rejected += int(entry.get("desktop_gl_rejected") or 0)
+        for mm in entry.get("enoent_case_mismatches") or []:
+            if not isinstance(mm, dict):
+                continue
+            k_mm = (str(mm.get("requested") or ""), str(mm.get("actual") or ""))
+            if k_mm not in case_mm_seen and len(case_mm) < 16:
+                case_mm_seen.add(k_mm)
+                case_mm.append(mm)
     enoent_spam = primary.get("enoent_spam") or []
 
     surf_w = int(primary.get("surface_w") or 0)
@@ -331,7 +365,7 @@ def parse_glstats(
     is_mali = bool(mali_core and mali_core.lower().startswith("mali"))
     tex_limit = MALI_MAX_TEX_DIM.get(mali_core, 8192 if is_mali else 0)
     desktop_tex_risk = bool(desktop_fmts) and (is_mali or not mali_core)
-    desktop_gl_risk = bool(desktop_gl_ctx or (desktop_gl_rejected > 0 and frames == 0))
+    desktop_gl_risk = bool(desktop_gl_ctx or any_child_dgl_abort or (desktop_gl_rejected > 0 and frames == 0))
     tex_size_risk = bool(tex_limit > 0 and max_tex_dim > tex_limit)
     stall_risk = (stalls_avg >= 0.5) or (stalls_max >= 2.0)
     late_shader_risk = (late_sh >= 5) or (late_pr >= 5)
@@ -425,6 +459,7 @@ def parse_glstats(
         "mali_strict": bool(primary.get("mali_strict")),
         "mali_masked_exts": int(primary.get("mali_masked_exts") or 0),
         "mali_masked_comp_fmts": int(primary.get("mali_masked_comp_fmts") or 0),
+        "mali_vk_bc_masked": int(primary.get("mali_vk_bc_masked") or 0),
         "estimated_uma_vram_mb": vram_cur,
         "estimated_uma_vram_peak_mb": vram_peak,
         "tex_mb": round(float(primary.get("tex_mb") or 0.0), 1),
@@ -453,6 +488,10 @@ def parse_glstats(
         out["vk_frames"] = int(primary.get("vk_frames") or 0)
         out["vk_vram_mb"] = round(float(primary.get("vk_vram_mb") or 0.0), 1)
         out["vk_vram_peak_mb"] = round(float(primary.get("vk_vram_peak_mb") or 0.0), 1)
+        if primary.get("vk_vram_mapped_mb") is not None:
+            out["vk_vram_mapped_mb"] = round(float(primary.get("vk_vram_mapped_mb") or 0.0), 1)
+        if primary.get("vk_vram_total_mb") is not None:
+            out["vk_vram_total_mb"] = round(float(primary.get("vk_vram_total_mb") or 0.0), 1)
         if int(primary.get("vk_fps_samples") or 0) > 0:
             for k in (
                 "vk_fps_samples",
@@ -582,6 +621,7 @@ def build_remediation_hints(
     tcg_jit: dict | None = None,
     audio: dict | None = None,
     shaders: dict | None = None,
+    video: dict | None = None,
 ) -> list[dict]:
     """Map active QA risk flags to concrete, actionable PortMaster remediation steps for AI agents."""
     hints: list[dict] = []
@@ -590,6 +630,7 @@ def build_remediation_hints(
     jit = tcg_jit if isinstance(tcg_jit, dict) else {}
     aud = audio if isinstance(audio, dict) else {}
     sh = shaders if isinstance(shaders, dict) else {}
+    vid = video if isinstance(video, dict) else {}
 
     if gs.get("desktop_gl_context_risk"):
         hints.append({
@@ -656,6 +697,16 @@ def build_remediation_hints(
             "code": "AUDIO_XRUN_DROPOUTS",
             "action": "Increase audio buffer/period size (SDL_AUDIO_SAMPLES / FMOD DSP buffer / PipeWire quantum) or reduce main-thread frame spikes.",
         })
+    if aud.get("audio_static_noise_warning"):
+        hints.append({
+            "code": "AUDIO_STATIC_NOISE_RISK",
+            "action": "Check PCM sample format/endianness/decoder (e.g. F32LE fed to S16LE ALSA sink or broken ARM Vorbis/ADPCM decode causing full-scale clipping/white noise).",
+        })
+    if vid.get("magenta_shader_fallback_risk"):
+        hints.append({
+            "code": "MAGENTA_SHADER_FALLBACK_RISK",
+            "action": f"Pure #FF00FF magenta area detected ({round(float(vid.get('magenta_pixel_ratio') or 0.0) * 100.0, 2)}% of frame — typical Unity Hidden/InternalErrorShader); inspect/patch missing GLES3/Vulkan shader variants.",
+        })
     if sh.get("fillrate_bottleneck_1080p_risk") or sh.get("stack_spilling_shaders"):
         hints.append({
             "code": "FILLRATE_BOTTLENECK_1080P",
@@ -695,6 +746,11 @@ def _extract_report_risks(rep: dict) -> set[str]:
     aud = rep.get("audio_summary") if isinstance(rep.get("audio_summary"), dict) else {}
     if aud.get("audio_underrun_warning"):
         risks.add("AUDIO_XRUN_DROPOUTS")
+    if aud.get("audio_static_noise_warning"):
+        risks.add("AUDIO_STATIC_NOISE_RISK")
+    vid = rep.get("video_analysis") if isinstance(rep.get("video_analysis"), dict) else {}
+    if vid.get("magenta_shader_fallback_risk"):
+        risks.add("MAGENTA_SHADER_FALLBACK_RISK")
     if int(rep.get("shader_errors") or 0) > 0:
         risks.add("SHADER_COMPILE_ERRORS")
     return risks
@@ -911,6 +967,14 @@ def analyze_frames(
         elif bw < w * 0.55 or bh < h * 0.55:
             viewport_issue = "excessive_cropping_or_tiny_viewport"
 
+    # Detect Unity Hidden/InternalErrorShader pure #FF00FF magenta fallback surfaces
+    probe_rgb = im1 if w <= 640 else im1.resize((640, max(1, int(h * 640 / w))), Image.Resampling.NEAREST)
+    raw_rgb = probe_rgb.tobytes()
+    n_probe = max(1, len(raw_rgb) // 3)
+    mag_cnt = sum(1 for i in range(0, len(raw_rgb), 3) if raw_rgb[i] >= 248 and raw_rgb[i + 1] <= 6 and raw_rgb[i + 2] >= 248)
+    mag_ratio = round(mag_cnt / n_probe, 4)
+    mag_risk = mag_ratio >= 0.005
+
     motion_pct = None
     if img_b_path and os.path.exists(img_b_path):
         im2 = Image.open(img_b_path).convert("RGB")
@@ -927,6 +991,8 @@ def analyze_frames(
         "dark_pixel_ratio": round(dark_ratio, 4),
         "active_bbox": list(bbox) if bbox else None,
         "viewport_warning": viewport_issue,
+        "magenta_pixel_ratio": mag_ratio,
+        "magenta_shader_fallback_risk": mag_risk,
         "frame_motion_pct_300ms": motion_pct,
     }
 
@@ -1600,7 +1666,7 @@ if __name__ == "__main__":
     elif mode == "remediation":
         def _jarg(idx: int):
             return json.loads(sys.argv[idx]) if len(sys.argv) > idx and sys.argv[idx] not in ("", "null") else None
-        print(json.dumps(build_remediation_hints(_jarg(2), _jarg(3), _jarg(4), _jarg(5), _jarg(6))))
+        print(json.dumps(build_remediation_hints(_jarg(2), _jarg(3), _jarg(4), _jarg(5), _jarg(6), _jarg(7))))
     elif mode == "io_stream":
         rb = int(sys.argv[2]) if len(sys.argv) > 2 else 0
         ri = int(sys.argv[3]) if len(sys.argv) > 3 else 0

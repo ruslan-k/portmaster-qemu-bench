@@ -34,6 +34,22 @@ while true; do
         exec 9>&-
         continue
       fi
+      # Reap orphaned interactive sessions whose lease watchdog died or whose heartbeat expired (> ORPHAN_TTL_SEC)
+      if [[ -f "$WORKDIR/session.id" ]]; then
+        ORPHAN_TTL="${PM_ORPHAN_TTL_SEC:-900}"
+        LPID=$(cat "$WORKDIR/lease.pid" 2>/dev/null || echo 0)
+        NOW_S=$(date +%s)
+        HB_S=$(stat -c %Y "$WORKDIR/lease.heartbeat" 2>/dev/null || echo 0)
+        if ! { [[ "$LPID" =~ ^[0-9]+$ ]] && (( LPID > 1 )) && kill -0 "$LPID" 2>/dev/null; } || (( NOW_S - HB_S > ORPHAN_TTL )); then
+          echo "[warm-poold:${PROFILE}] Reaping orphaned session $(cat "$WORKDIR/session.id" 2>/dev/null) on slot $s (age $((NOW_S - HB_S))s)" >&2
+          [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+          sleep 0.2
+          rm -rf "$WORKDIR"
+        else
+          exec 9>&-
+          continue
+        fi
+      fi
 
       echo "[warm-poold:${PROFILE}] Warming slot $s ($MODE)..." >&2
       "$BENCH_DIR/start-slot.sh" "$s" "$MODE" "$PROFILE" 9>&- || { exec 9>&-; continue; }

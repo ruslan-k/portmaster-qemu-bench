@@ -300,6 +300,52 @@ def _audit_gptokeyb_script(sh_name: str, txt: str, pdir: Path) -> tuple[list[str
     return errs, warns
 
 
+_CFW_BASE_SYSTEM_LIBS_RE = re.compile(
+    r"^(?:"
+    r"ld-linux[^.]*\.so\.\d+|"
+    r"libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libresolv\.so\.2|libutil\.so\.1|"
+    r"libnsl\.so\.\d+|libcrypt\.so\.\d+|libanl\.so\.1|libmvec\.so\.1|"
+    r"libstdc\+\+\.so\.6|libgcc_s\.so\.1|libatomic\.so\.1|libgomp\.so\.1|"
+    r"libz\.so\.1|libbz2\.so\.\d+|liblzma\.so\.5|libzstd\.so\.1|"
+    r"libEGL\.so\.1|libGLESv2\.so\.2|libGLESv1_CM\.so\.1|libGL\.so\.1|libGLX\.so\.0|libGLdispatch\.so\.0|"
+    r"libvulkan\.so\.1|libgbm\.so\.1|libdrm\.so\.2|"
+    r"libwayland-(?:client|server|egl|cursor)\.so\.\d+|libxkbcommon\.so\.0|"
+    r"libasound\.so\.2|libpulse(?:-simple)?\.so\.0|libpipewire-0\.3\.so\.0|libopenal\.so\.1|"
+    r"libSDL2-2\.0\.so\.0|libSDL-1\.2\.so\.0|libevdev\.so\.2|libudev\.so\.1|libdbus-1\.so\.3|"
+    r"libX11(?:-xcb)?\.so\.6|libXext\.so\.6|libXrandr\.so\.2|libXi\.so\.6|libXcursor\.so\.1|libXfixes\.so\.3|"
+    r"libXrender\.so\.1|libXss\.so\.1|libXxf86vm\.so\.1|libxcb(?:-[a-z0-9]+)?\.so\.\d+|"
+    r"libexpat\.so\.1|libffi\.so\.\d+|libfreetype\.so\.6|libfontconfig\.so\.1|"
+    r"libpng16\.so\.16|libjpeg\.so\.\d+|libssl\.so\.\d+|libcrypto\.so\.\d+|libcurl\.so\.4|"
+    r"libglib-2\.0\.so\.0|libgobject-2\.0\.so\.0|libgio-2\.0\.so\.0|libgmodule-2\.0\.so\.0|libgthread-2\.0\.so\.0|"
+    r"libogg\.so\.0|libvorbis(?:file|enc)?\.so\.\d+|libncursesw?\.so\.\d+|libtinfo\.so\.\d+|"
+    r"libuuid\.so\.1|libpcre2?-[0-9]+\.so\.\d+|libreadline\.so\.\d+|libsqlite3\.so\.0"
+    r")$"
+)
+
+_HARDCODED_SD_PATH_RE = re.compile(
+    r"(?:/roms2?/ports/|/storage/roms/ports/|/mnt/SDCARD/Roms/ports/|/mnt/mmc/ROMS/Ports/|/userdata/roms/ports/)"
+)
+
+
+def _audit_hardcoded_sd_paths(sh_name: str, txt: str) -> list[str]:
+    """Detect hardcoded single-CFW/SD1 port paths outside standard PortMaster controlfolder bootstrap."""
+    warns: list[str] = []
+    seen: set[str] = set()
+    for raw in txt.splitlines():
+        clean = _strip_sh_comment(raw).strip()
+        if not clean:
+            continue
+        if any(tok in clean for tok in ("controlfolder", "PortMaster", "XDG_DATA_HOME", "PORTS_DIR", "directory=")):
+            continue
+        m = _HARDCODED_SD_PATH_RE.search(clean)
+        if m and m.group(0) not in seen:
+            seen.add(m.group(0))
+            warns.append(
+                f"{sh_name}: hardcoded path '{m.group(0)}' breaks dual-SD/multi-CFW installs; prefer '$GAMEDIR' or '$directory/ports'"
+            )
+    return warns
+
+
 def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | None = None) -> dict:
     root = Path(root_path).expanduser().resolve()
     errors, warnings = [], []
@@ -332,6 +378,8 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
     has_licenses = False
     elf_checked = 0
     elf_arches: list[tuple[Path, str]] = []
+    bundled_sonames: set[str] = set()
+    elf_needed: list[tuple[Path, str]] = []
     seen_lower: dict[str, Path] = {}
     highest_glibc: tuple[int, ...] | None = None
     highest_glibcxx: tuple[int, ...] | None = None
@@ -382,9 +430,14 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 elif re.search(r"Machine:\s+ARM\b", hdr.stdout):
                     elf_arches.append((rel, "armhf"))
                 if ".so" in name:
+                    bundled_sonames.add(name)
                     m = re.search(r"Library soname: \[([^\]]+)\]", hdr.stdout)
-                    if m and m.group(1) != name:
-                        warnings.append(f"Library filename '{name}' differs from SONAME '{m.group(1)}': {rel}")
+                    if m:
+                        bundled_sonames.add(m.group(1))
+                        if m.group(1) != name:
+                            warnings.append(f"Library filename '{name}' differs from SONAME '{m.group(1)}': {rel}")
+                for m_need in re.finditer(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", hdr.stdout):
+                    elf_needed.append((rel, m_need.group(1)))
                 for m_rp in re.finditer(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]+)\]", hdr.stdout):
                     bad_rp = [p for p in m_rp.group(1).split(":") if p.startswith(host_rpath_prefixes)]
                     if bad_rp:
@@ -420,6 +473,7 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         g_errs, g_warns = _audit_gptokeyb_script(sh.name, txt, pdir)
         errors.extend(g_errs)
         warnings.extend(g_warns)
+        warnings.extend(_audit_hardcoded_sd_paths(sh.name, txt))
         if re.search(r"\bln\s+-s", txt):
             warnings.append(f"{sh.name}: raw 'ln -s' fails on exFAT; prefer bind_directories / bind_files")
         if (
@@ -436,6 +490,7 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
             if sc.returncode != 0:
                 errors.append(f"shellcheck errors in {sh.name}:\n{sc.stdout.strip()}")
 
+    has_declared_runtime = False
     meta_base = pdir if (pdir / "port.json").exists() else root
     pj = meta_base / "port.json"
     if not pj.exists():
@@ -451,6 +506,7 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 runtimes = [runtimes] if runtimes.strip() else []
             elif not isinstance(runtimes, list):
                 runtimes = []
+            has_declared_runtime = bool([r for r in runtimes if isinstance(r, str) and r.strip()])
             for rt in runtimes:
                 if not isinstance(rt, str) or not rt.strip():
                     continue
@@ -478,6 +534,20 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                             )
         except Exception as exc:
             errors.append(f"Invalid JSON in port.json: {exc}")
+
+    # Audit DT_NEEDED dependencies against port-bundled libs/ and minimal CFW base libraries
+    missing_needed_seen: set[tuple[str, str]] = set()
+    missing_needed_emitted = 0
+    for rel_elf, dep_so in elf_needed:
+        if dep_so in bundled_sonames or _CFW_BASE_SYSTEM_LIBS_RE.match(dep_so):
+            continue
+        key_pair = (str(rel_elf), dep_so)
+        if key_pair in missing_needed_seen or missing_needed_emitted >= 12:
+            continue
+        missing_needed_seen.add(key_pair)
+        missing_needed_emitted += 1
+        rt_note = " (verify provided by declared runtime)" if has_declared_runtime else " (may be missing on minimal CFWs like muOS/CrossMix)"
+        warnings.append(f"{rel_elf}: unresolved DT_NEEDED '{dep_so}' not bundled in port libs/{rt_note}")
 
     gi = meta_base / "gameinfo.xml"
     if not gi.exists():
