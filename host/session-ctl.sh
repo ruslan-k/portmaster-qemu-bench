@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller v4.11 (runs inside distrobox pm-lab or Linux host)
+# Multi-profile interactive session controller v4.12 (runs inside distrobox pm-lab or Linux host)
 # Usage:
 #   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
 #   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
-#   session-ctl.sh replay <session_id> [trace_ref="latest"] [frame_mode=compact] [freeze_after=0] [telemetry=full]
+#   session-ctl.sh replay <session_id> [trace_ref="latest"] [frame_mode=compact] [freeze_after=0] [telemetry=full] [sync_visual=0] [visual_timeout_sec=12] [visual_max_hamming=12]
 #   session-ctl.sh checkpoint <session_id> <save|load|list|delete> [name=""] [relaunch=1] [boot_wait=5] [frame_mode=compact]
 #   session-ctl.sh inspect <session_id> <kind>
 #   session-ctl.sh patch <session_id> <tar_gz_path>
@@ -237,17 +237,30 @@ vpad_send_quick() {
 }
 
 record_trace_step() {
-  local actions_str="$1" tel="${2:-full}" frz="${3:-0}"
+  local actions_str="$1" tel="${2:-full}" frz="${3:-0}" anchor="${4:-}"
   [[ -n "$actions_str" && -d "${WORKDIR:-}" ]] || return 0
   jq -cn \
     --arg actions "$actions_str" \
     --arg telemetry "$tel" \
+    --arg anchor "$anchor" \
     --argjson freeze "$([[ "$frz" == "1" ]] && echo true || echo false)" \
     '{
       actions: ($actions | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))),
       telemetry: $telemetry,
       freeze: $freeze
-    }' >> "$WORKDIR/input.trace.jsonl" 2>/dev/null || true
+    } + (if $anchor != "" then {visual_anchor_dhash: $anchor} else {} end)' >> "$WORKDIR/input.trace.jsonl" 2>/dev/null || true
+}
+
+capture_pre_step_dhash() {
+  local png="$WORKDIR/frame.png"
+  if [[ ! -s "$png" ]]; then
+    png="$WORKDIR/_pre_step.png"
+    qmp_shot "$WORKDIR" "$png" >/dev/null 2>&1 || true
+  fi
+  if [[ -s "$png" ]]; then
+    "$BENCH_DIR/analyze-media.py" dhash "$png" 2>/dev/null | jq -r '.dhash // ""' || true
+  fi
+  rm -f "$WORKDIR/_pre_step.png"
 }
 
 run_step_actions() {
@@ -471,7 +484,7 @@ launch_guest_port() {
 
   "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} PROFILE_ENV_VARS=${penv_q} MALI_MAX_DIM=${mdim_q} MALI_STRICT_DEFAULT=${mstrict_q} bash -s" <<'EOF'
 set -euo pipefail
-rm -f /tmp/port.log /tmp/port.log.offset /tmp/port.extlog.offset /tmp/port.pid /tmp/port.env_override /tmp/port.io.prev
+rm -f /tmp/port.log /tmp/port.log.offset /tmp/port.extlog.offset /tmp/port.pid /tmp/port.env_override /tmp/port.io.prev /tmp/port.vmstat.prev
 touch /tmp/port.start_marker
 if [[ -p /run/pm-vpad.fifo ]]; then
   echo 'reset' > /run/pm-vpad.fifo || true
@@ -580,7 +593,7 @@ if [[ -d "$GUEST_HOME" && -f /tmp/port.start_marker ]]; then
   home_leaks=$(find "$GUEST_HOME" -xdev -mindepth 1 -newer /tmp/port.start_marker -type f \
     ! -path '*/.cache/*' ! -name '.bash_history' ! -path '*/.local/share/sway*' \
     ! -path '*/.local/state/wireplumber/*' ! -path '*/.config/PortMaster/*' ! -name 'pm_dialog.txt' \
-    ! -name 'device_info_*.txt' ! -path '*/.config/profile.d/*' \
+    ! -name 'device_info_*.txt' ! -name '.boot_last_step' ! -path '*/.config/profile.d/*' \
     2>/dev/null | head -n 20 | join_csv || true)
 fi
 printf '{"orphan_processes":"%s","leftover_squashfs":"%s","audio_dev_holders":"%s","unbound_home_files":"%s"}' \
@@ -699,24 +712,40 @@ if [[ -f /tmp/port.io.prev ]]; then
 fi
 printf '%s %s %s\n' "$io_ts_ms" "$io_rb_cur" "$io_ri_cur" > /tmp/port.io.prev
 
+# Snapshot ZRAM swap paging (/proc/vmstat pswpin/pswpout) + memory PSI (some avg10) for ZRAM_THRASH_RISK
+read -r sw_in_cur sw_out_cur <<< "$(awk '/^pswpin /{i=$2} /^pswpout /{o=$2} END{printf "%d %d", i+0, o+0}' /proc/vmstat 2>/dev/null || echo '0 0')"
+psi_mem_some10=$(awk '/^some /{for(i=1;i<=NF;i++) if($i ~ /^avg10=/){sub(/^avg10=/,"",$i); print $i; exit}}' /proc/pressure/memory 2>/dev/null || echo 0)
+[[ "$psi_mem_some10" =~ ^[0-9]+(\.[0-9]+)?$ ]] || psi_mem_some10="0"
+sw_in_delta=-1; sw_out_delta=-1; sw_dt_ms=0
+if [[ -f /tmp/port.vmstat.prev ]]; then
+  read -r prev_sw_ts prev_sw_in prev_sw_out < /tmp/port.vmstat.prev 2>/dev/null || true
+  if [[ -n "${prev_sw_ts:-}" && "$io_ts_ms" -gt "$prev_sw_ts" && "$sw_in_cur" -ge "${prev_sw_in:-0}" && "$sw_out_cur" -ge "${prev_sw_out:-0}" ]]; then
+    sw_dt_ms=$((io_ts_ms - prev_sw_ts))
+    sw_in_delta=$((sw_in_cur - prev_sw_in))
+    sw_out_delta=$((sw_out_cur - prev_sw_out))
+  fi
+fi
+printf '%s %s %s\n' "$io_ts_ms" "$sw_in_cur" "$sw_out_cur" > /tmp/port.vmstat.prev
+
 hud_b64=$(printf '%s' "$hud_raw" | base64 -w0)
 dc_b64=$(printf '%s' "$dc_raw" | base64 -w0)
 ft_b64=$(printf '%s' "$ft_raw" | base64 -w0)
 gls_b64=$(printf '%s' "$glstats_raw" | base64 -w0)
 vkcsv_b64=$(printf '%s' "$vk_csv_raw" | base64 -w0)
 delta=$(printf '%s' "$delta_raw" | base64 -w0)
-printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","io_rb_d":%d,"io_ri_d":%d,"io_dt_ms":%d,"delta_b64":"%s","hud_b64":"%s","dc_b64":"%s","ft_b64":"%s","gls_b64":"%s","vkcsv_b64":"%s"}' \
-  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$io_rb_delta" "$io_ri_delta" "$io_dt_ms" "$delta" "$hud_b64" "$dc_b64" "$ft_b64" "$gls_b64" "$vkcsv_b64"
+printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","io_rb_d":%d,"io_ri_d":%d,"io_dt_ms":%d,"sw_in_d":%d,"sw_out_d":%d,"sw_dt_ms":%d,"psi_mem_some10":%s,"delta_b64":"%s","hud_b64":"%s","dc_b64":"%s","ft_b64":"%s","gls_b64":"%s","vkcsv_b64":"%s"}' \
+  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$io_rb_delta" "$io_ri_delta" "$io_dt_ms" "$sw_in_delta" "$sw_out_delta" "$sw_dt_ms" "$psi_mem_some10" "$delta" "$hud_b64" "$dc_b64" "$ft_b64" "$gls_b64" "$vkcsv_b64"
 EOF
 )
 
-  local delta_txt audio_json fps_json cal_json est_hw_json dc_b64 ft_b64 gls_b64 vkcsv_b64 glstats_json mem_avail_cur uma_tax_cur dev_ram_cur io_rb_d io_ri_d io_dt_ms io_json cont_peers
+  local delta_txt audio_json fps_json cal_json est_hw_json dc_b64 ft_b64 gls_b64 vkcsv_b64 glstats_json mem_avail_cur uma_tax_cur dev_ram_cur io_rb_d io_ri_d io_dt_ms io_json sw_in_d sw_out_d sw_dt_ms psi_m10 zram_cur zram_json cont_peers
   delta_txt=$(echo "$guest_raw" | jq -r '.delta_b64' | base64 -d 2>/dev/null || true)
   dc_b64=$(echo "$guest_raw" | jq -r '.dc_b64 // ""')
   ft_b64=$(echo "$guest_raw" | jq -r '.ft_b64 // ""')
   gls_b64=$(echo "$guest_raw" | jq -r '.gls_b64 // ""')
   vkcsv_b64=$(echo "$guest_raw" | jq -r '.vkcsv_b64 // ""')
   mem_avail_cur=$(echo "$guest_raw" | jq -r '.mem_avail_mb // -1')
+  zram_cur=$(echo "$guest_raw" | jq -r '.zram_used_mb // 0')
   io_rb_d=$(echo "$guest_raw" | jq -r '.io_rb_d // -1')
   io_ri_d=$(echo "$guest_raw" | jq -r '.io_ri_d // -1')
   io_dt_ms=$(echo "$guest_raw" | jq -r '.io_dt_ms // 0')
@@ -726,6 +755,23 @@ EOF
     io_dt_s=$(awk -v ms="$io_dt_ms" 'BEGIN {printf "%.3f", ms / 1000.0}')
     io_json=$("$BENCH_DIR/analyze-media.py" io_stream "$io_rb_d" "$io_ri_d" "$io_dt_s" "${SD_BPS_READ:-35000000}" "${SD_IOPS:-1500}" 2>/dev/null || echo 'null')
     [[ -n "$io_json" ]] || io_json="null"
+  fi
+  sw_in_d=$(echo "$guest_raw" | jq -r '.sw_in_d // -1')
+  sw_out_d=$(echo "$guest_raw" | jq -r '.sw_out_d // -1')
+  sw_dt_ms=$(echo "$guest_raw" | jq -r '.sw_dt_ms // 0')
+  psi_m10=$(echo "$guest_raw" | jq -r '.psi_mem_some10 // 0')
+  zram_json="null"
+  if (( sw_dt_ms >= 1000 && sw_in_d >= 0 && sw_out_d >= 0 )); then
+    local sw_dt_s
+    sw_dt_s=$(awk -v ms="$sw_dt_ms" 'BEGIN {printf "%.3f", ms / 1000.0}')
+    zram_json=$("$BENCH_DIR/analyze-media.py" zram_thrash "$sw_in_d" "$sw_out_d" "$sw_dt_s" "$psi_m10" "$zram_cur" 2>/dev/null || echo 'null')
+    zram_json=$(sanitize_json "$zram_json" "null")
+    if [[ "$zram_json" != "null" ]]; then
+      printf '%s\n' "$zram_json" > "$WORKDIR/zram_last.json" 2>/dev/null || true
+      if [[ "$(echo "$zram_json" | jq -r '.zram_thrash_risk // false')" == "true" ]]; then
+        printf '%s\n' "$zram_json" > "$WORKDIR/zram_worst.json" 2>/dev/null || true
+      fi
+    fi
   fi
   local hud_decoded
   hud_decoded=$(echo "$guest_raw" | jq -r '.hud_b64 // ""' | base64 -d 2>/dev/null || true)
@@ -770,7 +816,7 @@ EOF
   fi
   cont_peers=$(detect_core_contention_json 2>/dev/null || echo '[]')
   local hints_json
-  hints_json=$("$BENCH_DIR/analyze-media.py" remediation "$glstats_json" "$io_json" "null" "$audio_json" "null" "$vid_quick" 2>/dev/null || echo '[]')
+  hints_json=$("$BENCH_DIR/analyze-media.py" remediation "$glstats_json" "$io_json" "null" "$audio_json" "null" "$vid_quick" "$zram_json" 2>/dev/null || echo '[]')
   [[ -n "$hints_json" ]] || hints_json="[]"
   if [[ "$(echo "$cont_peers" | jq 'length')" -gt 0 ]]; then
     hints_json=$(echo "$hints_json" | jq '. + [{code:"CPU_CORE_CONTENTION", action:"Another active unpaused accurate session overlaps physical host cores (e.g. rgvitapro-rocknix + tsps-spruce on cores 4..7); pass freeze_on_think=true or close the peer session for repeatable FPS/p99."}]')
@@ -789,10 +835,11 @@ EOF
     --argjson fps "$fps_json" \
     --argjson gls "$glstats_json" \
     --argjson iost "$io_json" \
+    --argjson zram "$zram_json" \
     --argjson est_hw "$est_hw_json" \
     --argjson hints "$hints_json" \
     --argjson peers "$cont_peers" \
-    'del(.delta_b64, .hud_b64, .dc_b64, .ft_b64, .gls_b64, .vkcsv_b64, .io_rb_d, .io_ri_d, .io_dt_ms) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, gl_stats: $gls, io_streaming: $iost, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame} + (if ($hints|length) > 0 then {remediation_hints: $hints} else {} end) + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end)'
+    'del(.delta_b64, .hud_b64, .dc_b64, .ft_b64, .gls_b64, .vkcsv_b64, .io_rb_d, .io_ri_d, .io_dt_ms, .sw_in_d, .sw_out_d, .sw_dt_ms, .psi_mem_some10) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, gl_stats: $gls, io_streaming: $iost, zram_thrashing: $zram, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame} + (if ($hints|length) > 0 then {remediation_hints: $hints} else {} end) + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end)'
 }
 
 case "$CMD" in
@@ -933,7 +980,7 @@ case "$CMD" in
     echo "$LAUNCH_SH" > "$WORKDIR/launch_sh.name"
     echo "$BOOT_WAIT" > "$WORKDIR/boot_wait.sec"
     printf '%s' "$ENV_B64" > "$WORKDIR/env.b64"
-    rm -f "$WORKDIR/input.trace.jsonl"
+    rm -f "$WORKDIR/input.trace.jsonl" "$WORKDIR/zram_last.json" "$WORKDIR/zram_worst.json" "$WORKDIR/frame.png"
     touch "$WORKDIR/lease.heartbeat"
     rm -f "$WORKDIR"/shaders/*
 
@@ -1048,8 +1095,9 @@ case "$CMD" in
     rm -f "$WORKDIR"/strip_*.png "$WORKDIR/frame_strip.jpg"
     STRIP_IDX=0
     HAS_CAPTURE=0
+    PRE_DHASH=$(capture_pre_step_dhash 2>/dev/null || true)
     run_step_actions "$ACTIONS" 1
-    record_trace_step "$ACTIONS" "$TELEMETRY" "$FREEZE_AFTER"
+    record_trace_step "$ACTIONS" "$TELEMETRY" "$FREEZE_AFTER" "$PRE_DHASH"
 
     OUT_FMODE="$FRAME_MODE"
     if (( HAS_CAPTURE == 1 )) || [[ "$FRAME_MODE" == "strip" ]]; then
@@ -1106,6 +1154,9 @@ case "$CMD" in
     FRAME_MODE="${3:-compact}"
     FREEZE_AFTER="${4:-0}"
     TELEMETRY="${5:-full}"
+    SYNC_VISUAL="${6:-0}"
+    VISUAL_TIMEOUT_SEC="${7:-12}"
+    VISUAL_MAX_HAMMING="${8:-12}"
     verify_session "$SID"
 
     REPORT_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/reports"
@@ -1130,18 +1181,21 @@ case "$CMD" in
       exit 1
     fi
 
-    mapfile -t REPLAY_STEPS < <(jq -r '
+    mapfile -t REPLAY_STEP_JSONS < <(jq -c '
       if type == "array" then
-        [(map(tostring) | join("; "))]
+        [{actions: (map(tostring) | join("; ")), anchor: ""}]
       elif (.steps | type) == "array" and (.steps | length) > 0 then
-        [.steps[] | (.actions // []) | map(tostring) | select(length > 0) | join("; ")]
+        [.steps[] | {
+          actions: ((.actions // []) | map(tostring) | select(length > 0) | join("; ")),
+          anchor: (.visual_anchor_dhash // "")
+        } | select(.actions != "")]
       elif (.flat_actions | type) == "array" and (.flat_actions | length) > 0 then
-        [(.flat_actions | map(tostring) | join("; "))]
+        [{actions: (.flat_actions | map(tostring) | join("; ")), anchor: ""}]
       else
         []
       end | .[]
     ' "$TRACE_PATH" 2>/dev/null)
-    if (( ${#REPLAY_STEPS[@]} == 0 )); then
+    if (( ${#REPLAY_STEP_JSONS[@]} == 0 )); then
       echo "Trace contains no executable actions: $TRACE_PATH" >&2
       exit 1
     fi
@@ -1158,13 +1212,30 @@ case "$CMD" in
     TOTAL_ELAPSED_MS="0"
     STEPS_REPLAYED=0
     ACTIONS_REPLAYED=0
+    VISUAL_MATCHED=0
+    VISUAL_TIMEOUTS=0
+    VISUAL_WAITED_MS="0"
     ALLOW_STRIP=0
     [[ "$FRAME_MODE" == "strip" ]] && ALLOW_STRIP=1
 
-    for STEP_LINE in "${REPLAY_STEPS[@]}"; do
+    for STEP_OBJ in "${REPLAY_STEP_JSONS[@]}"; do
+      STEP_LINE=$(echo "$STEP_OBJ" | jq -r '.actions // ""')
+      STEP_ANCHOR=$(echo "$STEP_OBJ" | jq -r '.anchor // ""')
       [[ -n "$STEP_LINE" ]] || continue
+      if [[ "$SYNC_VISUAL" == "1" && "$STEP_ANCHOR" =~ ^[0-9a-fA-F]{16}$ ]]; then
+        ANCHOR_RES=$("$BENCH_DIR/analyze-media.py" wait_dhash "$WORKDIR/qmp.sock" "$WORKDIR" "$STEP_ANCHOR" "$VISUAL_TIMEOUT_SEC" "$VISUAL_MAX_HAMMING" 2>/dev/null || echo '{"matched":false,"waited_ms":0}')
+        if [[ "$(echo "$ANCHOR_RES" | jq -r '.matched // false')" == "true" ]]; then
+          VISUAL_MATCHED=$((VISUAL_MATCHED + 1))
+        else
+          VISUAL_TIMEOUTS=$((VISUAL_TIMEOUTS + 1))
+        fi
+        _aw=$(echo "$ANCHOR_RES" | jq -r '.waited_ms // 0')
+        if [[ "$_aw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+          VISUAL_WAITED_MS=$(awk -v a="$VISUAL_WAITED_MS" -v b="$_aw" 'BEGIN {printf "%.1f", a + b}')
+        fi
+      fi
       run_step_actions "$STEP_LINE" "$ALLOW_STRIP"
-      record_trace_step "$STEP_LINE" "$TELEMETRY" "$FREEZE_AFTER"
+      record_trace_step "$STEP_LINE" "$TELEMETRY" "$FREEZE_AFTER" "$STEP_ANCHOR"
       STEPS_REPLAYED=$((STEPS_REPLAYED + 1))
       STEP_ACT_CNT=$(printf '%s' "$STEP_LINE" | awk -F';' '{c=0; for(i=1;i<=NF;i++){gsub(/^[ \t]+|[ \t]+$/,"",$i); if(length($i)>0) c++} print c}')
       ACTIONS_REPLAYED=$((ACTIONS_REPLAYED + STEP_ACT_CNT))
@@ -1172,6 +1243,13 @@ case "$CMD" in
         TOTAL_ELAPSED_MS=$(awk -v a="$TOTAL_ELAPSED_MS" -v b="$INPUT_ELAPSED_MS" 'BEGIN {printf "%.1f", a + b}')
       fi
     done
+
+    VISUAL_SYNC_JSON=$(jq -n \
+      --argjson en "$([[ "$SYNC_VISUAL" == "1" ]] && echo true || echo false)" \
+      --argjson m "$VISUAL_MATCHED" \
+      --argjson to "$VISUAL_TIMEOUTS" \
+      --argjson w "$VISUAL_WAITED_MS" \
+      '{enabled: $en, matched: $m, timeouts: $to, waited_ms: $w}')
 
     OUT_FMODE="$FRAME_MODE"
     if [[ "$FRAME_MODE" == "strip" ]]; then
@@ -1202,12 +1280,13 @@ case "$CMD" in
         --argjson paused "$VM_PAUSED" --argjson audio "$AUDIO_JSON" \
         --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
         --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
+        --argjson vsync "$VISUAL_SYNC_JSON" \
         --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
         '{
           session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber),
           replayed: true, trace_path: $tpath,
           trace_source_profile: (if $tprof == "" then null else $tprof end),
-          steps_replayed: $srep, actions_replayed: $arep,
+          steps_replayed: $srep, actions_replayed: $arep, visual_sync: $vsync,
           telemetry: "fast", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
           vm_paused: $paused, audio_live: $audio, frame_mime: $fmime, frame_b64: $frame
         }'
@@ -1224,10 +1303,11 @@ case "$CMD" in
         --argjson paused "$VM_PAUSED" \
         --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
         --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
+        --argjson vsync "$VISUAL_SYNC_JSON" \
         '. + {
           replayed: true, trace_path: $tpath,
           trace_source_profile: (if $tprof == "" then null else $tprof end),
-          steps_replayed: $srep, actions_replayed: $arep,
+          steps_replayed: $srep, actions_replayed: $arep, visual_sync: $vsync,
           telemetry: "full", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
           vm_paused: $paused
         }'
@@ -1393,7 +1473,7 @@ case "$CMD" in
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
 
-    rm -f "$WORKDIR/jit_gameplay.json" "$WORKDIR/input.trace.jsonl"
+    rm -f "$WORKDIR/jit_gameplay.json" "$WORKDIR/input.trace.jsonl" "$WORKDIR/zram_last.json" "$WORKDIR/zram_worst.json" "$WORKDIR/frame.png"
     "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_start.json" 2>/dev/null || rm -f "$WORKDIR/jit_start.json"
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
@@ -1589,7 +1669,14 @@ EOF
     [[ -n "$JIT_FINAL" ]] || JIT_FINAL="null"
     EST_HW_FINAL=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_FINAL" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "$SHADER_JSON" "$GLSTATS_FINAL" 2>/dev/null || echo 'null')
     [[ -n "$EST_HW_FINAL" ]] || EST_HW_FINAL="null"
-    HINTS_FINAL=$("$BENCH_DIR/analyze-media.py" remediation "$GLSTATS_FINAL" "null" "$JIT_FINAL" "$AUDIO_FINAL" "$SHADER_JSON" 2>/dev/null || echo '[]')
+    ZRAM_FINAL="null"
+    if [[ -s "$WORKDIR/zram_worst.json" ]]; then
+      ZRAM_FINAL=$(cat "$WORKDIR/zram_worst.json" 2>/dev/null || echo 'null')
+    elif [[ -s "$WORKDIR/zram_last.json" ]]; then
+      ZRAM_FINAL=$(cat "$WORKDIR/zram_last.json" 2>/dev/null || echo 'null')
+    fi
+    ZRAM_FINAL=$(sanitize_json "$ZRAM_FINAL" "null")
+    HINTS_FINAL=$("$BENCH_DIR/analyze-media.py" remediation "$GLSTATS_FINAL" "null" "$JIT_FINAL" "$AUDIO_FINAL" "$SHADER_JSON" "null" "$ZRAM_FINAL" 2>/dev/null || echo '[]')
     [[ -n "$HINTS_FINAL" ]] || HINTS_FINAL="[]"
     CONT_FINAL=$(detect_core_contention_json 2>/dev/null || echo '[]')
     if [[ "$(echo "$CONT_FINAL" | jq 'length')" -gt 0 ]]; then
@@ -1643,6 +1730,7 @@ EOF
       --argjson audio "$AUDIO_FINAL" \
       --argjson fps "$FPS_FINAL" \
       --argjson gls "$GLSTATS_FINAL" \
+      --argjson zram "$ZRAM_FINAL" \
       --argjson jit "$JIT_FINAL" \
       --argjson est_hw "$EST_HW_FINAL" \
       --argjson hints "$HINTS_FINAL" \
@@ -1656,6 +1744,7 @@ EOF
         teardown_audit: $teardown,
         fps_summary: $fps,
         gl_stats: $gls,
+        zram_thrashing: $zram,
         tcg_jit_summary: $jit,
         estimated_hw_fps: $est_hw,
         remediation_hints: $hints,

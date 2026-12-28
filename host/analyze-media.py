@@ -593,6 +593,74 @@ def analyze_io_streaming(
     return out
 
 
+def analyze_zram_thrashing(
+    pswpin_delta: int,
+    pswpout_delta: int,
+    dt_sec: float,
+    psi_mem_some_avg10: float = 0.0,
+    zram_used_mb: float = 0.0,
+) -> dict | None:
+    """Evaluate sustained ZRAM swap activity (/proc/vmstat pswpin/pswpout + memory PSI) on 1 GB handhelds."""
+    if dt_sec < 1.0 or pswpin_delta < 0 or pswpout_delta < 0:
+        return None
+    pin_s = round(pswpin_delta / dt_sec, 1)
+    pout_s = round(pswpout_delta / dt_sec, 1)
+    tot_s = round((pswpin_delta + pswpout_delta) / dt_sec, 1)
+    swap_mb_s = round(((pswpin_delta + pswpout_delta) * 4096.0) / (1048576.0 * dt_sec), 2)
+    psi10 = round(max(0.0, float(psi_mem_some_avg10)), 2)
+    zmb = round(max(0.0, float(zram_used_mb)), 1)
+    risk = bool(
+        tot_s >= 250.0
+        or (pin_s >= 80.0 and psi10 >= 5.0)
+        or psi10 >= 15.0
+    )
+    out: dict = {
+        "window_sec": round(dt_sec, 1),
+        "swap_in_pages_s": pin_s,
+        "swap_out_pages_s": pout_s,
+        "swap_total_pages_s": tot_s,
+        "swap_mb_s": swap_mb_s,
+        "psi_mem_some_avg10": psi10,
+        "zram_used_mb": zmb,
+        "zram_thrash_risk": risk,
+    }
+    if risk:
+        out["warning"] = (
+            f"ZRAM_THRASH_RISK: sustained ZRAM paging ({tot_s:.0f} pages/s, {swap_mb_s:.2f} MB/s; "
+            f"PSI mem some avg10={psi10:.1f}%, zram={zmb:.0f} MB) — causes 100-250ms hitches on 1 GB handhelds"
+        )
+    return out
+
+
+def compute_frame_dhash(img_path: str) -> str | None:
+    """Compute a resolution-independent 64-bit perceptual dHash (16 hex chars) in ~1.5ms."""
+    if not img_path or not os.path.exists(img_path) or os.path.getsize(img_path) == 0:
+        return None
+    try:
+        im = Image.open(img_path).convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+        px = im.tobytes()
+        if not px or (max(px) - min(px)) < 8:
+            return None
+        bits = 0
+        for y in range(8):
+            row = y * 9
+            for x in range(8):
+                bits = (bits << 1) | (1 if px[row + x] > px[row + x + 1] else 0)
+        return f"{bits:016x}"
+    except Exception:
+        return None
+
+
+def dhash_hamming(h1: str | None, h2: str | None) -> int:
+    """Bitwise Hamming distance between two 16-hex-char 64-bit dHashes."""
+    if not h1 or not h2 or len(h1) != 16 or len(h2) != 16:
+        return 64
+    try:
+        return (int(h1, 16) ^ int(h2, 16)).bit_count()
+    except ValueError:
+        return 64
+
+
 def parse_qmp_jit_info(
     raw_text: str,
     baseline: dict | None = None,
@@ -655,6 +723,7 @@ def build_remediation_hints(
     audio: dict | None = None,
     shaders: dict | None = None,
     video: dict | None = None,
+    zram_thrash: dict | None = None,
 ) -> list[dict]:
     """Map active QA risk flags to concrete, actionable PortMaster remediation steps for AI agents."""
     hints: list[dict] = []
@@ -664,6 +733,7 @@ def build_remediation_hints(
     aud = audio if isinstance(audio, dict) else {}
     sh = shaders if isinstance(shaders, dict) else {}
     vid = video if isinstance(video, dict) else {}
+    zt = zram_thrash if isinstance(zram_thrash, dict) else {}
 
     if gs.get("desktop_gl_context_risk"):
         hints.append({
@@ -725,6 +795,11 @@ def build_remediation_hints(
         hints.append({
             "code": "SDCARD_STREAMING_RISK",
             "action": "Repackage large streaming audio/asset bundles into smaller compressed chunks or preload hot banks into RAM to avoid A1 microSD stutter.",
+        })
+    if zt.get("zram_thrash_risk"):
+        hints.append({
+            "code": "ZRAM_THRASH_RISK",
+            "action": "Reduce active RAM/VRAM working set (half-res textures, smaller audio/stream caches, disable unused preload banks) so 1 GB handhelds stop thrashing ZRAM.",
         })
     if jit.get("tb_pressure_risk"):
         hints.append({
@@ -791,6 +866,9 @@ def _extract_report_risks(rep: dict) -> set[str]:
     vid = rep.get("video_analysis") if isinstance(rep.get("video_analysis"), dict) else {}
     if vid.get("magenta_shader_fallback_risk"):
         risks.add("MAGENTA_SHADER_FALLBACK_RISK")
+    zt = rep.get("zram_thrashing") if isinstance(rep.get("zram_thrashing"), dict) else {}
+    if zt.get("zram_thrash_risk"):
+        risks.add("ZRAM_THRASH_RISK")
     if int(rep.get("shader_errors") or 0) > 0:
         risks.add("SHADER_COMPILE_ERRORS")
     return risks
@@ -1664,6 +1742,56 @@ def vpad_run(vpad_sock: str, qmp_sock: str, workdir: str, actions_b64: str) -> d
     }
 
 
+def wait_visual_anchor(
+    qmp_sock: str,
+    workdir: str,
+    target_dhash: str,
+    timeout_sec: float = 12.0,
+    max_hamming: int = 12,
+    poll_sec: float = 0.35,
+) -> dict:
+    """Poll live framebuffer dHash (zero SSH via local VNC/QMP) until it matches target_dhash or times out."""
+    t0 = time.monotonic()
+    deadline = t0 + max(0.5, float(timeout_sec))
+    tmp_png = os.path.join(workdir, "_anchor_probe.png")
+    polls = 0
+    best_dist = 64
+    last_hash = None
+    matched = False
+    while True:
+        polls += 1
+        try:
+            qmp_screendump(qmp_sock, tmp_png)
+            cur = compute_frame_dhash(tmp_png)
+        except Exception:
+            cur = None
+        if cur:
+            last_hash = cur
+            dist = dhash_hamming(target_dhash, cur)
+            if dist < best_dist:
+                best_dist = dist
+            if dist <= max_hamming:
+                matched = True
+                break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(poll_sec, max(0.05, deadline - time.monotonic())))
+    try:
+        if os.path.exists(tmp_png):
+            os.unlink(tmp_png)
+    except OSError:
+        pass
+    return {
+        "matched": matched,
+        "target_dhash": target_dhash,
+        "current_dhash": last_hash,
+        "best_hamming": best_dist,
+        "max_hamming": int(max_hamming),
+        "waited_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "polls": polls,
+    }
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "audio":
@@ -1706,7 +1834,7 @@ if __name__ == "__main__":
     elif mode == "remediation":
         def _jarg(idx: int):
             return json.loads(sys.argv[idx]) if len(sys.argv) > idx and sys.argv[idx] not in ("", "null") else None
-        print(json.dumps(build_remediation_hints(_jarg(2), _jarg(3), _jarg(4), _jarg(5), _jarg(6), _jarg(7))))
+        print(json.dumps(build_remediation_hints(_jarg(2), _jarg(3), _jarg(4), _jarg(5), _jarg(6), _jarg(7), _jarg(8))))
     elif mode == "io_stream":
         rb = int(sys.argv[2]) if len(sys.argv) > 2 else 0
         ri = int(sys.argv[3]) if len(sys.argv) > 3 else 0
@@ -1714,6 +1842,19 @@ if __name__ == "__main__":
         sd = int(sys.argv[5]) if len(sys.argv) > 5 else 35_000_000
         si = int(sys.argv[6]) if len(sys.argv) > 6 else 1500
         print(json.dumps(analyze_io_streaming(rb, ri, dt, sd, si)))
+    elif mode == "zram_thrash":
+        pin_d = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+        pout_d = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+        dt = float(sys.argv[4]) if len(sys.argv) > 4 else 0.0
+        psi10 = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
+        zmb = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0
+        print(json.dumps(analyze_zram_thrashing(pin_d, pout_d, dt, psi10, zmb)))
+    elif mode == "dhash":
+        print(json.dumps({"dhash": compute_frame_dhash(sys.argv[2]) if len(sys.argv) > 2 else None}))
+    elif mode == "wait_dhash":
+        tmo = float(sys.argv[5]) if len(sys.argv) > 5 else 12.0
+        mham = int(sys.argv[6]) if len(sys.argv) > 6 else 12
+        print(json.dumps(wait_visual_anchor(sys.argv[2], sys.argv[3], sys.argv[4], tmo, mham)))
     elif mode == "vpad_run":
         print(json.dumps(vpad_run(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])))
     elif mode == "encode_frame":

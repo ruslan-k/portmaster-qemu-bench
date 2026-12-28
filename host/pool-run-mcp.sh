@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Multi-profile one-shot batch runner using warm-pool slots
-# Usage: pool-run-mcp.sh <mode> <archive> <launch_sh> [input_script] [profile=rgvitapro-rocknix]
+# Usage: pool-run-mcp.sh <mode> <archive> <launch_sh> [input_script] [profile=rgvitapro-rocknix] [verify_relaunch=0]
 set -euo pipefail
 
 BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
@@ -10,6 +10,7 @@ ARCHIVE="$2"
 LAUNCH_SH="$3"
 INPUT_SCRIPT="${4:-sleep 6; tap START 150; sleep 2; tap A 150; sleep 5}"
 PROFILE="${5:-${PM_PROFILE:-rgvitapro-rocknix}}"
+VERIFY_RELAUNCH="${6:-0}"
 
 PROFILE_FILE="$BENCH_DIR/profiles/${PROFILE}/profile.env"
 if [[ ! -f "$PROFILE_FILE" ]]; then
@@ -152,10 +153,12 @@ XDG_Q=$(printf '%q' "$GUEST_XDG_RUNTIME_DIR")
 WL_Q=$(printf '%q' "${GUEST_WAYLAND_DISPLAY:-}")
 PENV_Q=$(printf '%q' "${PROFILE_ENV_VARS:-}")
 
-"${SSH_CMD[@]}" "LAUNCH_SH=${LAUNCH_Q} PORTS_DIR=${PORTS_Q} GUEST_USER=${USER_Q} GUEST_HOME=${HOME_Q} XDG_RUNTIME_DIR=${XDG_Q} WAYLAND_SOCK=${WL_Q} PROFILE_ENV_VARS=${PENV_Q} bash -s" <<'EOF'
+launch_batch_port() {
+  local phase="${1:-init}"
+  "${SSH_CMD[@]}" "PHASE=${phase} LAUNCH_SH=${LAUNCH_Q} PORTS_DIR=${PORTS_Q} GUEST_USER=${USER_Q} GUEST_HOME=${HOME_Q} XDG_RUNTIME_DIR=${XDG_Q} WAYLAND_SOCK=${WL_Q} PROFILE_ENV_VARS=${PENV_Q} bash -s" <<'EOF'
 set -euo pipefail
 rm -f /tmp/port.log /tmp/port.pid
-touch /tmp/port.start_marker
+[[ "${PHASE:-init}" == "init" ]] && touch /tmp/port.start_marker
 if [[ -f /etc/pm-bench.env ]]; then
   # shellcheck disable=SC1091
   source /etc/pm-bench.env
@@ -173,7 +176,11 @@ if [[ "$GUEST_USER" == "root" ]]; then
   export HOME="$GUEST_HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" MESA_GLES_VERSION_OVERRIDE=3.1 LIBGL_DRIVERS_PATH=/usr/lib/dri GBM_BACKENDS_PATH=/usr/lib/gbm
   [[ -n "${WAYLAND_SOCK:-}" ]] && export WAYLAND_DISPLAY="$WAYLAND_SOCK"
   command -v pw-metadata >/dev/null 2>&1 && pw-metadata -n settings 0 clock.force-quantum 2048 >/dev/null 2>&1 || true
-  rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud
+  if [[ "${PHASE:-init}" == "init" ]]; then
+    rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud
+  else
+    mkdir -p /tmp/port-shaders /tmp/port-hud
+  fi
   export MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders
   export GALLIUM_HUD_VISIBLE=false
   export GALLIUM_HUD_DUMP_DIR=/tmp/port-hud
@@ -184,9 +191,14 @@ if [[ "$GUEST_USER" == "root" ]]; then
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps; rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  PREP_DIRS="mkdir -p /tmp/port-shaders /tmp/port-hud"
+  [[ "${PHASE:-init}" == "init" ]] && PREP_DIRS="rm -rf /tmp/port-shaders /tmp/port-hud && mkdir -p /tmp/port-shaders /tmp/port-hud"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps; ${PREP_DIRS}; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
+}
+
+launch_batch_port init
 
 FIRST_SHOT=0
 IFS=';' read -ra STEPS <<< "$INPUT_SCRIPT"
@@ -226,6 +238,51 @@ if ! "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid 
 fi
 qmp_shot "$WORKDIR/03_after_exit.png"
 
+RELAUNCH_JSON="null"
+if [[ "$VERIFY_RELAUNCH" == "1" || "$VERIFY_RELAUNCH" == "true" ]]; then
+  SAVE_AUDIT=$("${SSH_CMD[@]}" "PORTS_DIR=${PORTS_Q} GUEST_HOME=${HOME_Q} bash -s" <<'EOF'
+exfat_cnt=$(find "$PORTS_DIR" -newer /tmp/port.start_marker -type f ! -path '*/PortMaster/*' 2>/dev/null | wc -l || echo 0)
+leaks=""
+if [[ -d "$GUEST_HOME" && -f /tmp/port.start_marker ]]; then
+  leaks=$(find "$GUEST_HOME" -xdev -mindepth 1 -newer /tmp/port.start_marker -type f \
+    ! -path '*/.cache/*' ! -name '.bash_history' ! -path '*/.local/share/sway*' \
+    ! -path '*/.local/state/wireplumber/*' ! -path '*/.config/PortMaster/*' ! -name 'pm_dialog.txt' \
+    ! -name 'device_info_*.txt' ! -name '.boot_last_step' ! -path '*/.config/profile.d/*' \
+    2>/dev/null | head -n 10 | tr '\n' ',' | sed 's/,$//' || true)
+fi
+printf '{"exfat_files_written":%d,"home_save_leaks":"%s"}' "$exfat_cnt" "$leaks"
+EOF
+)
+  if [[ "$HOTKEY_OK" != "true" ]]; then
+    "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -TERM \$pid 2>/dev/null || true" || true
+    sleep 1
+  fi
+  launch_batch_port relaunch
+  sleep 5
+  RELAUNCH_ALIVE=false
+  if "${SSH_CMD[@]}" "PORTS_DIR=${PORTS_Q} bash -s" <<'EOF'
+pid=$(cat /tmp/port.pid 2>/dev/null || echo 0)
+if [[ "$pid" -gt 0 ]] && kill -0 "$pid" 2>/dev/null; then exit 0; fi
+for exe in /proc/[0-9]*/exe; do
+  t=$(readlink "$exe" 2>/dev/null || true)
+  [[ "$t" == "${PORTS_DIR}/"* ]] && exit 0
+done
+exit 1
+EOF
+  then
+    RELAUNCH_ALIVE=true
+  fi
+  "${SSH_CMD[@]}" "VPAD_FIFO=/run/pm-vpad.fifo; [[ -p /run/pm-vpad.fifo ]] || VPAD_FIFO=/run/r36s-vpad.fifo; echo 'chord ${EXIT_HOTKEY:-SELECT START} 250' > \"\$VPAD_FIFO\"" || true
+  sleep 2.5
+  RELAUNCH_EXIT_OK=false
+  if ! "${SSH_CMD[@]}" "pid=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [[ \$pid -gt 0 ]] && kill -0 \$pid 2>/dev/null"; then
+    RELAUNCH_EXIT_OK=true
+  fi
+  RELAUNCH_JSON=$(echo "$SAVE_AUDIT" | jq \
+    --argjson alive "$RELAUNCH_ALIVE" --argjson ex "$RELAUNCH_EXIT_OK" \
+    '. + {checked: true, relaunch_alive: $alive, relaunch_exit_ok: $ex}')
+fi
+
 rm -rf "$WORKDIR/guest-shaders" && mkdir -p "$WORKDIR/guest-shaders"
 "${SSH_CMD[@]}" "tar -C /tmp/port-shaders -cf - . 2>/dev/null" 2>/dev/null | tar -C "$WORKDIR/guest-shaders" -xf - 2>/dev/null || true
 SHADER_SRC="$WORKDIR/guest-shaders"
@@ -249,6 +306,7 @@ jq -n \
   --argjson audio "$AUDIO_JSON" \
   --argjson fps "$FPS_JSON" \
   --argjson shaders "$SHADER_JSON" \
+  --argjson relaunch "$RELAUNCH_JSON" \
   --arg log_tail "$LOG_TAIL" \
   --rawfile f1 "$WORKDIR/f1.b64" --rawfile f2 "$WORKDIR/f2.b64" --rawfile f3 "$WORKDIR/f3.b64" \
   '{
@@ -258,4 +316,4 @@ jq -n \
     shader_validation: $shaders,
     port_log_tail: $log_tail,
     frames_b64: [$f1, $f2, $f3]
-  }'
+  } + (if $relaunch != null then {relaunch_verification: $relaunch} else {} end)'

@@ -15,7 +15,7 @@ description: >-
   port (native, SDL2, Unity, Godot, GameMaker, Mono, or Box64).
 ---
 
-# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.11)
+# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.12)
 
 ## 1. Static Pre-Flight First (`pm_lint_port`)
 Always run `pm_lint_port(source_path=..., profile="<target_profile>")` before booting a VM. Fix all static errors and warnings first:
@@ -33,13 +33,14 @@ Always run `pm_lint_port(source_path=..., profile="<target_profile>")` before bo
 - **Parallel cross-profile sessions:** `rgvitapro-rocknix` and `tsps-spruce` share host physical cores `4..7`; `session-ctl.sh` serializes active steps via a cross-profile `flock` and flags `CPU_CORE_CONTENTION` if two unpaused `accurate` sessions overlap — always use `freeze_on_think: true` when keeping both open.
 - Iterate via `pm_session_patch` + `pm_session_relaunch`; save warm shader/progress checkpoints with `pm_session_checkpoint`.
 
-## 3. Fast Interactive Playtesting & Deterministic Trace Replay (`pm_session_replay`)
+## 3. Fast Interactive Playtesting, Visual-Sync Replay & Matrix Sign-Off
 - Navigate menus and gameplay in `telemetry: "fast"` (100% Zero-SSH via `virtio-serial` + `vnc.sock` + `audio.wav`).
 - Use `freeze_on_think: true` + `@<ms>` timelines + `frame_mode: "strip"` for action/combat; use `frame_mode: "full"` for text/font/shader inspection.
-- Every `pm_session_step` is automatically recorded and persisted to `*.trace.json` (+ `*.latest.trace.json`) on `pm_session_close`. After applying an optimization or porting to another device profile, run **`pm_session_replay(session_id=sid, trace="latest")`** (or `trace="rgvitapro-rocknix:latest"` for cross-profile parity) followed by `pm_session_close(baseline_report="latest")` for repeatable apples-to-apples A/B benchmarks!
+- Every `pm_session_step` is automatically recorded with a resolution-independent 64-bit **`visual_anchor_dhash`** and persisted to `*.trace.json` (+ `*.latest.trace.json`) on `pm_session_close`. After applying an optimization or porting to another device profile, run **`pm_session_replay(session_id=sid, trace="latest")`** (or `trace="rgvitapro-rocknix:latest", sync_visual=True` for cross-profile parity so slower CPUs like R36S wait for each screen anchor before injecting inputs!) followed by `pm_session_close(baseline_report="latest")` for repeatable apples-to-apples A/B benchmarks.
+- For final multi-device sign-off in a single call, use **`pm_bench_matrix(launch_script=..., profiles=["r36s-archr", "tsps-spruce", "rgvitapro-rocknix"], trace="...", sync_visual=True, verify_relaunch=True)`**.
 - Per-profile button layout: `r36s-archr` (Nintendo: `B`=Confirm, `A`=Cancel) vs `rgvitapro-rocknix` / `tsps-spruce` (Xbox: `A`=Confirm, `B`=Cancel).
 
-## 4. Targeted Diagnostics & v4.11 Risk Telemetry (GLES + Vulkan Venus)
+## 4. Targeted Diagnostics & v4.12 Risk Telemetry (GLES + Vulkan Venus)
 Inspect `gl_stats`, `io_streaming`, `estimated_hw_fps`, `tcg_jit_summary`, and `remediation_hints` on `step(telemetry="full")`, `inspect`, and `close`:
 - `video`: `resolution_ok`, `viewport_warning`, motion, headless `fps_hud` (Mesa `GALLIUM_HUD` → `VK_LAYER_MESA_overlay` CSV → `pm-glstats.so` Vulkan `vkQueuePresentKHR` fallback), and `gl_stats` (GLES + Vulkan VRAM/draws + FBO 0 `glViewport` vs EGL surface geometry).
 - `audio`: ALSA `RUNNING`, `has_audible_signal`, and `dropout_events == 0` (`audio_underrun_warning: false`).
@@ -56,6 +57,7 @@ Inspect `gl_stats`, `io_streaming`, `estimated_hw_fps`, `tcg_jit_summary`, and `
 | `VIEWPORT_CLIP_RISK` | FBO 0 `glViewport` exceeds EGL surface dimensions (e.g. hardcoded 720p/1080p clipped on 640×480 screen) | Query `DISPLAY_WIDTH`/`DISPLAY_HEIGHT` or scale backbuffer to window dimensions |
 | `VIEWPORT_UNSCALED_RISK` | FBO 0 `glViewport` covers `< 85%` on both axes (unscaled corner render, distinct from centered letterbox/pillarbox) | Scale viewport to fit surface preserving aspect ratio |
 | `UMA_OOM_RISK` | CPU RAM + peak `estimated_uma_vram_peak_mb` (GLES + Vulkan) leaves `< 96 MB` on UMA device | Halve texture resolution / mipmaps (`masterTextureLimit=1`) & shrink render targets |
+| `ZRAM_THRASH_RISK` | Sustained `/proc/vmstat` ZRAM paging (`>= 250 pages/s` or `PSI mem some avg10 >= 15%`) during gameplay on 1 GB profiles | Shrink active RAM/VRAM working set (half-res textures, smaller audio/stream caches) to eliminate 100–250 ms ZRAM hitches |
 | `MALI_TBDR_FBO_OR_STALL` | `fbo_switches_avg > 12` or `glReadPixels`/`glFinish` mid-frame stalls flush Mali TBDR tiles | Disable fullscreen post-FX (bloom/CRT/MSAA/heavy shadows) & remove mid-frame readbacks |
 | `LATE_SHADER_STUTTER_RISK` | `>= 5` GLES shaders/programs or Vulkan PSOs compiled during gameplay (`frames >= 120`) | Pre-warm shaders/PSOs at load or persist GLES/Vulkan pipeline cache (`ua_progcache` / `MESA_SHADER_CACHE_DIR`) |
 | `EXFAT_COMPAT_RISK` | Runtime called `symlink()`/`symlinkat()` or tried creating exFAT-illegal filenames (`:*?"<>|\`, trailing `.`/` `) inside ports dir | Replace runtime symlinks with `bind_directories`/`bind_files` and sanitize save/cache filenames |

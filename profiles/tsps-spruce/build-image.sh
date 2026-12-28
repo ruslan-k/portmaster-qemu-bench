@@ -110,6 +110,7 @@ VPAD_PRODUCT=$(printf '%q' "$VPAD_PRODUCT")
 VPAD_VERSION=$(printf '%q' "${VPAD_VERSION:-0x0114}")
 VPAD_BUS=$(printf '%q' "${VPAD_BUS:-usb}")
 VPAD_LAYOUT=$(printf '%q' "${VPAD_LAYOUT:-xbox}")
+VPAD_STICKS=$(printf '%q' "${VPAD_STICKS:-2}")
 DISPLAY_WIDTH=$(printf '%q' "$DISPLAY_WIDTH")
 DISPLAY_HEIGHT=$(printf '%q' "$DISPLAY_HEIGHT")
 ENVEOF
@@ -310,6 +311,7 @@ Environment=VPAD_PRODUCT=${VPAD_PRODUCT}
 Environment=VPAD_VERSION=${VPAD_VERSION:-0x0114}
 Environment=VPAD_BUS=${VPAD_BUS:-usb}
 Environment=VPAD_LAYOUT=${VPAD_LAYOUT:-xbox}
+Environment=VPAD_STICKS=${VPAD_STICKS:-2}
 Environment=VPAD_FIFO=/run/pm-vpad.fifo
 Environment=VPAD_WIDTH=${DISPLAY_WIDTH}
 Environment=VPAD_HEIGHT=${DISPLAY_HEIGHT}
@@ -345,7 +347,7 @@ mkfs.ext4 -q -F -L UDISK -d "$WORKDIR/dst_p3" "$WORKDIR/p3.ext4" 1500M
 ASSEMBLE_EOF
 chmod +x "$WORKDIR/assemble-rootless.sh"
 
-export WORKDIR SPRUCE_PM_DIR PUBKEY_PATH VPAD_BIN PROFILE_ID VPAD_NAME VPAD_VENDOR VPAD_PRODUCT VPAD_VERSION VPAD_BUS VPAD_LAYOUT DISPLAY_WIDTH DISPLAY_HEIGHT
+export WORKDIR SPRUCE_PM_DIR PUBKEY_PATH VPAD_BIN PROFILE_ID VPAD_NAME VPAD_VENDOR VPAD_PRODUCT VPAD_VERSION VPAD_BUS VPAD_LAYOUT VPAD_STICKS DISPLAY_WIDTH DISPLAY_HEIGHT
 if [[ "${CONTAINER_CMD[0]}" == "host-spawn" ]]; then
   host-spawn podman unshare bash "$WORKDIR/assemble-rootless.sh"
 elif [[ "${CONTAINER_CMD[0]}" == "podman" ]]; then

@@ -127,6 +127,7 @@ Environment=VPAD_PRODUCT=${VPAD_PRODUCT}
 Environment=VPAD_VERSION=${VPAD_VERSION:-0x0100}
 Environment=VPAD_BUS=${VPAD_BUS:-host}
 Environment=VPAD_LAYOUT=${VPAD_LAYOUT:-nintendo}
+Environment=VPAD_STICKS=${VPAD_STICKS:-2}
 Environment=VPAD_FIFO=/run/pm-vpad.fifo
 Environment=VPAD_WIDTH=${DISPLAY_WIDTH}
 Environment=VPAD_HEIGHT=${DISPLAY_HEIGHT}

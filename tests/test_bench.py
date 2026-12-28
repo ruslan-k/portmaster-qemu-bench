@@ -46,9 +46,10 @@ calibrate_slot = _load_calibrate_slot()
 class TestMcpSchemaAndValidation(unittest.TestCase):
     def test_all_tools_use_device_agnostic_pm_prefix(self):
         names = [t["name"] for t in mcp.TOOLS]
-        self.assertEqual(len(names), 14)
+        self.assertEqual(len(names), 15)
         self.assertIn("pm_calibrate_profile", names)
         self.assertIn("pm_session_replay", names)
+        self.assertIn("pm_bench_matrix", names)
         for name in names:
             self.assertTrue(name.startswith("pm_"), f"Tool must use pm_ prefix: {name}")
             self.assertNotIn("r36s", name.lower(), f"Tool name leaks r36s: {name}")
@@ -1522,6 +1523,102 @@ class TestCalibrationAndProbe(unittest.TestCase):
             res2 = lint_port.lint_port_dir(str(root))
             self.assertTrue(res2["ok"], f"Unexpected errors: {res2['errors']}")
             self.assertNotIn("SDL_GAMECONTROLLERCONFIG_MISSING", "\n".join(res2["warnings"]))
+
+    def test_v412_zram_thrash_dhash_vpad_sticks_and_matrix_summary(self):
+        from PIL import Image, ImageDraw
+
+        # 1) ZRAM thrashing detector + remediation + regression_diff
+        self.assertIsNone(analyze_media.analyze_zram_thrashing(100, 100, 0.4))
+        z_ok = analyze_media.analyze_zram_thrashing(15, 30, 5.0, psi_mem_some_avg10=0.4, zram_used_mb=80.0)
+        self.assertIsNotNone(z_ok)
+        self.assertFalse(z_ok["zram_thrash_risk"])
+
+        z_bad = analyze_media.analyze_zram_thrashing(1000, 1500, 5.0, psi_mem_some_avg10=12.4, zram_used_mb=320.0)
+        self.assertTrue(z_bad["zram_thrash_risk"])
+        self.assertIn("ZRAM_THRASH_RISK", z_bad["warning"])
+        self.assertIn("ZRAM_THRASH_RISK", {h["code"] for h in analyze_media.build_remediation_hints(zram_thrash=z_bad)})
+        diff = analyze_media.diff_session_reports(
+            {"session_id": "s1", "zram_thrashing": z_bad},
+            {"session_id": "s2", "zram_thrashing": z_ok},
+        )
+        self.assertIn("ZRAM_THRASH_RISK", diff["resolved_risks"])
+
+        # 2) Resolution-independent 64-bit dHash across 1080p vs 480p frames
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            im_hd = Image.new("RGB", (1920, 1080), (15, 25, 45))
+            d_hd = ImageDraw.Draw(im_hd)
+            d_hd.rectangle([160, 120, 900, 960], fill=(230, 180, 60))
+            d_hd.ellipse([1100, 200, 1760, 860], fill=(60, 200, 120))
+            p_hd = t / "hd.png"
+            im_hd.save(p_hd)
+
+            im_sd = im_hd.resize((640, 480), Image.Resampling.BILINEAR)
+            p_sd = t / "sd.png"
+            im_sd.save(p_sd)
+
+            im_other = Image.new("RGB", (640, 480), (240, 240, 240))
+            ImageDraw.Draw(im_other).rectangle([0, 0, 320, 480], fill=(10, 10, 10))
+            p_other = t / "other.png"
+            im_other.save(p_other)
+
+            h_hd = analyze_media.compute_frame_dhash(str(p_hd))
+            h_sd = analyze_media.compute_frame_dhash(str(p_sd))
+            h_other = analyze_media.compute_frame_dhash(str(p_other))
+            p_black = t / "black.png"
+            Image.new("RGB", (640, 480), (0, 0, 0)).save(p_black)
+            self.assertIsNone(analyze_media.compute_frame_dhash(str(p_black)))
+            self.assertEqual(len(h_hd), 16)
+            self.assertLessEqual(analyze_media.dhash_hamming(h_hd, h_sd), 4)
+            self.assertGreaterEqual(analyze_media.dhash_hamming(h_hd, h_other), 16)
+
+        # 3) VPAD_STICKS wired in all profiles, templates & image builders
+        for f in (
+            list((REPO_ROOT / "profiles").glob("*/profile.env"))
+            + [p for p in (REPO_ROOT / "profiles" / "templates").glob("*.env") if "hardware-ssh" not in p.name]
+        ):
+            self.assertIn("VPAD_STICKS=", f.read_text(), f"{f} missing VPAD_STICKS")
+        for b in (REPO_ROOT / "profiles").glob("*/build-image.sh"):
+            self.assertIn("Environment=VPAD_STICKS=", b.read_text(), f"{b} missing Environment=VPAD_STICKS=")
+
+        # 4) pm_bench_matrix row summarizer
+        row_ok = mcp.summarize_matrix_row(
+            "tsps-spruce",
+            {"session_id": "tsps-spruce:s1-aaaa1111", "warm_hit": True, "port_running": True},
+            {"visual_sync": {"enabled": True, "matched": 2, "timeouts": 0, "waited_ms": 420.0}},
+            {
+                "session_id": "tsps-spruce:s1-aaaa1111",
+                "hotkey_exit_ok": True,
+                "fps_summary": {"avg": 58.2, "p1_low": 49.0, "frametime_p99_ms": 20.4},
+                "gl_stats": {"draw_calls_avg": 110.0, "fbo_switches_avg": 2.0, "estimated_uma_vram_peak_mb": 140.0},
+                "estimated_hw_fps": {"est_hw_fps_aot": 60.0, "est_hw_fps_jit": 60.0},
+                "zram_thrashing": z_ok,
+                "audio_summary": {"has_audible_signal": True, "audio_underrun_warning": False},
+                "shader_errors": 0,
+                "remediation_hints": [],
+            },
+            relaunch_data={"port_running": True},
+        )
+        self.assertTrue(row_ok["ok"])
+        self.assertTrue(row_ok["relaunch_ok"])
+        self.assertFalse(row_ok["zram_thrash_risk"])
+        self.assertEqual(row_ok["visual_sync"]["matched"], 2)
+
+        row_bad = mcp.summarize_matrix_row(
+            "r36s-archr",
+            {"session_id": "r36s-archr:s1-bbbb2222", "warm_hit": True, "port_running": True},
+            None,
+            {
+                "session_id": "r36s-archr:s1-bbbb2222",
+                "hotkey_exit_ok": True,
+                "zram_thrashing": z_bad,
+                "shader_errors": 0,
+                "remediation_hints": [{"code": "UMA_OOM_RISK"}, {"code": "ZRAM_THRASH_RISK"}],
+            },
+        )
+        self.assertFalse(row_bad["ok"])
+        self.assertTrue(row_bad["zram_thrash_risk"])
+        self.assertIn("ZRAM_THRASH_RISK", row_bad["risks"])
 
 
 if __name__ == "__main__":

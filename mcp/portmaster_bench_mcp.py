@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.11.0).
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.12.0).
 
 Device-agnostic `pm_*` tool suite optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
 - Instant 0.1s CoW QMP SCSI hot-plug for cached multi-GB exFAT port disks (`port_disk`)
@@ -284,10 +284,14 @@ def call_session_replay(args: dict) -> dict:
     telemetry = (args.get("telemetry") or "full").strip()
     if telemetry not in ("full", "fast"):
         raise ValueError("telemetry must be 'full' or 'fast'")
+    sync_visual = "1" if args.get("sync_visual", False) else "0"
+    visual_timeout = float(args.get("visual_timeout_sec", 12))
+    visual_max_hamming = int(args.get("visual_max_hamming", 12))
     data = run_remote_bench(
         f"{BENCH_DIR}/session-ctl.sh replay {shlex.quote(sid)} {shlex.quote(trace)} "
-        f"{shlex.quote(frame_mode)} {shlex.quote(freeze_after)} {shlex.quote(telemetry)}",
-        timeout=240,
+        f"{shlex.quote(frame_mode)} {shlex.quote(freeze_after)} {shlex.quote(telemetry)} "
+        f"{sync_visual} {shlex.quote(str(visual_timeout))} {shlex.quote(str(visual_max_hamming))}",
+        timeout=300,
     )
     return format_frame_response(data)
 
@@ -396,6 +400,7 @@ def call_batch_test(args: dict) -> dict:
     if mode not in ("accurate", "smoke"):
         raise ValueError("mode must be 'accurate' or 'smoke'")
     path_on_worker = bool(args.get("path_on_worker", False))
+    verify_relaunch = "1" if args.get("verify_relaunch", False) else "0"
     steps = args.get("input_sequence") or [
         "sleep 6", "tap START 150", "sleep 2", "tap A 150", "sleep 5"
     ]
@@ -408,8 +413,8 @@ def call_batch_test(args: dict) -> dict:
         data = run_remote_bench(
             f"{BENCH_DIR}/pool-run-mcp.sh {shlex.quote(mode)} "
             f"{shlex.quote(remote_archive)} {shlex.quote(launch_script)} "
-            f"{shlex.quote(input_script)} {shlex.quote(profile)}",
-            timeout=240,
+            f"{shlex.quote(input_script)} {shlex.quote(profile)} {verify_relaunch}",
+            timeout=300 if verify_relaunch == "1" else 240,
         )
         frames = data.pop("frames_b64", [])
         content = [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}]
@@ -420,6 +425,190 @@ def call_batch_test(args: dict) -> dict:
     finally:
         if not path_on_worker:
             subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(staging_tgz)}"], capture_output=True)
+
+
+def summarize_matrix_row(
+    profile: str,
+    start_data: dict,
+    step_data: dict | None,
+    close_data: dict,
+    relaunch_data: dict | None = None,
+) -> dict:
+    """Build a compact cross-profile QA matrix row from start/step/relaunch/close payloads."""
+    fps = close_data.get("fps_summary") or (step_data or {}).get("fps_hud") or {}
+    gs = close_data.get("gl_stats") or (step_data or {}).get("gl_stats") or {}
+    est = close_data.get("estimated_hw_fps") or {}
+    zram = close_data.get("zram_thrashing") or (step_data or {}).get("zram_thrashing") or {}
+    aud = close_data.get("audio_summary") or {}
+    hints = close_data.get("remediation_hints") or []
+    risks = sorted({str(h["code"]) for h in hints if isinstance(h, dict) and h.get("code")})
+    if int(close_data.get("shader_errors") or 0) > 0 and "SHADER_COMPILE_ERRORS" not in risks:
+        risks.append("SHADER_COMPILE_ERRORS")
+
+    relaunch_ok = None
+    if isinstance(relaunch_data, dict):
+        relaunch_ok = bool(relaunch_data.get("port_running"))
+
+    row = {
+        "profile": profile,
+        "session_id": close_data.get("session_id") or start_data.get("session_id"),
+        "warm_hit": bool(start_data.get("warm_hit")),
+        "port_running": bool(start_data.get("port_running")),
+        "hotkey_exit_ok": bool(close_data.get("hotkey_exit_ok")),
+        "fps_avg": fps.get("avg"),
+        "fps_p1_low": fps.get("p1_low"),
+        "frametime_p99_ms": fps.get("frametime_p99_ms"),
+        "est_hw_fps_aot": est.get("est_hw_fps_aot"),
+        "est_hw_fps_jit": est.get("est_hw_fps_jit"),
+        "draw_calls_avg": gs.get("draw_calls_avg"),
+        "fbo_switches_avg": gs.get("fbo_switches_avg"),
+        "uma_vram_peak_mb": gs.get("estimated_uma_vram_peak_mb"),
+        "zram_thrash_risk": bool(zram.get("zram_thrash_risk")),
+        "audio_audible": bool(aud.get("has_audible_signal")),
+        "audio_underrun": bool(aud.get("audio_underrun_warning")),
+        "shader_errors": int(close_data.get("shader_errors") or 0),
+        "risks": risks,
+        "report_path": close_data.get("report_path"),
+        "trace_path": close_data.get("trace_path"),
+    }
+    if relaunch_ok is not None:
+        row["relaunch_ok"] = relaunch_ok
+    if isinstance(step_data, dict) and step_data.get("visual_sync") is not None:
+        row["visual_sync"] = step_data["visual_sync"]
+    if close_data.get("regression_diff") is not None:
+        row["regression_diff"] = close_data["regression_diff"]
+    row["ok"] = bool(
+        row["port_running"]
+        and row["hotkey_exit_ok"]
+        and row["shader_errors"] == 0
+        and (relaunch_ok is None or relaunch_ok)
+        and not any(r in risks for r in ("UMA_OOM_RISK", "DESKTOP_GL_CONTEXT_RISK", "EXFAT_COMPAT_RISK"))
+    )
+    return row
+
+
+def call_bench_matrix(args: dict) -> dict:
+    launch_script = args["launch_script"]
+    raw_profiles = args.get("profiles") or ["r36s-archr", "tsps-spruce", "rgvitapro-rocknix"]
+    if not isinstance(raw_profiles, list) or not raw_profiles or len(raw_profiles) > 6:
+        raise ValueError("profiles must be a non-empty list of 1..6 profile IDs")
+    profiles = [validate_profile(p) for p in raw_profiles]
+
+    mode = args.get("mode", "accurate")
+    if mode not in ("accurate", "smoke"):
+        raise ValueError("mode must be 'accurate' or 'smoke'")
+    boot_wait = float(args.get("boot_wait_sec", 6))
+    env_b64 = encode_env_overrides(args.get("env"))
+    source_path = args.get("source_path")
+    path_on_worker = bool(args.get("path_on_worker", False))
+    port_disk_single = args.get("port_disk")
+    port_disks_map = args.get("port_disks") or {}
+    if not isinstance(port_disks_map, dict):
+        raise ValueError("port_disks must be an object mapping profile -> port_disk name")
+
+    trace = str(args.get("trace") or "").strip()
+    if trace and not re.match(r"^[a-zA-Z0-9_.:/~-]+$", trace):
+        raise ValueError(f"Invalid trace reference: {trace}")
+    actions = args.get("actions")
+    action_str = validate_steps(actions) if actions else ""
+    sync_visual = "1" if args.get("sync_visual", bool(trace)) else "0"
+    visual_timeout = float(args.get("visual_timeout_sec", 12))
+    visual_max_hamming = int(args.get("visual_max_hamming", 12))
+    verify_relaunch = bool(args.get("verify_relaunch", False))
+    baseline = str(args.get("baseline_report") or "").strip()
+    if baseline and not re.match(r"^[a-zA-Z0-9_.:/~-]+$", baseline):
+        raise ValueError(f"Invalid baseline_report: {baseline}")
+
+    lint_results: dict[str, dict] = {}
+    if args.get("run_lint", True) and source_path and not path_on_worker and Path(source_path).expanduser().is_dir():
+        for prof in profiles:
+            lr = lint_port_dir(source_path, profile=prof)
+            lint_results[prof] = {
+                "ok": lr["ok"],
+                "max_glibc_limit": lr.get("max_glibc_limit"),
+                "max_glibc_required": lr.get("max_glibc_required"),
+                "errors": lr.get("errors", []),
+                "warnings": lr.get("warnings", []),
+            }
+
+    need_upload = False
+    for prof in profiles:
+        if prof not in port_disks_map and not port_disk_single:
+            if not source_path:
+                raise ValueError(f"Profile '{prof}' needs source_path, port_disk, or port_disks['{prof}']")
+            if not path_on_worker:
+                need_upload = True
+
+    staging_tgz = f"/dev/shm/mcp-matrix-{uuid.uuid4().hex}.tar.gz"
+    uploaded = False
+    rows: list[dict] = []
+    try:
+        if need_upload and source_path:
+            stream_port_to_host(source_path, staging_tgz)
+            uploaded = True
+
+        for prof in profiles:
+            pdisk = port_disks_map.get(prof) or port_disk_single
+            if pdisk:
+                if not DISK_RE.match(str(pdisk)):
+                    raise ValueError(f"Invalid port_disk name for {prof}: {pdisk}")
+                remote_archive = f"port_disk:{pdisk}"
+            else:
+                remote_archive = source_path if path_on_worker else staging_tgz
+
+            sid = None
+            try:
+                start_data = run_remote_bench(
+                    f"{BENCH_DIR}/session-ctl.sh start {shlex.quote(mode)} "
+                    f"{shlex.quote(remote_archive)} {shlex.quote(launch_script)} "
+                    f"{shlex.quote(str(boot_wait))} 300 {shlex.quote(prof)} none {shlex.quote(env_b64)} '' 0",
+                    timeout=240,
+                )
+                sid = start_data.get("session_id")
+                step_data = None
+                if sid:
+                    if trace:
+                        step_data = run_remote_bench(
+                            f"{BENCH_DIR}/session-ctl.sh replay {shlex.quote(sid)} {shlex.quote(trace)} "
+                            f"none 0 full {sync_visual} {shlex.quote(str(visual_timeout))} {shlex.quote(str(visual_max_hamming))}",
+                            timeout=300,
+                        )
+                    elif action_str:
+                        step_data = run_remote_bench(
+                            f"{BENCH_DIR}/session-ctl.sh step {shlex.quote(sid)} {shlex.quote(action_str)} none 0 full",
+                            timeout=180,
+                        )
+                relaunch_data = None
+                if sid and verify_relaunch:
+                    relaunch_data = run_remote_bench(
+                        f"{BENCH_DIR}/session-ctl.sh relaunch {shlex.quote(sid)} {shlex.quote(str(boot_wait))} none",
+                        timeout=180,
+                    )
+                close_data = run_remote_bench(
+                    f"{BENCH_DIR}/session-ctl.sh close {shlex.quote(sid)} 1 {shlex.quote(baseline)}",
+                    timeout=90,
+                ) if sid else {}
+                sid = None
+                rows.append(summarize_matrix_row(prof, start_data, step_data, close_data, relaunch_data))
+            except Exception as exc:
+                if sid:
+                    try:
+                        run_remote_bench(f"{BENCH_DIR}/session-ctl.sh close {shlex.quote(sid)} 0", timeout=60)
+                    except Exception:
+                        pass
+                rows.append({"profile": prof, "ok": False, "error": str(exc)})
+    finally:
+        if uploaded:
+            subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(staging_tgz)}"], capture_output=True)
+
+    summary = {
+        "launch_script": launch_script,
+        "profiles_tested": len(rows),
+        "all_passed": all(r.get("ok") for r in rows) and all(v.get("ok", True) for v in lint_results.values()),
+        "lint": lint_results if lint_results else None,
+        "matrix": rows,
+    }
+    return {"content": [{"type": "text", "text": json.dumps(summary, ensure_ascii=False, indent=2)}], "isError": False}
 
 
 PROFILE_PROP = {
@@ -585,7 +774,9 @@ TOOLS = [
         "description": (
             "Deterministically replay a previously recorded session input trace (*.trace.json automatically saved on "
             "pm_session_close) over direct <1ms virtio-serial for repeatable A/B optimization diffs (pair with "
-            "pm_session_close(baseline_report='latest')) or cross-profile QA (e.g. trace='rgvitapro-rocknix:latest')."
+            "pm_session_close(baseline_report='latest')) or cross-profile QA (e.g. trace='rgvitapro-rocknix:latest'). "
+            "Set sync_visual=True for cross-profile replays so each step waits for its recorded 64-bit frame dHash anchor "
+            "before injecting buttons (prevents early inputs on slower CPUs like r36s-archr)."
         ),
         "inputSchema": {
             "type": "object",
@@ -606,6 +797,21 @@ TOOLS = [
                     "type": "string",
                     "enum": ["full", "fast"],
                     "default": "full",
+                },
+                "sync_visual": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, wait before each replayed step until the live frame's 64-bit dHash matches visual_anchor_dhash (ideal for cross-profile replay across different CPU speeds).",
+                },
+                "visual_timeout_sec": {
+                    "type": "number",
+                    "default": 12,
+                    "description": "Maximum seconds to wait per visual dHash anchor when sync_visual=True.",
+                },
+                "visual_max_hamming": {
+                    "type": "integer",
+                    "default": 12,
+                    "description": "Maximum 64-bit dHash Hamming distance (0..64, default 12) counted as a visual match.",
                 },
             },
             "required": ["session_id"],
@@ -722,7 +928,8 @@ TOOLS = [
         "name": "pm_test_port",
         "description": (
             "One-shot batch test on a warm handheld QEMU slot: deploy port, execute input_sequence, capture 3 PNGs "
-            "(boot, ingame, after EXIT_HOTKEY exit), audio RMS, memory/OOM stats, and GLES shader diagnostics."
+            "(boot, ingame, after EXIT_HOTKEY exit), audio RMS, memory/OOM stats, GLES shader diagnostics, and "
+            "optional verify_relaunch idempotency + save-leak check."
         ),
         "inputSchema": {
             "type": "object",
@@ -733,8 +940,63 @@ TOOLS = [
                 "mode": {"type": "string", "enum": ["accurate", "smoke"], "default": "accurate"},
                 "input_sequence": {"type": "array", "items": {"type": "string"}},
                 "path_on_worker": {"type": "boolean", "default": False},
+                "verify_relaunch": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, audit exFAT saves / $HOME leaks after first exit and perform a second launch + exit check to catch non-idempotent launch scripts.",
+                },
             },
             "required": ["source_path", "launch_script"],
+        },
+    },
+    {
+        "name": "pm_bench_matrix",
+        "description": (
+            "High-level cross-profile compatibility matrix runner: runs static pm_lint_port once (for local directories), "
+            "then sequentially executes start -> replay/actions -> optional relaunch -> close across a list of handheld "
+            "profiles (e.g. ['r36s-archr', 'tsps-spruce', 'rgvitapro-rocknix']) respecting high-cores.lock, returning a "
+            "compact per-profile compatibility table (FPS, p99, est HW FPS, peak UMA VRAM, ZRAM thrashing, risks)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "launch_script": {"type": "string", "description": "Launcher script filename, e.g. 'Corpse Party.sh'."},
+                "profiles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": ["r36s-archr", "tsps-spruce", "rgvitapro-rocknix"],
+                    "description": "Ordered list of 1..6 target profile IDs to test sequentially.",
+                },
+                "source_path": {"type": "string", "description": "Local port directory or .tar.gz (uploaded once and reused across profiles)."},
+                "port_disk": {"type": "string", "description": "Single cached port_disk name shared across profiles."},
+                "port_disks": {
+                    "type": "object",
+                    "description": "Optional per-profile port_disk mapping, e.g. {\"r36s-archr\":\"elderfield-r36s\",\"tsps-spruce\":\"elderfield-tsps\"}.",
+                },
+                "trace": {
+                    "type": "string",
+                    "description": "Optional recorded trace reference to replay on every profile (e.g. 'latest' or 'rgvitapro-rocknix:latest').",
+                },
+                "actions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional fallback action list executed if trace is omitted.",
+                },
+                "sync_visual": {
+                    "type": "boolean",
+                    "description": "Enable visual dHash anchor sync during trace replay (defaults to True when trace is set).",
+                },
+                "visual_timeout_sec": {"type": "number", "default": 12},
+                "visual_max_hamming": {"type": "integer", "default": 12},
+                "boot_wait_sec": {"type": "number", "default": 6},
+                "mode": {"type": "string", "enum": ["accurate", "smoke"], "default": "accurate"},
+                "env": {"type": "object", "description": "Optional runtime env overrides applied on all profiles."},
+                "verify_relaunch": {"type": "boolean", "default": False, "description": "Run pm_session_relaunch before close on each profile."},
+                "run_lint": {"type": "boolean", "default": True},
+                "baseline_report": {"type": "string", "description": "Optional baseline_report passed to close on each profile (e.g. 'latest')."},
+                "path_on_worker": {"type": "boolean", "default": False},
+            },
+            "required": ["launch_script"],
         },
     },
 ]
@@ -758,6 +1020,7 @@ def handle_tool_call(req_id, params: dict) -> None:
         "pm_session_relaunch": lambda: call_session_relaunch(args),
         "pm_session_close": lambda: call_session_close(args),
         "pm_test_port": lambda: call_batch_test(args),
+        "pm_bench_matrix": lambda: call_bench_matrix(args),
     }
     try:
         if name not in dispatch:
@@ -791,7 +1054,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.11.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.12.0"},
                 },
             })
         elif method == "notifications/initialized":
