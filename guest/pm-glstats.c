@@ -38,6 +38,7 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+#include "pm-glstats-trace.h"
 
 typedef unsigned int GLenum;
 typedef unsigned int GLuint;
@@ -348,6 +349,7 @@ static _Thread_local GLuint tl_tex_2d_arr = 0;
 static _Thread_local GLuint tl_tex_cube = 0;
 static _Thread_local GLuint tl_rb = 0;
 static _Thread_local GLuint tl_draw_fbo = 0;
+static _Thread_local GLuint tl_program = 0;
 static _Thread_local GLuint tl_buf[12] = {0};
 static _Thread_local EGLenum tl_bound_egl_api = EGL_OPENGL_ES_API;
 static _Thread_local GLint   tl_vp_x = 0, tl_vp_y = 0;
@@ -360,6 +362,7 @@ static _Thread_local int     tl_fbo0_drawn = 0;
 static _Thread_local int     tl_in_swap = 0;
 static _Thread_local int     tl_in_fs_hook = 0;
 static _Thread_local int     tl_in_vk_gpa = 0;
+static _Thread_local int     tl_in_dlopen = 0;
 
 static const char *g_out_dir = NULL;
 static const char *g_ports_dir = NULL;
@@ -386,6 +389,7 @@ static uint32_t g_comp_fmts_masked = 0;
 
 /* Real function pointer cache */
 static void *(*real_dlsym_fn)(void *, const char *) = NULL;
+static void *(*real_dlopen)(const char *, int) = NULL;
 static int (*real_open)(const char *, int, ...) = NULL;
 static int (*real_openat)(int, const char *, int, ...) = NULL;
 static FILE *(*real_fopen)(const char *, const char *) = NULL;
@@ -415,6 +419,8 @@ static void (*real_glDrawElementsInstancedBaseVertex)(GLenum, GLsizei, GLenum, c
 static void (*real_glDrawArraysIndirect)(GLenum, const void *) = NULL;
 static void (*real_glDrawElementsIndirect)(GLenum, GLenum, const void *) = NULL;
 static void (*real_glBindFramebuffer)(GLenum, GLuint) = NULL;
+static void (*real_glClear)(GLenum) = NULL;
+static void (*real_glUseProgram)(GLuint) = NULL;
 static void (*real_glBindTexture)(GLenum, GLuint) = NULL;
 static void (*real_glBindBuffer)(GLenum, GLuint) = NULL;
 static void (*real_glBindRenderbuffer)(GLenum, GLuint) = NULL;
@@ -592,11 +598,23 @@ static int is_vulkan_loader_sym(void *real_p) {
     return (strcmp(base, "libvulkan.so") == 0 || strncmp(base, "libvulkan.so.", 13) == 0);
 }
 
+static void *internal_dlopen_noload(const char *lib) {
+    if (!__atomic_load_n(&real_dlopen, __ATOMIC_ACQUIRE)) {
+        void *_p = raw_dlsym(RTLD_NEXT, "dlopen");
+        if (_p && _p != (void *)&dlopen) __atomic_store_n(&real_dlopen, _p, __ATOMIC_RELEASE);
+    }
+    if (!real_dlopen) return NULL;
+    tl_in_dlopen = 1;
+    void *h = real_dlopen(lib, RTLD_LAZY | RTLD_NOLOAD);
+    tl_in_dlopen = 0;
+    return h;
+}
+
 static void *resolve_vk_sym(const char *name, void *self_fn) {
     void *p = raw_dlsym(RTLD_NEXT, name);
     if (p && p != self_fn && is_vulkan_loader_sym(p)) return p;
-    void *h = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_NOLOAD);
-    if (!h) h = dlopen("libvulkan.so", RTLD_LAZY | RTLD_NOLOAD);
+    void *h = internal_dlopen_noload("libvulkan.so.1");
+    if (!h) h = internal_dlopen_noload("libvulkan.so");
     if (h) {
         p = raw_dlsym(h, name);
         if (p && p != self_fn) return p;
@@ -620,8 +638,8 @@ static int64_t monotonic_ns(void) {
 static void *resolve_egl_sym(const char *name, void *self_fn) {
     void *p = raw_dlsym(RTLD_NEXT, name);
     if (p && p != self_fn) return p;
-    void *h = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
-    if (!h) h = dlopen("libEGL.so", RTLD_LAZY | RTLD_NOLOAD);
+    void *h = internal_dlopen_noload("libEGL.so.1");
+    if (!h) h = internal_dlopen_noload("libEGL.so");
     if (h) {
         p = raw_dlsym(h, name);
         if (p && p != self_fn) return p;
@@ -637,8 +655,8 @@ static void *resolve_gles_sym(const char *name, void *self_fn) {
         p = (void *)gpa(name);
         if (p && p != self_fn) return p;
     }
-    void *h = dlopen("libGLESv2.so.2", RTLD_LAZY | RTLD_NOLOAD);
-    if (!h) h = dlopen("libGLESv2.so", RTLD_LAZY | RTLD_NOLOAD);
+    void *h = internal_dlopen_noload("libGLESv2.so.2");
+    if (!h) h = internal_dlopen_noload("libGLESv2.so");
     if (h) {
         p = raw_dlsym(h, name);
         if (p && p != self_fn) return p;
@@ -683,14 +701,29 @@ static void record_tex_compat(GLenum internalfmt, GLsizei w, GLsizei h) {
     if ((internalfmt >= 0x83F0 && internalfmt <= 0x83F3) ||
         (internalfmt >= 0x8C4C && internalfmt <= 0x8C4F)) {
         __atomic_fetch_add(&g_desktop_tex_s3tc, 1, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&g_fr_cat_tex, 1, __ATOMIC_RELAXED) < 16u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "DESKTOP_TEX", __builtin_extract_return_addr(__builtin_return_address(0)),
+                         "S3TC fmt=0x%x %dx%d", (unsigned)internalfmt, (int)w, (int)h);
+        }
     }
     /* BPTC / BC6H / BC7 (0x8E8C..0x8E8F) */
     else if (internalfmt >= 0x8E8C && internalfmt <= 0x8E8F) {
         __atomic_fetch_add(&g_desktop_tex_bptc, 1, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&g_fr_cat_tex, 1, __ATOMIC_RELAXED) < 16u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "DESKTOP_TEX", __builtin_extract_return_addr(__builtin_return_address(0)),
+                         "BPTC fmt=0x%x %dx%d", (unsigned)internalfmt, (int)w, (int)h);
+        }
     }
     /* RGTC / BC4 / BC5 (0x8DBB..0x8DBE) */
     else if (internalfmt >= 0x8DBB && internalfmt <= 0x8DBE) {
         __atomic_fetch_add(&g_desktop_tex_rgtc, 1, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&g_fr_cat_tex, 1, __ATOMIC_RELAXED) < 16u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "DESKTOP_TEX", __builtin_extract_return_addr(__builtin_return_address(0)),
+                         "RGTC fmt=0x%x %dx%d", (unsigned)internalfmt, (int)w, (int)h);
+        }
     }
 }
 
@@ -1069,6 +1102,11 @@ static void check_exfat_path_compat(int dirfd, const char *path, int is_symlink)
             pthread_mutex_lock(&g_enoent_lock);
             if (g_exfat_sample[0] == '\0') safe_copy(g_exfat_sample, sizeof(g_exfat_sample), rel);
             pthread_mutex_unlock(&g_enoent_lock);
+            if (__atomic_fetch_add(&g_fr_cat_exfat, 1, __ATOMIC_RELAXED) < 8u) {
+                pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                             "EXFAT_COMPAT", __builtin_extract_return_addr(__builtin_return_address(0)),
+                             "symlink(%s)", rel);
+            }
         } else {
             int bad = 0;
             const char *p = rel;
@@ -1094,6 +1132,11 @@ static void check_exfat_path_compat(int dirfd, const char *path, int is_symlink)
                 pthread_mutex_lock(&g_enoent_lock);
                 if (g_exfat_sample[0] == '\0') safe_copy(g_exfat_sample, sizeof(g_exfat_sample), rel);
                 pthread_mutex_unlock(&g_enoent_lock);
+                if (__atomic_fetch_add(&g_fr_cat_exfat, 1, __ATOMIC_RELAXED) < 8u) {
+                    pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                                 "EXFAT_COMPAT", __builtin_extract_return_addr(__builtin_return_address(0)),
+                                 "bad_name(%s)", rel);
+                }
             }
         }
     }
@@ -1383,6 +1426,20 @@ static void flush_stats_locked(void) {
     }
     pthread_mutex_unlock(&g_enoent_lock);
 
+    pm_fr_entry_t fr_snap[32];
+    size_t fr_n = pm_fr_snapshot(fr_snap, 32);
+    fputs("],\"flight_recorder\":[", fp);
+    for (size_t i = 0; i < fr_n; i++) {
+        if (i > 0) fputc(',', fp);
+        fprintf(fp, "{\"frame\":%u,\"tid\":%d,\"kind\":", fr_snap[i].frame_no, fr_snap[i].tid);
+        write_json_str(fp, fr_snap[i].kind);
+        fputs(",\"caller\":", fp);
+        write_json_str(fp, fr_snap[i].caller);
+        fputs(",\"detail\":", fp);
+        write_json_str(fp, fr_snap[i].detail);
+        fputc('}', fp);
+    }
+
     fputs("]}\n", fp);
     fclose(fp);
     rename(tmp_path, dst_path);
@@ -1398,6 +1455,7 @@ static void on_frame_swap_ex(int is_vk, int32_t surf_w, int32_t surf_h, int vp_v
     pthread_mutex_lock(&g_stat_lock);
     g_frames++;
     __atomic_store_n(&g_frames_atomic, g_frames, __ATOMIC_RELAXED);
+    pm_pass_on_present((uint32_t)g_frames);
     if (is_vk) {
         g_vk_frames++;
         if (g_vk_last_present_ns > 0 && now > g_vk_last_present_ns) {
@@ -1446,6 +1504,12 @@ static void pm_glstats_init(void) {
     /* For box64/box86, ld-linux already preloaded us into the native ARM process; scrub our
      * own $PLATFORM token from LD_PRELOAD so box64's internal x86_64 loader stays warning-free. */
     load_comm_once();
+    ensure_env_loaded();
+    if (g_out_dir) {
+        tl_in_dlopen = 1;
+        pm_trace_init_once(g_out_dir, g_comm);
+        tl_in_dlopen = 0;
+    }
     if (strncmp(g_comm, "box64", 5) == 0 || strncmp(g_comm, "box86", 5) == 0) {
         const char *lp = getenv("LD_PRELOAD");
         if (lp && strstr(lp, "pm-glstats") != NULL) {
@@ -1488,7 +1552,24 @@ static void pm_glstats_fini(void) {
     }
 }
 
-/* ---- Exported filesystem hooks (fast zero-overhead passthrough on hits) ---- */
+/* ---- Exported dlopen & filesystem hooks (fast zero-overhead passthrough on hits) ---- */
+
+void *dlopen(const char *filename, int flags) {
+    if (!__atomic_load_n(&real_dlopen, __ATOMIC_ACQUIRE)) {
+        void *_p = raw_dlsym(RTLD_NEXT, "dlopen");
+        if (_p && _p != (void *)&dlopen) __atomic_store_n(&real_dlopen, _p, __ATOMIC_RELEASE);
+    }
+    if (!real_dlopen) return NULL;
+    void *h = real_dlopen(filename, flags);
+    if (!h && filename && !tl_in_dlopen && stats_enabled() && !(flags & RTLD_NOLOAD)) {
+        if (__atomic_fetch_add(&g_fr_cat_dl, 1, __ATOMIC_RELAXED) < 16u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "DLOPEN_NULL", __builtin_extract_return_addr(__builtin_return_address(0)),
+                         "dlopen(%s, 0x%x) -> NULL", filename, flags);
+        }
+    }
+    return h;
+}
 
 int symlink(const char *target, const char *linkpath) {
     RESOLVE_LIBC(symlink);
@@ -1594,9 +1675,12 @@ FILE *fopen64(const char *pathname, const char *mode) {
 
 /* ---- Exported GLES / EGL hooks ---- */
 
-static inline void record_gl_draw_call(void) {
+static inline void record_gl_draw_call(const void *caller) {
     if (!stats_enabled()) return;
     __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(pm_pass_capture_active(), 0)) {
+        pm_pass_record_draw("GLES", (uint64_t)tl_draw_fbo, tl_vp_w, tl_vp_h, (uint32_t)tl_program, caller);
+    }
     if (tl_draw_fbo == 0 && tl_vp_set && tl_vp_w > 0 && tl_vp_h > 0) {
         uint64_t area = (uint64_t)tl_vp_w * (uint64_t)tl_vp_h;
         if (!tl_fbo0_drawn || area >= tl_fbo0_best_area) {
@@ -1620,65 +1704,83 @@ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
     if (real_glViewport) real_glViewport(x, y, width, height);
 }
 
+void glClear(GLenum mask) {
+    RESOLVE_GLES(glClear);
+    if (__builtin_expect(pm_pass_capture_active(), 0)) pm_pass_record_clear();
+    if (real_glClear) real_glClear(mask);
+}
+
+void glUseProgram(GLuint program) {
+    RESOLVE_GLES(glUseProgram);
+    tl_program = program;
+    if (real_glUseProgram) real_glUseProgram(program);
+}
+
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     RESOLVE_GLES(glDrawArrays);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawArrays) real_glDrawArrays(mode, first, count);
 }
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
     RESOLVE_GLES(glDrawElements);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawElements) real_glDrawElements(mode, count, type, indices);
 }
 
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
     RESOLVE_GLES(glDrawRangeElements);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawRangeElements) real_glDrawRangeElements(mode, start, end, count, type, indices);
 }
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
     RESOLVE_GLES(glDrawArraysInstanced);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawArraysInstanced) real_glDrawArraysInstanced(mode, first, count, instancecount);
 }
 
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount) {
     RESOLVE_GLES(glDrawElementsInstanced);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawElementsInstanced) real_glDrawElementsInstanced(mode, count, type, indices, instancecount);
 }
 
 void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex) {
     RESOLVE_GLES(glDrawElementsBaseVertex);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawElementsBaseVertex) real_glDrawElementsBaseVertex(mode, count, type, indices, basevertex);
 }
 
 void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount, GLint basevertex) {
     RESOLVE_GLES(glDrawElementsInstancedBaseVertex);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawElementsInstancedBaseVertex) real_glDrawElementsInstancedBaseVertex(mode, count, type, indices, instancecount, basevertex);
 }
 
 void glDrawArraysIndirect(GLenum mode, const void *indirect) {
     RESOLVE_GLES(glDrawArraysIndirect);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawArraysIndirect) real_glDrawArraysIndirect(mode, indirect);
 }
 
 void glDrawElementsIndirect(GLenum mode, GLenum type, const void *indirect) {
     RESOLVE_GLES(glDrawElementsIndirect);
-    record_gl_draw_call();
+    record_gl_draw_call(__builtin_extract_return_addr(__builtin_return_address(0)));
     if (real_glDrawElementsIndirect) real_glDrawElementsIndirect(mode, type, indirect);
 }
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data) {
     RESOLVE_GLES(glReadPixels);
     if (stats_enabled()) {
+        const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
         __atomic_fetch_add(&g_frame_stalls, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_readpixels_total, 1, __ATOMIC_RELAXED);
+        pm_pass_record_stall(caller);
+        if (__atomic_fetch_add(&g_fr_cat_stall, 1, __ATOMIC_RELAXED) < 16u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "PIPE_STALL", caller, "glReadPixels(%dx%d, fmt=0x%x)", (int)width, (int)height, (unsigned)format);
+        }
     }
     if (real_glReadPixels) real_glReadPixels(x, y, width, height, format, type, data);
 }
@@ -1686,8 +1788,14 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
 void glFinish(void) {
     RESOLVE_GLES(glFinish);
     if (stats_enabled()) {
+        const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
         __atomic_fetch_add(&g_frame_stalls, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_glfinish_total, 1, __ATOMIC_RELAXED);
+        pm_pass_record_stall(caller);
+        if (__atomic_fetch_add(&g_fr_cat_stall, 1, __ATOMIC_RELAXED) < 16u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "PIPE_STALL", caller, "glFinish()");
+        }
     }
     if (real_glFinish) real_glFinish();
 }
@@ -1870,6 +1978,10 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
             tl_draw_fbo = framebuffer;
             __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
         }
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_begin("GLES", (uint64_t)framebuffer, tl_vp_w, tl_vp_h, 0,
+                          __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
     }
     if (real_glBindFramebuffer) real_glBindFramebuffer(target, framebuffer);
 }
@@ -2050,6 +2162,11 @@ EGLBoolean eglBindAPI(EGLenum api) {
     ensure_env_loaded();
     if (api == EGL_OPENGL_API) {
         __atomic_fetch_add(&g_desktop_gl_api_calls, 1, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&g_fr_cat_dgl, 1, __ATOMIC_RELAXED) < 8u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "DESKTOP_GL", __builtin_extract_return_addr(__builtin_return_address(0)),
+                         "eglBindAPI(EGL_OPENGL_API) strict=%d", g_mali_strict);
+        }
         if (g_mali_strict && !g_allow_desktop_gl) {
             __atomic_fetch_add(&g_desktop_gl_rejected, 1, __ATOMIC_RELAXED);
             return EGL_FALSE;
@@ -2326,55 +2443,105 @@ pm_VkResult vkQueuePresentKHR(pm_VkQueue queue, const void *pPresentInfo) {
 
 void vkCmdBeginRenderPass(pm_VkCommandBuffer cb, const void *pRPB, uint32_t contents) {
     RESOLVE_VK(vkCmdBeginRenderPass);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_begin("VK", (uint64_t)(uintptr_t)pRPB, 0, 0, 0,
+                          __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdBeginRenderPass) real_vkCmdBeginRenderPass(cb, pRPB, contents);
 }
 
 void vkCmdBeginRenderPass2(pm_VkCommandBuffer cb, const void *pRPB, const void *pSBI) {
     RESOLVE_VK(vkCmdBeginRenderPass2);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_begin("VK", (uint64_t)(uintptr_t)pRPB, 0, 0, 0,
+                          __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdBeginRenderPass2) real_vkCmdBeginRenderPass2(cb, pRPB, pSBI);
 }
 
 void vkCmdBeginRenderPass2KHR(pm_VkCommandBuffer cb, const void *pRPB, const void *pSBI) {
     RESOLVE_VK(vkCmdBeginRenderPass2KHR);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_begin("VK", (uint64_t)(uintptr_t)pRPB, 0, 0, 0,
+                          __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdBeginRenderPass2KHR) real_vkCmdBeginRenderPass2KHR(cb, pRPB, pSBI);
 }
 
 void vkCmdBeginRendering(pm_VkCommandBuffer cb, const void *pRI) {
     RESOLVE_VK(vkCmdBeginRendering);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_begin("VK", (uint64_t)(uintptr_t)pRI, 0, 0, 0,
+                          __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdBeginRendering) real_vkCmdBeginRendering(cb, pRI);
 }
 
 void vkCmdBeginRenderingKHR(pm_VkCommandBuffer cb, const void *pRI) {
     RESOLVE_VK(vkCmdBeginRenderingKHR);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_fbos, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_begin("VK", (uint64_t)(uintptr_t)pRI, 0, 0, 0,
+                          __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdBeginRenderingKHR) real_vkCmdBeginRenderingKHR(cb, pRI);
 }
 
 void vkCmdDraw(pm_VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     RESOLVE_VK(vkCmdDraw);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_record_draw("VK", 0, 0, 0, 0, __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdDraw) real_vkCmdDraw(cb, vc, ic, fv, fi);
 }
 
 void vkCmdDrawIndexed(pm_VkCommandBuffer cb, uint32_t idx_cnt, uint32_t ic, uint32_t fi, int32_t vo, uint32_t finst) {
     RESOLVE_VK(vkCmdDrawIndexed);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_record_draw("VK", 0, 0, 0, 0, __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdDrawIndexed) real_vkCmdDrawIndexed(cb, idx_cnt, ic, fi, vo, finst);
 }
 
 void vkCmdDrawIndirect(pm_VkCommandBuffer cb, uint64_t buf, uint64_t off, uint32_t dc, uint32_t stride) {
     RESOLVE_VK(vkCmdDrawIndirect);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_record_draw("VK", 0, 0, 0, 0, __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdDrawIndirect) real_vkCmdDrawIndirect(cb, buf, off, dc, stride);
 }
 
 void vkCmdDrawIndexedIndirect(pm_VkCommandBuffer cb, uint64_t buf, uint64_t off, uint32_t dc, uint32_t stride) {
     RESOLVE_VK(vkCmdDrawIndexedIndirect);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (stats_enabled()) {
+        __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+        if (__builtin_expect(pm_pass_capture_active(), 0)) {
+            pm_pass_record_draw("VK", 0, 0, 0, 0, __builtin_extract_return_addr(__builtin_return_address(0)));
+        }
+    }
     if (real_vkCmdDrawIndexedIndirect) real_vkCmdDrawIndexedIndirect(cb, buf, off, dc, stride);
 }
 
@@ -2518,6 +2685,8 @@ static void *intercept_symbol(const char *procname, void *real_p) {
     HOOK_PROC(glGetStringi);
     HOOK_PROC(glGetIntegerv);
     HOOK_PROC(glBindFramebuffer);
+    HOOK_PROC(glClear);
+    HOOK_PROC(glUseProgram);
     HOOK_PROC(glBindTexture);
     HOOK_PROC(glBindBuffer);
     HOOK_PROC(glBindRenderbuffer);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.12.0).
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.13.0).
 
 Device-agnostic `pm_*` tool suite optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
 - Instant 0.1s CoW QMP SCSI hot-plug for cached multi-GB exFAT port disks (`port_disk`)
@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from decompile_target import decompile_target
 from lint_port import lint_port_dir
 
 SSH_TARGET = os.environ.get("PM_SSH_TARGET", "aoostar")
@@ -214,7 +215,13 @@ def call_session_start(args: dict) -> dict:
     boot_wait = float(args.get("boot_wait_sec", 5))
     lease_ttl = int(args.get("lease_ttl_sec", 600))
     frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
-    env_b64 = encode_env_overrides(args.get("env"))
+    env_map = dict(args.get("env") or {})
+    diag_trace = str(args.get("diag_trace") or "").strip()
+    if diag_trace:
+        if diag_trace not in ("ld", "syscalls"):
+            raise ValueError("diag_trace must be 'ld' or 'syscalls'")
+        env_map["PM_DIAG_TRACE"] = diag_trace
+    env_b64 = encode_env_overrides(env_map)
     port_disk = args.get("port_disk")
     checkpoint = (args.get("checkpoint") or "").strip()
     if checkpoint and not DISK_RE.match(checkpoint):
@@ -362,6 +369,36 @@ def call_session_inspect(args: dict) -> dict:
         timeout=45,
     )
     return format_frame_response(data)
+
+
+def call_inspect_frame_passes(args: dict) -> dict:
+    sid = args["session_id"]
+    if not SID_RE.match(sid):
+        raise ValueError("Invalid session_id")
+    data = run_remote_bench(
+        f"{BENCH_DIR}/session-ctl.sh inspect-passes {shlex.quote(sid)}",
+        timeout=30,
+    )
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+
+
+def call_debug_hang(args: dict) -> dict:
+    sid = args["session_id"]
+    if not SID_RE.match(sid):
+        raise ValueError("Invalid session_id")
+    data = run_remote_bench(
+        f"{BENCH_DIR}/session-ctl.sh debug-hang {shlex.quote(sid)}",
+        timeout=45,
+    )
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+
+
+def call_decompile_target(args: dict) -> dict:
+    port_dir = args["port_dir"]
+    target = args["target"]
+    max_lines = int(args.get("max_lines", 90))
+    data = decompile_target(port_dir, target, max_lines)
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
 
 
 def call_session_relaunch(args: dict) -> dict:
@@ -731,6 +768,7 @@ TOOLS = [
                 "env": {"type": "object", "description": "Optional runtime env overrides (e.g. {\"UA_FPS\":\"1\"})."},
                 "checkpoint": {"type": "string", "description": "Optional saved disk_state checkpoint name to pre-inject (saves + shader cache + configs) before launch."},
                 "freeze_on_think": {"type": "boolean", "default": False, "description": "If true, pause VM virtual clock (QMP stop) immediately after boot_wait so agent thinking consumes 0ms game time."},
+                "diag_trace": {"type": "string", "enum": ["ld", "syscalls"], "description": "Optional early-crash diagnostic mode: 'ld' (glibc LD_DEBUG=libs,bindings) or 'syscalls' (strace -f on file/process/ioctl/mmap), surfaced in pm_session_inspect(kind='log')."},
                 "path_on_worker": {"type": "boolean", "default": False, "description": "If true, `source_path` refers to an archive path already residing on the worker host."},
             },
             "required": ["launch_script"],
@@ -868,7 +906,7 @@ TOOLS = [
         "name": "pm_session_inspect",
         "description": (
             "Inspect a running handheld QEMU session without sending input: "
-            "'ps' (RSS/CPU), 'maps' (.so/gl4es/unity), 'psi' (memory pressure), 'log' (/tmp/port.log + port log.txt), "
+            "'ps' (RSS/CPU), 'maps' (.so/gl4es/unity), 'psi' (memory pressure), 'log' (/tmp/port.log + port log.txt + LD_DEBUG/strace), "
             "'audio' (ALSA status + live WAV RMS dBFS), 'video' (native resolution bbox + 300ms motion), "
             "'saves' (bind mounts + exFAT writes + $HOME leaks), 'input' (gptokeyb + evdev/uinput holders)."
         ),
@@ -883,6 +921,54 @@ TOOLS = [
                 },
             },
             "required": ["session_id"],
+        },
+    },
+    {
+        "name": "pm_inspect_frame_passes",
+        "description": (
+            "Trigger a one-shot SIGUSR1 single-frame render-pass capture in guest pm-glstats.so (zero overhead when idle): "
+            "returns the exact chronological list of GLES FBOs / Vulkan VkRenderPasses for one presented frame with viewport size, "
+            "draws, clears, mid-frame stalls, GL program ID, and caller module+0xRVA (pinpoints Bloom/GrabPass/post-FX bottlenecks)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+            },
+            "required": ["session_id"],
+        },
+    },
+    {
+        "name": "pm_debug_hang",
+        "description": (
+            "Inspect hung or deadlocked port processes inside a live session: dumps per-thread state and /proc/<pid>/task/*/wchan, "
+            "runs guest `gdb -batch thread apply all bt` if available, reports the host QEMU gdbstub Unix socket (`gdb.sock`), "
+            "and returns any resolved post-mortem pm-glstats `.crash.json` report (`pc_rva`, `lr_rva`, `backtrace_rva`, `flight_tail`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+            },
+            "required": ["session_id"],
+        },
+    },
+    {
+        "name": "pm_decompile_target",
+        "description": (
+            "Local headless targeted decompilation router for closed-source ports: takes a local `port_dir` and a target string "
+            "straight from pm-glstats Flight Recorder / passes.json / crash_report (e.g. 'libgame.so+0x42f10', "
+            "'libil2cpp.so+0x8b4210', or 'Assembly-CSharp.dll::PlayerController.Update') and returns bounded C/C# pseudocode "
+            "or disassembly via r2/rizin + ghidra (`pdg`), `ilspycmd`, `Il2CppDumper`, or `objdump` in 0.5-2s."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "port_dir": {"type": "string", "description": "Local path to unpacked port directory (or directly to the binary/DLL)."},
+                "target": {"type": "string", "description": "Target address or managed symbol, e.g. 'libgame.so+0x42f10' or 'Assembly-CSharp.dll::Namespace.Type.Method'."},
+                "max_lines": {"type": "integer", "default": 90, "description": "Maximum output lines (10..400, default 90)."},
+            },
+            "required": ["port_dir", "target"],
         },
     },
     {
@@ -1017,6 +1103,9 @@ def handle_tool_call(req_id, params: dict) -> None:
         "pm_session_patch": lambda: call_session_patch(args),
         "pm_session_exec": lambda: call_session_exec(args),
         "pm_session_inspect": lambda: call_session_inspect(args),
+        "pm_inspect_frame_passes": lambda: call_inspect_frame_passes(args),
+        "pm_debug_hang": lambda: call_debug_hang(args),
+        "pm_decompile_target": lambda: call_decompile_target(args),
         "pm_session_relaunch": lambda: call_session_relaunch(args),
         "pm_session_close": lambda: call_session_close(args),
         "pm_test_port": lambda: call_batch_test(args),
@@ -1054,7 +1143,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.12.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.13.0"},
                 },
             })
         elif method == "notifications/initialized":

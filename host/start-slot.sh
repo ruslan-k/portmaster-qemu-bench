@@ -135,6 +135,7 @@ QEMU_ARGS=(
   -display "egl-headless,rendernode=${RENDER_NODE}"
   -vnc "unix:$WORKDIR/vnc.sock"
   -qmp "unix:$WORKDIR/qmp.sock,server=on,wait=off"
+  -gdb "unix:$WORKDIR/gdb.sock,server=on,wait=off"
   -audiodev "wav,id=snd0,path=$WORKDIR/audio.wav,timer-period=4000"
   -device ich9-intel-hda -device hda-duplex,audiodev=snd0
   -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
@@ -143,6 +144,29 @@ QEMU_ARGS=(
   -daemonize
   -pidfile "$WORKDIR/qemu.pid"
 )
+
+# Optional QEMU TCG profiling plugins (zero overhead unless PM_TCG_PROFILE is explicitly set)
+QEMU_PLUGIN_DIR="${PM_QEMU_PLUGIN_DIR:-$BENCH_DIR/lib/qemu-plugins}"
+if [[ -n "${PM_TCG_PROFILE:-}" && -d "$QEMU_PLUGIN_DIR" ]]; then
+  case "$PM_TCG_PROFILE" in
+    rk3326-cache)
+      if [[ -f "$QEMU_PLUGIN_DIR/libcache.so" ]]; then
+        QEMU_ARGS+=(
+          -plugin "$QEMU_PLUGIN_DIR/libcache.so,iblksize=64,iassoc=2,icachesize=32768,dblksize=64,dassoc=4,dcachesize=32768,l2blksize=64,l2assoc=8,l2cachesize=262144"
+          -d plugin -D "$WORKDIR/tcg-cache.log"
+        )
+      fi
+      ;;
+    hotblocks)
+      if [[ -f "$QEMU_PLUGIN_DIR/libhotblocks.so" ]]; then
+        QEMU_ARGS+=(
+          -plugin "$QEMU_PLUGIN_DIR/libhotblocks.so"
+          -d plugin -D "$WORKDIR/tcg-hotblocks.log"
+        )
+      fi
+      ;;
+  esac
+fi
 
 taskset -c "$CPUS" "$QEMU_BIN" "${QEMU_DATADIR_ARGS[@]}" "${QEMU_ARGS[@]}" </dev/null >/dev/null 2>"$WORKDIR/qemu.err"
 

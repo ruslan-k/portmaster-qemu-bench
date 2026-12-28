@@ -5,10 +5,12 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import BinaryIO
 
 
 def read_png_jpeg_dims(p: Path):
@@ -56,6 +58,203 @@ def _parse_ver_tuple(ver: str) -> tuple[int, ...]:
 
 def _fmt_ver(ver: tuple[int, ...] | None) -> str | None:
     return ".".join(str(x) for x in ver) if ver else None
+
+
+_SHT_DYNSYM = 11
+_SHT_GNU_VERNEED = 0x6FFFFFFE
+_SHT_GNU_VERSYM = 0x6FFFFFFF
+_PT_LOAD = 1
+_PT_DYNAMIC = 2
+_DT_NULL = 0
+_DT_STRTAB = 5
+_DT_STRSZ = 10
+_DT_VERNEED = 0x6FFFFFFE
+_DT_VERNEEDNUM = 0x6FFFFFFF
+_MAX_ELF_SEC_READ = 32 * 1024 * 1024
+_VER_TAG_RE = re.compile(r"^(GLIBC|GLIBCXX)_(\d+(?:\.\d+)+)$")
+
+
+def _read_cstr(buf: bytes, off: int) -> str:
+    if off < 0 or off >= len(buf):
+        return ""
+    end = buf.find(b"\x00", off)
+    return buf[off : (end if end >= 0 else len(buf))].decode("utf-8", errors="replace")
+
+
+def _read_elf_slice(f: BinaryIO, file_size: int, off: int, size: int) -> bytes:
+    if off < 0 or size <= 0 or off >= file_size:
+        return b""
+    f.seek(off)
+    return f.read(min(size, file_size - off, _MAX_ELF_SEC_READ))
+
+
+def _walk_verneed_table(vn_bytes: bytes, str_bytes: bytes, endian: str, max_entries: int = 256) -> list[tuple[str, str, int]]:
+    out: list[tuple[str, str, int]] = []
+    off = 0
+    seen_vn: set[int] = set()
+    for _ in range(max_entries):
+        if off < 0 or off + 16 > len(vn_bytes) or off in seen_vn:
+            break
+        seen_vn.add(off)
+        _ver, vn_cnt, vn_file, vn_aux, vn_next = struct.unpack_from(f"{endian}HHIII", vn_bytes, off)
+        soname = _read_cstr(str_bytes, vn_file)
+        aux_off = off + vn_aux
+        seen_aux: set[int] = set()
+        for _ in range(min(vn_cnt, 512)):
+            if aux_off < 0 or aux_off + 16 > len(vn_bytes) or aux_off in seen_aux:
+                break
+            seen_aux.add(aux_off)
+            _h, _fl, vna_other, vna_name, vna_next = struct.unpack_from(f"{endian}IHHII", vn_bytes, aux_off)
+            tag = _read_cstr(str_bytes, vna_name)
+            if tag:
+                out.append((soname, tag, vna_other & 0x7FFF))
+            if vna_next == 0:
+                break
+            aux_off += vna_next
+        if vn_next == 0:
+            break
+        off += vn_next
+    return out
+
+
+def inspect_elf_verneed(path: Path) -> dict | None:
+    """Zero-dependency ELF32/ELF64 .gnu.version_r + .dynsym parser (with PT_DYNAMIC fallback for sstrip'd ELFs)."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 52:
+            return None
+        with path.open("rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+                return None
+            ei_class, ei_data = hdr[4], hdr[5]
+            if ei_class not in (1, 2) or ei_data not in (1, 2):
+                return None
+            endian = "<" if ei_data == 1 else ">"
+            if ei_class == 1:
+                _, e_machine, _, _, e_phoff, e_shoff, _, _, e_phentsize, e_phnum, e_shentsize, e_shnum, _ = (
+                    struct.unpack_from(f"{endian}HHIIIIIHHHHHH", hdr, 16)
+                )
+            else:
+                _, e_machine, _, _, e_phoff, e_shoff, _, _, e_phentsize, e_phnum, e_shentsize, e_shnum, _ = (
+                    struct.unpack_from(f"{endian}HHIQQQIHHHHHH", hdr, 16)
+                )
+
+            verneed: list[tuple[str, str, int]] = []
+            versym_sec = None
+            dynsym_sec = None
+            sections: list[tuple[int, int, int, int, int]] = []
+
+            min_shent = 40 if ei_class == 1 else 64
+            if e_shoff > 0 and 0 < e_shnum <= 4096 and e_shentsize >= min_shent:
+                sh_raw = _read_elf_slice(f, file_size, e_shoff, e_shnum * e_shentsize)
+                if len(sh_raw) >= e_shnum * e_shentsize:
+                    sh_fmt = f"{endian}IIIIIIIIII" if ei_class == 1 else f"{endian}IIQQQQIIQQ"
+                    verneed_sec = None
+                    for i in range(e_shnum):
+                        fl = struct.unpack_from(sh_fmt, sh_raw, i * e_shentsize)
+                        sec = (fl[1], fl[4], fl[5], fl[6], fl[7])
+                        sections.append(sec)
+                        if sec[0] == _SHT_GNU_VERNEED:
+                            verneed_sec = sec
+                        elif sec[0] == _SHT_GNU_VERSYM:
+                            versym_sec = sec
+                        elif sec[0] == _SHT_DYNSYM:
+                            dynsym_sec = sec
+                    if verneed_sec is not None and 0 <= verneed_sec[3] < len(sections):
+                        dynstr = sections[verneed_sec[3]]
+                        vn_b = _read_elf_slice(f, file_size, verneed_sec[1], verneed_sec[2])
+                        st_b = _read_elf_slice(f, file_size, dynstr[1], dynstr[2])
+                        verneed = _walk_verneed_table(vn_b, st_b, endian, verneed_sec[4] or 256)
+
+            min_phent = 32 if ei_class == 1 else 56
+            if not verneed and e_phoff > 0 and 0 < e_phnum <= 256 and e_phentsize >= min_phent:
+                ph_raw = _read_elf_slice(f, file_size, e_phoff, e_phnum * e_phentsize)
+                loads: list[tuple[int, int, int]] = []
+                dyn_off, dyn_sz = 0, 0
+                if len(ph_raw) >= e_phnum * e_phentsize:
+                    for i in range(e_phnum):
+                        base = i * e_phentsize
+                        if ei_class == 1:
+                            pt, po, pv, _, pfz, _, _, _ = struct.unpack_from(f"{endian}IIIIIIII", ph_raw, base)
+                        else:
+                            pt, _, po, pv, _, pfz, _, _ = struct.unpack_from(f"{endian}IIQQQQQQ", ph_raw, base)
+                        if pt == _PT_LOAD and pfz > 0:
+                            loads.append((pv, pfz, po))
+                        elif pt == _PT_DYNAMIC:
+                            dyn_off, dyn_sz = po, pfz
+
+                def _va_to_off(va: int) -> int | None:
+                    for v0, fsz, foff in loads:
+                        if v0 <= va < v0 + fsz:
+                            return foff + (va - v0)
+                    return None
+
+                if dyn_off > 0 and dyn_sz > 0:
+                    dyn_b = _read_elf_slice(f, file_size, dyn_off, dyn_sz)
+                    step = 8 if ei_class == 1 else 16
+                    dfmt = f"{endian}II" if ei_class == 1 else f"{endian}QQ"
+                    dt: dict[int, int] = {}
+                    for pos in range(0, len(dyn_b) - step + 1, step):
+                        tag, val = struct.unpack_from(dfmt, dyn_b, pos)
+                        if tag == _DT_NULL:
+                            break
+                        dt[tag] = val
+                    if _DT_VERNEED in dt and _DT_STRTAB in dt:
+                        vno = _va_to_off(dt[_DT_VERNEED])
+                        sto = _va_to_off(dt[_DT_STRTAB])
+                        if vno is not None and sto is not None:
+                            vn_num = dt.get(_DT_VERNEEDNUM, 64)
+                            vn_b = _read_elf_slice(f, file_size, vno, max(4096, vn_num * 256))
+                            st_b = _read_elf_slice(f, file_size, sto, dt.get(_DT_STRSZ, 65536))
+                            verneed = _walk_verneed_table(vn_b, st_b, endian, vn_num)
+
+            syms_by_idx: dict[int, list[str]] = {}
+            if verneed and versym_sec and dynsym_sec and 0 <= dynsym_sec[3] < len(sections):
+                ss = sections[dynsym_sec[3]]
+                vs_b = _read_elf_slice(f, file_size, versym_sec[1], versym_sec[2])
+                ds_b = _read_elf_slice(f, file_size, dynsym_sec[1], dynsym_sec[2])
+                ss_b = _read_elf_slice(f, file_size, ss[1], ss[2])
+                stride = 16 if ei_class == 1 else 24
+                n_syms = min(len(vs_b) // 2, len(ds_b) // stride)
+                wanted = {vi for _, _, vi in verneed if vi >= 2}
+                for idx in range(1, n_syms):
+                    vi = struct.unpack_from(f"{endian}H", vs_b, idx * 2)[0] & 0x7FFF
+                    if vi in wanted:
+                        bucket = syms_by_idx.setdefault(vi, [])
+                        if len(bucket) < 5:
+                            st_name = struct.unpack_from(f"{endian}I", ds_b, idx * stride)[0]
+                            sn = _read_cstr(ss_b, st_name)
+                            if sn and sn not in bucket:
+                                bucket.append(sn)
+
+            max_glibc: tuple[int, ...] | None = None
+            max_glibcxx: tuple[int, ...] | None = None
+            glibc_by_ver: dict[tuple[int, ...], list[str]] = {}
+            glibcxx_by_ver: dict[tuple[int, ...], list[str]] = {}
+            for _so, tag, vi in verneed:
+                m = _VER_TAG_RE.match(tag)
+                if not m:
+                    continue
+                fam, nums = m.group(1), tuple(int(x) for x in m.group(2).split("."))
+                if fam == "GLIBC":
+                    if max_glibc is None or nums > max_glibc:
+                        max_glibc = nums
+                    glibc_by_ver.setdefault(nums, []).extend(syms_by_idx.get(vi, []))
+                elif fam == "GLIBCXX":
+                    if max_glibcxx is None or nums > max_glibcxx:
+                        max_glibcxx = nums
+                    glibcxx_by_ver.setdefault(nums, []).extend(syms_by_idx.get(vi, []))
+            return {
+                "ei_class": 32 if ei_class == 1 else 64,
+                "e_machine": e_machine,
+                "max_glibc": max_glibc,
+                "max_glibcxx": max_glibcxx,
+                "glibc_by_ver": glibc_by_ver,
+                "glibcxx_by_ver": glibcxx_by_ver,
+            }
+    except OSError:
+        return None
 
 
 def resolve_profile_max_glibc(profile: str | None) -> str | None:
@@ -382,6 +581,8 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
     elf_arches: list[tuple[Path, str]] = []
     bundled_sonames: set[str] = set()
     elf_needed: list[tuple[Path, str]] = []
+    elf_glibcxx_records: list[tuple[Path, tuple[int, ...], list[str]]] = []
+    has_bundled_stdcpp = False
     seen_lower: dict[str, Path] = {}
     highest_glibc: tuple[int, ...] | None = None
     highest_glibcxx: tuple[int, ...] | None = None
@@ -418,6 +619,14 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 raw = full.read_bytes()
                 if b"\r\n" in raw:
                     errors.append(f"CRLF line endings detected (causes black screen): {rel}")
+                if raw.startswith(b"\xef\xbb\xbf"):
+                    if full.suffix.lower() == ".sh" or raw.startswith(b"\xef\xbb\xbf#!"):
+                        errors.append(f"UTF-8 BOM before shebang (causes Exec format error): {rel}")
+                    elif full.suffix.lower() in {".gptk", ".json"}:
+                        warnings.append(f"UTF-8 BOM detected (may break gptokeyb/jq): {rel}")
+
+            if name == "libstdc++.so.6" or name.startswith("libstdc++.so.6."):
+                has_bundled_stdcpp = True
 
             if forbidden_sys_drv_re.match(name):
                 errors.append(
@@ -431,38 +640,71 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
 
             with full.open("rb") as f:
                 magic = f.read(4)
-            if magic == b"\x7fELF" and shutil.which("readelf"):
+            if magic == b"\x7fELF":
                 elf_checked += 1
-                hdr = subprocess.run(["readelf", "-h", "-d", "-V", str(full)], capture_output=True, text=True)
-                if "X86-64" in hdr.stdout or "Intel 80386" in hdr.stdout:
-                    errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel}")
-                elif re.search(r"Machine:\s+AArch64\b", hdr.stdout):
-                    elf_arches.append((rel, "aarch64"))
-                elif re.search(r"Machine:\s+ARM\b", hdr.stdout):
-                    elf_arches.append((rel, "armhf"))
-                if ".so" in name:
-                    bundled_sonames.add(name)
-                    m = re.search(r"Library soname: \[([^\]]+)\]", hdr.stdout)
-                    if m:
-                        bundled_sonames.add(m.group(1))
-                        if m.group(1) != name:
-                            warnings.append(f"Library filename '{name}' differs from SONAME '{m.group(1)}': {rel}")
-                for m_need in re.finditer(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", hdr.stdout):
-                    elf_needed.append((rel, m_need.group(1)))
-                for m_rp in re.finditer(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]+)\]", hdr.stdout):
-                    bad_rp = [p for p in m_rp.group(1).split(":") if p.startswith(host_rpath_prefixes)]
-                    if bad_rp:
-                        warnings.append(f"{rel}: hardcoded build-host RPATH/RUNPATH detected: {', '.join(bad_rp)}")
-                bin_glibc, bin_glibcxx = parse_elf_symbol_versions(hdr.stdout)
+                vn_info = inspect_elf_verneed(full)
+                bin_glibc = vn_info["max_glibc"] if vn_info else None
+                bin_glibcxx = vn_info["max_glibcxx"] if vn_info else None
+                if shutil.which("readelf"):
+                    hdr = subprocess.run(["readelf", "-h", "-d", "-V", str(full)], capture_output=True, text=True)
+                    if "X86-64" in hdr.stdout or "Intel 80386" in hdr.stdout:
+                        errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel}")
+                    elif re.search(r"Machine:\s+AArch64\b", hdr.stdout):
+                        elf_arches.append((rel, "aarch64"))
+                    elif re.search(r"Machine:\s+ARM\b", hdr.stdout):
+                        elf_arches.append((rel, "armhf"))
+                    if ".so" in name:
+                        bundled_sonames.add(name)
+                        m = re.search(r"Library soname: \[([^\]]+)\]", hdr.stdout)
+                        if m:
+                            bundled_sonames.add(m.group(1))
+                            if m.group(1) != name:
+                                warnings.append(f"Library filename '{name}' differs from SONAME '{m.group(1)}': {rel}")
+                    for m_need in re.finditer(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", hdr.stdout):
+                        elf_needed.append((rel, m_need.group(1)))
+                    for m_rp in re.finditer(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]+)\]", hdr.stdout):
+                        bad_rp = [p for p in m_rp.group(1).split(":") if p.startswith(host_rpath_prefixes)]
+                        if bad_rp:
+                            warnings.append(f"{rel}: hardcoded build-host RPATH/RUNPATH detected: {', '.join(bad_rp)}")
+                    re_glibc, re_glibcxx = parse_elf_symbol_versions(hdr.stdout)
+                    if re_glibc and (bin_glibc is None or re_glibc > bin_glibc):
+                        bin_glibc = re_glibc
+                    if re_glibcxx and (bin_glibcxx is None or re_glibcxx > bin_glibcxx):
+                        bin_glibcxx = re_glibcxx
+                elif vn_info:
+                    if vn_info["e_machine"] in (3, 62):
+                        errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel}")
+                    elif vn_info["e_machine"] == 183:
+                        elf_arches.append((rel, "aarch64"))
+                    elif vn_info["e_machine"] == 40:
+                        elf_arches.append((rel, "armhf"))
+
                 if bin_glibc:
                     if highest_glibc is None or bin_glibc > highest_glibc:
                         highest_glibc = bin_glibc
                     if max_glibc_limit and bin_glibc > max_glibc_limit:
+                        offenders: list[str] = []
+                        if vn_info:
+                            for v_t, syms in sorted(vn_info["glibc_by_ver"].items(), reverse=True):
+                                if v_t > max_glibc_limit and syms:
+                                    offenders.extend(syms[:3])
+                        sym_note = f" [{', '.join(dict.fromkeys(offenders))}]" if offenders else ""
                         warnings.append(
-                            f"{rel}: requires GLIBC_{_fmt_ver(bin_glibc)} (> {resolved_glibc}; may fail on older CFWs)"
+                            f"{rel}: requires GLIBC_{_fmt_ver(bin_glibc)}{sym_note} (> {resolved_glibc}; may fail on older CFWs)"
                         )
-                if bin_glibcxx and (highest_glibcxx is None or bin_glibcxx > highest_glibcxx):
-                    highest_glibcxx = bin_glibcxx
+                if bin_glibcxx:
+                    if highest_glibcxx is None or bin_glibcxx > highest_glibcxx:
+                        highest_glibcxx = bin_glibcxx
+                    if bin_glibcxx > (3, 4, 28):
+                        gx_syms = vn_info["glibcxx_by_ver"].get(bin_glibcxx, []) if vn_info else []
+                        elf_glibcxx_records.append((rel, bin_glibcxx, gx_syms[:3]))
+
+    if not has_bundled_stdcpp:
+        for rel_elf, gx_ver, gx_syms in elf_glibcxx_records:
+            sym_note = f" [{', '.join(dict.fromkeys(gx_syms))}]" if gx_syms else ""
+            warnings.append(
+                f"{rel_elf}: requires GLIBCXX_{_fmt_ver(gx_ver)}{sym_note} without bundled libstdc++.so.6 in libs/"
+            )
 
     if not has_licenses:
         warnings.append("Missing or empty licenses/ directory inside port folder")

@@ -46,10 +46,13 @@ calibrate_slot = _load_calibrate_slot()
 class TestMcpSchemaAndValidation(unittest.TestCase):
     def test_all_tools_use_device_agnostic_pm_prefix(self):
         names = [t["name"] for t in mcp.TOOLS]
-        self.assertEqual(len(names), 15)
+        self.assertEqual(len(names), 18)
         self.assertIn("pm_calibrate_profile", names)
         self.assertIn("pm_session_replay", names)
         self.assertIn("pm_bench_matrix", names)
+        self.assertIn("pm_inspect_frame_passes", names)
+        self.assertIn("pm_debug_hang", names)
+        self.assertIn("pm_decompile_target", names)
         for name in names:
             self.assertTrue(name.startswith("pm_"), f"Tool must use pm_ prefix: {name}")
             self.assertNotIn("r36s", name.lower(), f"Tool name leaks r36s: {name}")
@@ -1619,6 +1622,222 @@ class TestCalibrationAndProbe(unittest.TestCase):
         self.assertFalse(row_bad["ok"])
         self.assertTrue(row_bad["zram_thrash_risk"])
         self.assertIn("ZRAM_THRASH_RISK", row_bad["risks"])
+
+    def test_v413_flight_recorder_sigusr1_passes_and_crash_dumper(self):
+        import os
+        import subprocess
+
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            so_path = t / "pm-glstats.so"
+            mock_gl = t / "libmockpass.so"
+            driver = t / "passdriver"
+            crasher = t / "crasher"
+            out_dir = t / "out"
+            crash_dir = t / "crash_out"
+            out_dir.mkdir()
+            crash_dir.mkdir()
+
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(REPO_ROOT / "guest" / "pm-glstats.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+                check=True,
+            )
+            (t / "mockpass.c").write_text(
+                "unsigned int eglSwapBuffers(void *d, void *s) { (void)d; (void)s; return 1; }\n"
+                "void glViewport(int x, int y, int w, int h) { (void)x;(void)y;(void)w;(void)h; }\n"
+                "void glBindFramebuffer(unsigned int t, unsigned int fb) { (void)t;(void)fb; }\n"
+                "void glClear(unsigned int m) { (void)m; }\n"
+                "void glUseProgram(unsigned int p) { (void)p; }\n"
+                "void glDrawArrays(unsigned int m, int f, int c) { (void)m;(void)f;(void)c; }\n"
+                "void glReadPixels(int x, int y, int w, int h, unsigned int f, unsigned int ty, void *p) { (void)x;(void)y;(void)w;(void)h;(void)f;(void)ty;(void)p; }\n"
+            )
+            (t / "passdriver.c").write_text(
+                "#include <dlfcn.h>\n"
+                "#include <signal.h>\n"
+                "#include <stddef.h>\n"
+                "extern unsigned int eglSwapBuffers(void*, void*);\n"
+                "extern void glViewport(int, int, int, int);\n"
+                "extern void glBindFramebuffer(unsigned int, unsigned int);\n"
+                "extern void glClear(unsigned int);\n"
+                "extern void glUseProgram(unsigned int);\n"
+                "extern void glDrawArrays(unsigned int, int, int);\n"
+                "extern void glReadPixels(int, int, int, int, unsigned int, unsigned int, void*);\n"
+                "int main(void) {\n"
+                "  (void)dlopen(\"libmissing_v413_probe.so\", RTLD_NOW);\n"
+                "  glViewport(0, 0, 1280, 720);\n"
+                "  glDrawArrays(4, 0, 3);\n"
+                "  eglSwapBuffers(NULL, NULL);\n"
+                "  raise(SIGUSR1);\n"
+                "  eglSwapBuffers(NULL, NULL); /* arms capture for next frame */\n"
+                "  glBindFramebuffer(0x8D40, 4);\n"
+                "  glClear(0x4000);\n"
+                "  glUseProgram(7);\n"
+                "  glDrawArrays(4, 0, 6);\n"
+                "  glDrawArrays(4, 0, 6);\n"
+                "  glReadPixels(0, 0, 4, 4, 0x1908, 0x1401, NULL);\n"
+                "  glBindFramebuffer(0x8D40, 0);\n"
+                "  glUseProgram(9);\n"
+                "  glDrawArrays(4, 0, 3);\n"
+                "  eglSwapBuffers(NULL, NULL); /* dumps stats.<pid>.passes.json */\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            (t / "crasher.c").write_text(
+                "#include <signal.h>\n"
+                "__attribute__((noinline)) static void boom_fn(void) {\n"
+                "  volatile int *p = (volatile int *)0;\n"
+                "  *p = 42;\n"
+                "}\n"
+                "int main(void) { boom_fn(); return 0; }\n"
+            )
+            subprocess.run(["gcc", "-shared", "-fPIC", str(t / "mockpass.c"), "-o", str(mock_gl)], check=True)
+            subprocess.run(["gcc", str(t / "passdriver.c"), str(mock_gl), f"-Wl,-rpath,{t}", "-ldl", "-o", str(driver)], check=True)
+            subprocess.run(["gcc", "-O0", str(t / "crasher.c"), "-o", str(crasher)], check=True)
+
+            env = {**os.environ, "LD_PRELOAD": str(so_path), "PM_GLSTATS_DIR": str(out_dir)}
+            subprocess.run([str(driver)], env=env, check=True, timeout=10)
+
+            stats_raw = next(out_dir.glob("stats.*.json")).read_text()
+            stats = json.loads(stats_raw)
+            fr = stats.get("flight_recorder") or []
+            kinds = {e["kind"] for e in fr}
+            self.assertIn("PIPE_STALL", kinds)
+            self.assertIn("DLOPEN_NULL", kinds)
+            stall_ev = next(e for e in fr if e["kind"] == "PIPE_STALL")
+            self.assertIn("passdriver+0x", stall_ev["caller"])
+            parsed = analyze_media.parse_glstats(stats_raw, mali_core="Mali-G52")
+            self.assertTrue(len(parsed.get("flight_recorder") or []) >= 2)
+
+            passes_files = list(out_dir.glob("stats.*.passes.json"))
+            self.assertEqual(len(passes_files), 1)
+            pdata = json.loads(passes_files[0].read_text())
+            self.assertEqual(pdata["pass_count"], 2)
+            self.assertEqual(pdata["passes"][0]["target"], "0x4")
+            self.assertEqual(pdata["passes"][0]["draws"], 2)
+            self.assertEqual(pdata["passes"][0]["clears"], 1)
+            self.assertEqual(pdata["passes"][0]["stalls"], 1)
+            self.assertEqual(pdata["passes"][0]["program"], 7)
+            self.assertIn("passdriver+0x", pdata["passes"][0]["caller"])
+
+            # Verify signal-safe crash dumper + offline RVA resolver
+            cenv = {**os.environ, "LD_PRELOAD": str(so_path), "PM_GLSTATS_DIR": str(crash_dir)}
+            cproc = subprocess.run([str(crasher)], env=cenv, timeout=10)
+            self.assertNotEqual(cproc.returncode, 0)
+            crep = analyze_media.parse_crash_dir(str(crash_dir))
+            self.assertIsNotNone(crep)
+            self.assertEqual(crep["signal_name"], "SIGSEGV")
+            self.assertIn("crasher+0x", crep["pc_rva"])
+
+    def test_v413_decompile_target_verneed_bom_and_vpad_sdl_mapping(self):
+        import subprocess
+        from decompile_target import decompile_target
+
+        # 1) Pure-Python ELF64 VERNEED symbol attribution + GLIBCXX + UTF-8 BOM audit
+        def _make_elf64_verneed(glibc_ver: bytes, sym_name: bytes, glibcxx_ver: bytes) -> bytes:
+            strs = [b"", b"libc.so.6", glibc_ver, sym_name, b"libstdc++.so.6", glibcxx_ver]
+            offsets = {}
+            dynstr = bytearray()
+            for s in strs:
+                offsets[s] = len(dynstr)
+                dynstr.extend(s + b"\x00")
+            while len(dynstr) % 8:
+                dynstr.append(0)
+            dynsym = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0) + struct.pack("<IBBHQQ", offsets[sym_name], 0x12, 0, 0, 0, 0)
+            versym = struct.pack("<HH", 0, 2) + b"\x00\x00\x00\x00"
+            vn1 = struct.pack("<HHIII", 1, 1, offsets[b"libc.so.6"], 16, 32)
+            vna1 = struct.pack("<IHHII", 0, 0, 2, offsets[glibc_ver], 0)
+            vn2 = struct.pack("<HHIII", 1, 1, offsets[b"libstdc++.so.6"], 16, 0)
+            vna2 = struct.pack("<IHHII", 0, 0, 3, offsets[glibcxx_ver], 0)
+            verneed = vn1 + vna1 + vn2 + vna2
+            ehdr_sz = 64
+            off_dynstr = ehdr_sz
+            off_dynsym = off_dynstr + len(dynstr)
+            off_versym = off_dynsym + len(dynsym)
+            off_verneed = off_versym + len(versym)
+            off_shdr = off_verneed + len(verneed)
+
+            def sh64(st: int, off: int, sz: int, link: int = 0, info: int = 0, entsz: int = 0) -> bytes:
+                return struct.pack("<IIQQQQIIQQ", 0, st, 0, 0, off, sz, link, info, 8, entsz)
+
+            shdrs = (
+                sh64(0, 0, 0)
+                + sh64(3, off_dynstr, len(dynstr))
+                + sh64(11, off_dynsym, len(dynsym), link=1, entsz=24)
+                + sh64(0x6FFFFFFF, off_versym, 4, link=2, entsz=2)
+                + sh64(0x6FFFFFFE, off_verneed, len(verneed), link=1, info=2)
+            )
+            e_ident = b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 9
+            ehdr = e_ident + struct.pack("<HHIQQQIHHHHHH", 3, 183, 1, 0, 0, off_shdr, 0, ehdr_sz, 0, 0, 64, 5, 0)
+            return ehdr + bytes(dynstr) + dynsym + versym + verneed + shdrs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "mygame"
+            (pdir / "libs").mkdir(parents=True)
+            (pdir / "licenses").mkdir(parents=True)
+            (pdir / "licenses" / "LICENSE.txt").write_text("MIT\n")
+            (pdir / "port.json").write_text(json.dumps({
+                "version": 3, "items": ["My Game.sh", "mygame"],
+                "attr": {"title": "My Game", "arch": ["aarch64"]},
+            }))
+            (pdir / "gamebin").write_bytes(_make_elf64_verneed(b"GLIBC_2.38", b"__isoc23_strtol", b"GLIBCXX_3.4.32"))
+            (root / "My Game.sh").write_bytes(b"\xef\xbb\xbf#!/bin/bash\nsource /opt/inttools/control.txt\nget_controls\nexport SDL_GAMECONTROLLERCONFIG=\"$sdl_controllerconfig\"\npm_finish\n")
+            (pdir / "ctrl.gptk").write_bytes(b"\xef\xbb\xbfa = z\n")
+            res = lint_port.lint_port_dir(str(root), max_glibc="2.31")
+            self.assertFalse(res["ok"])
+            self.assertIn("UTF-8 BOM before shebang", "\n".join(res["errors"]))
+            warns = "\n".join(res["warnings"])
+            self.assertIn("__isoc23_strtol", warns)
+            self.assertIn("GLIBCXX_3.4.32", warns)
+            self.assertIn("UTF-8 BOM detected", warns)
+
+            # Bundling libstdc++.so.6 clears the GLIBCXX warning
+            (pdir / "libs" / "libstdc++.so.6").write_bytes(b"stub")
+            res2 = lint_port.lint_port_dir(str(root), max_glibc="2.31")
+            self.assertNotIn("GLIBCXX_3.4.32", "\n".join(res2["warnings"]))
+
+            # 2) pm_decompile_target on a compiled native ELF + invalid target guard
+            if shutil.which("gcc"):
+                (root / "calc.c").write_text("int my_hot_calc(int a, int b) { return a * 3 + b; }\nint main(void) { return my_hot_calc(2, 5); }\n")
+                bin_p = pdir / "calc"
+                subprocess.run(["gcc", "-O1", str(root / "calc.c"), "-o", str(bin_p)], check=True)
+                nm = subprocess.run(["nm", str(bin_p)], capture_output=True, text=True)
+                addr_hex = None
+                for ln in nm.stdout.splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 3 and parts[2] == "my_hot_calc":
+                        addr_hex = "0x" + parts[0].lstrip("0")
+                        break
+                if addr_hex:
+                    dec = decompile_target(str(root), f"calc+{addr_hex} (my_hot_calc)", max_lines=60)
+                    self.assertTrue(dec["ok"], f"Decompile failed: {dec}")
+                    self.assertTrue(len(dec.get("code", "")) > 10)
+            bad_dec = decompile_target(str(root), "bad_target_format")
+            self.assertFalse(bad_dec["ok"])
+
+            # 3) pm-vpad --print-sdl-guid and --print-sdl-mapping (0-stick H700 & 2-stick R36S)
+            if shutil.which("gcc"):
+                vpad_bin = root / "pm-vpad"
+                subprocess.run(
+                    ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", str(REPO_ROOT / "guest" / "pm-vpad.c"), "-o", str(vpad_bin)],
+                    check=True,
+                )
+                out_h700 = subprocess.check_output(
+                    [str(vpad_bin), "--print-sdl-mapping"],
+                    env={"VPAD_PERSONA": "h700"}, text=True,
+                ).strip().splitlines()
+                self.assertEqual(len(out_h700), 2)
+                self.assertTrue(out_h700[0].startswith("19000000010000000100000000010000,deeplay-keys,"))
+                self.assertNotIn("leftx:", out_h700[0])
+                self.assertNotIn("rightx:", out_h700[0])
+                guid_r36s = subprocess.check_output(
+                    [str(vpad_bin), "--print-sdl-guid"],
+                    env={"VPAD_PERSONA": "r36s"}, text=True,
+                ).strip()
+                self.assertEqual(guid_r36s, "190000004b4800000011000000010000")
 
 
 if __name__ == "__main__":

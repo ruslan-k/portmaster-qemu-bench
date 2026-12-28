@@ -508,6 +508,14 @@ def parse_glstats(
     }
     if exfat_sample:
         out["exfat_sample"] = exfat_sample
+    fr_events = [e for e in (primary.get("flight_recorder") or []) if isinstance(e, dict)]
+    for entry in pool:
+        if entry is not primary:
+            for ev in entry.get("flight_recorder") or []:
+                if isinstance(ev, dict) and len(fr_events) < 32:
+                    fr_events.append(ev)
+    if fr_events:
+        out["flight_recorder"] = fr_events[-16:]
     if gl_version:
         out["gl_version"] = gl_version
     if surf_w > 0 and surf_h > 0:
@@ -659,6 +667,76 @@ def dhash_hamming(h1: str | None, h2: str | None) -> int:
         return (int(h1, 16) ^ int(h2, 16)).bit_count()
     except ValueError:
         return 64
+
+
+_PROC_MAPS_RE = re.compile(
+    r"^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s+(\S+)\s+([0-9a-fA-F]+)\s+\S+\s+\d+\s*(.*)$"
+)
+
+
+def parse_crash_report(crash_json_path: str) -> dict | None:
+    """Resolve raw PC/LR/backtrace hex addresses in pm-glstats .crash.json via paired .crash.maps."""
+    p = Path(crash_json_path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    maps_path = Path(str(p).replace(".crash.json", ".crash.maps"))
+    segments: list[tuple[int, int, int, str]] = []
+    base_by_path: dict[str, int] = {}
+    if maps_path.is_file():
+        for line in maps_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = _PROC_MAPS_RE.match(line)
+            if not m:
+                continue
+            start, end = int(m.group(1), 16), int(m.group(2), 16)
+            perms, pgoff, pathname = m.group(3), int(m.group(4), 16), m.group(5).strip()
+            if pathname and not pathname.startswith("["):
+                base_by_path.setdefault(pathname, start - pgoff)
+            if "x" in perms:
+                segments.append((start, end, pgoff, pathname or "[jit/anon]"))
+
+    def _resolve_hex(hex_str: str) -> str:
+        if not isinstance(hex_str, str) or not hex_str:
+            return "0x0"
+        try:
+            addr = int(hex_str, 16)
+        except ValueError:
+            return hex_str
+        if addr == 0:
+            return "0x0"
+        for start, end, pgoff, pathname in segments:
+            if start <= addr < end:
+                mod_base = base_by_path.get(pathname, start - pgoff)
+                rva = addr - mod_base
+                mod_name = os.path.basename(pathname) if "/" in pathname else pathname
+                return f"{mod_name}+0x{rva:x}"
+        return hex_str
+
+    sig_names = {4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
+    sig_num = int(data.get("signal") or 0)
+    data["signal_name"] = sig_names.get(sig_num, f"SIG{sig_num}")
+    data["pc_rva"] = _resolve_hex(str(data.get("pc") or "0x0"))
+    data["lr_rva"] = _resolve_hex(str(data.get("lr") or "0x0"))
+    data["backtrace_rva"] = [_resolve_hex(str(x)) for x in (data.get("backtrace_pcs") or [])]
+    return data
+
+
+def parse_crash_dir(crash_dir: str) -> dict | None:
+    d = Path(crash_dir)
+    if not d.is_dir():
+        return None
+    files = sorted(d.glob("*.crash.json"), key=lambda x: x.stat().st_mtime, reverse=True)
+    for f in files:
+        rep = parse_crash_report(str(f))
+        if rep:
+            return rep
+    return None
 
 
 def parse_qmp_jit_info(
@@ -1855,6 +1933,10 @@ if __name__ == "__main__":
         tmo = float(sys.argv[5]) if len(sys.argv) > 5 else 12.0
         mham = int(sys.argv[6]) if len(sys.argv) > 6 else 12
         print(json.dumps(wait_visual_anchor(sys.argv[2], sys.argv[3], sys.argv[4], tmo, mham)))
+    elif mode == "parse_crash":
+        print(json.dumps(parse_crash_report(sys.argv[2]) if len(sys.argv) > 2 else None))
+    elif mode == "parse_crash_dir":
+        print(json.dumps(parse_crash_dir(sys.argv[2]) if len(sys.argv) > 2 else None))
     elif mode == "vpad_run":
         print(json.dumps(vpad_run(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])))
     elif mode == "encode_frame":

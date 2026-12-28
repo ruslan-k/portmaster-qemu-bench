@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller v4.12 (runs inside distrobox pm-lab or Linux host)
+# Multi-profile interactive session controller v4.13 (runs inside distrobox pm-lab or Linux host)
 # Usage:
 #   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
 #   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
 #   session-ctl.sh replay <session_id> [trace_ref="latest"] [frame_mode=compact] [freeze_after=0] [telemetry=full] [sync_visual=0] [visual_timeout_sec=12] [visual_max_hamming=12]
 #   session-ctl.sh checkpoint <session_id> <save|load|list|delete> [name=""] [relaunch=1] [boot_wait=5] [frame_mode=compact]
 #   session-ctl.sh inspect <session_id> <kind>
+#   session-ctl.sh inspect-passes <session_id>
+#   session-ctl.sh debug-hang <session_id>
 #   session-ctl.sh patch <session_id> <tar_gz_path>
 #   session-ctl.sh exec <session_id> <command_b64>
 #   session-ctl.sh relaunch <session_id> [boot_wait=5] [frame_mode=compact]
@@ -558,12 +560,21 @@ if [[ "$GUEST_USER" == "root" ]]; then
     fi
   fi
   cd "$PORTS_DIR"
-  nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null &
+  rm -f /tmp/port-ld.log* /tmp/port-strace.log
+  if [[ "${PM_DIAG_TRACE:-}" == "ld" ]]; then
+    export LD_DEBUG=libs,bindings
+    export LD_DEBUG_OUTPUT=/tmp/port-ld.log
+    nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null &
+  elif [[ "${PM_DIAG_TRACE:-}" == "syscalls" ]] && command -v strace >/dev/null 2>&1; then
+    nohup strace -f -e trace=file,process,ioctl,mmap -o /tmp/port-strace.log "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null &
+  else
+    nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null &
+  fi
   echo $! > /tmp/port.pid
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; if [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]; then export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG=output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw; fi; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; if [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]; then export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG=output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw; fi; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats /tmp/port-ld.log* /tmp/port-strace.log && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}'; if [ \"\${PM_DIAG_TRACE:-}\" = \"ld\" ]; then export LD_DEBUG=libs,bindings LD_DEBUG_OUTPUT=/tmp/port-ld.log; nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & elif [ \"\${PM_DIAG_TRACE:-}\" = \"syscalls\" ] && command -v strace >/dev/null 2>&1; then nohup strace -f -e trace=file,process,ioctl,mmap -o /tmp/port-strace.log ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & else nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & fi; echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -1594,6 +1605,14 @@ case "$KIND" in
       echo "=== ${ext_log} ==="
       tail -n 80 "$ext_log"
     fi
+    if ls /tmp/port-ld.log* >/dev/null 2>&1; then
+      echo '=== /tmp/port-ld.log* (LD_DEBUG tail) ==='
+      tail -n 60 /tmp/port-ld.log* 2>/dev/null | head -n 100
+    fi
+    if [[ -s /tmp/port-strace.log ]]; then
+      echo '=== /tmp/port-strace.log (strace tail) ==='
+      tail -n 60 /tmp/port-strace.log 2>/dev/null
+    fi
     ;;
   *)    ps -eo pid,ppid,rss,pcpu,comm --sort=-rss | head -n 25 ;;
 esac
@@ -1607,6 +1626,101 @@ EOF
     fi
     jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg kind "$KIND" --arg out "$DIAG" --argjson jit "$JIT_INSP_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
       '{session_id: $sid, profile: $prof, inspect_kind: $kind, output: $out, frame_mime: $fmime, frame_b64: $frame} + (if $jit != null then {tcg_jit: $jit} else {} end)'
+    ;;
+
+  inspect-passes)
+    SID="$1"
+    verify_session "$SID"
+    WAS_PAUSED=0; is_vm_paused && { WAS_PAUSED=1; vm_resume; }
+    PORTS_Q=$(printf '%q' "$GUEST_PORTS_DIR")
+    PASS_RAW=$("${SSH_CMD[@]}" "PORTS_DIR=${PORTS_Q} bash -s" <<'EOF'
+rm -f /tmp/port-glstats/stats.*.passes.json /tmp/port-glstats/stats.*.passes.tmp
+pids=""
+for gf in /tmp/port-glstats/stats.*.json; do
+  [[ -s "$gf" ]] || continue
+  base=$(basename "$gf")
+  p="${base#stats.}"
+  p="${p%.json}"
+  [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && pids="$pids $p"
+done
+if [[ -z "$pids" ]]; then
+  for exe in /proc/[0-9]*/exe; do
+    t=$(readlink "$exe" 2>/dev/null || true)
+    if [[ "$t" == "${PORTS_DIR}/"* ]]; then
+      p="${exe#/proc/}"; p="${p%/exe}"
+      pids="$pids $p"
+    fi
+  done
+fi
+for p in $pids; do
+  kill -USR1 "$p" 2>/dev/null || true
+done
+for _ in $(seq 1 30); do
+  ls /tmp/port-glstats/stats.*.passes.json >/dev/null 2>&1 && break
+  sleep 0.05
+done
+for pf in /tmp/port-glstats/stats.*.passes.json; do
+  [[ -s "$pf" ]] && { cat "$pf"; break; }
+done
+EOF
+)
+    (( WAS_PAUSED == 1 )) && vm_pause
+    PASS_JSON=$(sanitize_json "$PASS_RAW" '{"error":"no_frame_presented_within_1.5s"}')
+    jq -n --arg sid "$SID" --arg prof "$PROFILE" --argjson p "$PASS_JSON" \
+      '{session_id: $sid, profile: $prof} + $p'
+    ;;
+
+  debug-hang)
+    SID="$1"
+    verify_session "$SID"
+    WAS_PAUSED=0; is_vm_paused && { WAS_PAUSED=1; vm_resume; }
+    PORTS_Q=$(printf '%q' "$GUEST_PORTS_DIR")
+    HANG_TXT=$("${SSH_CMD[@]}" "PORTS_DIR=${PORTS_Q} bash -s" <<'EOF'
+declare -A seen=()
+root_pid=$(cat /tmp/port.pid 2>/dev/null || echo 0)
+if [[ "$root_pid" =~ ^[0-9]+$ && "$root_pid" -gt 0 ]] && kill -0 "$root_pid" 2>/dev/null; then
+  seen[$root_pid]=1
+fi
+for exe in /proc/[0-9]*/exe; do
+  t=$(readlink "$exe" 2>/dev/null || true)
+  if [[ "$t" == "${PORTS_DIR}/"* ]]; then
+    p="${exe#/proc/}"; p="${p%/exe}"
+    seen[$p]=1
+  fi
+done
+for gf in /tmp/port-glstats/stats.*.json; do
+  [[ -s "$gf" ]] || continue
+  base=$(basename "$gf"); p="${base#stats.}"; p="${p%.json}"
+  [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && seen[$p]=1
+done
+if (( ${#seen[@]} == 0 )); then
+  echo "(no active port processes found)"
+else
+  for pid in "${!seen[@]}"; do
+    echo "=== PID $pid ($(cat "/proc/$pid/comm" 2>/dev/null || echo unknown)) ==="
+    for t in /proc/"$pid"/task/*; do
+      [[ -d "$t" ]] || continue
+      tid=$(basename "$t")
+      st=$(awk '/^State:/ {print $2, $3}' "$t/status" 2>/dev/null || echo "?")
+      wc=$(cat "$t/wchan" 2>/dev/null || echo "?")
+      printf "  TID %s (%s): state=%s wchan=%s\n" "$tid" "$(cat "$t/comm" 2>/dev/null || echo '?')" "$st" "$wc"
+    done
+    if command -v gdb >/dev/null 2>&1; then
+      gdb -nx -batch -ex "thread apply all bt 12" -p "$pid" 2>/dev/null | head -n 120 || true
+    fi
+  done
+fi
+EOF
+)
+    rm -rf "$WORKDIR/crashes" && mkdir -p "$WORKDIR/crashes"
+    "${SSH_CMD[@]}" 'cd /tmp/port-glstats 2>/dev/null && files=$(ls *.crash.json *.crash.maps 2>/dev/null || true) && [ -n "$files" ] && tar -cf - $files' 2>/dev/null | tar -C "$WORKDIR/crashes" -xf - 2>/dev/null || true
+    CRASH_JSON=$("$BENCH_DIR/analyze-media.py" parse_crash_dir "$WORKDIR/crashes" 2>/dev/null || echo 'null')
+    CRASH_JSON=$(sanitize_json "$CRASH_JSON" "null")
+    (( WAS_PAUSED == 1 )) && vm_pause
+    GDB_SOCK=""
+    [[ -S "$WORKDIR/gdb.sock" ]] && GDB_SOCK="$WORKDIR/gdb.sock"
+    jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg out "$HANG_TXT" --arg gs "$GDB_SOCK" --argjson cr "$CRASH_JSON" \
+      '{session_id: $sid, profile: $prof, threads: $out, gdb_sock: (if $gs == "" then null else $gs end)} + (if $cr != null then {crash_report: $cr} else {} end)'
     ;;
 
   close)
@@ -1639,6 +1753,10 @@ EOF
     fi
 
     GLS_FINAL_B64=$("${SSH_CMD[@]}" 'cat /tmp/port-glstats/stats.*.json 2>/dev/null || true' 2>/dev/null | base64 -w0 || true)
+    rm -rf "$WORKDIR/crashes" && mkdir -p "$WORKDIR/crashes"
+    "${SSH_CMD[@]}" 'cd /tmp/port-glstats 2>/dev/null && files=$(ls *.crash.json *.crash.maps 2>/dev/null || true) && [ -n "$files" ] && tar -cf - $files' 2>/dev/null | tar -C "$WORKDIR/crashes" -xf - 2>/dev/null || true
+    CRASH_FINAL=$("$BENCH_DIR/analyze-media.py" parse_crash_dir "$WORKDIR/crashes" 2>/dev/null || echo 'null')
+    CRASH_FINAL=$(sanitize_json "$CRASH_FINAL" "null")
     TEARDOWN_JSON=$(audit_teardown_json 2>/dev/null || echo '{}')
     echo "$TEARDOWN_JSON" | jq empty 2>/dev/null || TEARDOWN_JSON='{}'
     qmp_shot "$WORKDIR" "$WORKDIR/final.png" 2>/dev/null || true
@@ -1736,6 +1854,7 @@ EOF
       --argjson hints "$HINTS_FINAL" \
       --argjson teardown "$TEARDOWN_JSON" \
       --argjson peers "$CONT_FINAL" \
+      --argjson crash "$CRASH_FINAL" \
       '{
         session_id: $sid,
         profile: $prof,
@@ -1751,7 +1870,7 @@ EOF
         audio_summary: $audio,
         shader_validation: $shaders,
         shader_errors: ($shaders.shader_errors // 0)
-      } + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end)')
+      } + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end) + (if $crash != null then {crash_report: $crash} else {} end)')
     printf '%s\n' "$COMPACT_JSON" > "$CUR_REPORT_PATH"
 
     DIFF_JSON="null"

@@ -2,6 +2,7 @@
 // Static ARM64 build: aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -Werror -o pm-vpad.aarch64 guest/pm-vpad.c
 //
 // Configurable via environment variables:
+//   VPAD_PERSONA (optional preset: "r36s", "retrogame", "h700", "tsps", "xbox360"; overridden by explicit VPAD_* vars)
 //   VPAD_NAME    (default: "Microsoft X-Box 360 pad" for xbox, "GO-Super Gamepad" for nintendo)
 //   VPAD_VENDOR  (default: "0x045e" for xbox, "0x484b" for nintendo)
 //   VPAD_PRODUCT (default: "0x028e" for xbox, "0x1100" for nintendo)
@@ -9,6 +10,10 @@
 //   VPAD_BUS     ("usb" or "host")
 //   VPAD_LAYOUT  ("nintendo" [default] or "xbox" [1:1 Linux xpad 11-btn + analog triggers + hat])
 //   VPAD_STICKS  ("2" [default], "1" [left stick only], or "0" [d-pad only handhelds like RG35XX/Brick])
+//
+// CLI flags (unprivileged, exit immediately without touching /dev/uinput):
+//   --print-sdl-guid     Print 32-hex-char SDL2 joystick GUID for the resolved identity
+//   --print-sdl-mapping  Print SDL_GAMECONTROLLERCONFIG lines (wildcard 0000 + SDL 2.26+ CRC16)
 //   VPAD_WIDTH   (default: "640")
 //   VPAD_HEIGHT  (default: "480")
 //   VPAD_PORT    (default: "org.portmaster.vpad")
@@ -32,6 +37,7 @@
 #include <linux/input-event-codes.h>
 #include <linux/uinput.h>
 #include <poll.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,53 +171,231 @@ static int emit_pad_action(int gfd, const char *name, int pressed) {
     return 0;
 }
 
-static int create_gamepad(void) {
+typedef struct {
+    char           name[UINPUT_MAX_NAME_SIZE];
+    unsigned short bustype;
+    unsigned short vendor;
+    unsigned short product;
+    unsigned short version;
+    int            xbox_layout;
+    int            sticks;
+} VpadIdentity;
+
+static void resolve_vpad_identity(VpadIdentity *id) {
+    memset(id, 0, sizeof(*id));
+    int xbox = 0;
+    const char *persona = getenv("VPAD_PERSONA");
+    const char *def_name = NULL;
+    unsigned short def_bus = BUS_HOST, def_vid = 0x484b, def_pid = 0x1100, def_ver = 0x0100;
+    int def_sticks = 2;
+
+    if (persona && *persona) {
+        if (!strcmp(persona, "h700")) {
+            def_name = "deeplay-keys"; def_bus = BUS_HOST; def_vid = 0x0001; def_pid = 0x0001; def_ver = 0x0100; def_sticks = 0; xbox = 0;
+        } else if (!strcmp(persona, "retrogame")) {
+            def_name = "retrogame_joypad"; def_bus = BUS_HOST; def_vid = 0x484b; def_pid = 0x9365; def_ver = 0x0100; def_sticks = 2; xbox = 0;
+        } else if (!strcmp(persona, "r36s")) {
+            def_name = "GO-Super Gamepad"; def_bus = BUS_HOST; def_vid = 0x484b; def_pid = 0x1100; def_ver = 0x0100; def_sticks = 2; xbox = 0;
+        } else if (!strcmp(persona, "tsps")) {
+            def_name = "TRIMUI Player1"; def_bus = BUS_USB; def_vid = 0x045e; def_pid = 0x028e; def_ver = 0x0114; def_sticks = 2; xbox = 1;
+        } else if (!strcmp(persona, "xbox360")) {
+            def_name = "Microsoft X-Box 360 pad"; def_bus = BUS_USB; def_vid = 0x045e; def_pid = 0x028e; def_ver = 0x0114; def_sticks = 2; xbox = 1;
+        }
+    }
+
+    const char *layout = getenv("VPAD_LAYOUT");
+    if (layout && !strcmp(layout, "xbox")) xbox = 1;
+    else if (layout && !strcmp(layout, "nintendo")) xbox = 0;
+
+    if (!def_name) {
+        def_name = xbox ? "Microsoft X-Box 360 pad" : "GO-Super Gamepad";
+        def_bus  = xbox ? BUS_USB : BUS_HOST;
+        def_vid  = xbox ? 0x045e : 0x484b;
+        def_pid  = xbox ? 0x028e : 0x1100;
+        def_ver  = xbox ? 0x0114 : 0x0100;
+    }
+
+    const char *name = getenv("VPAD_NAME");
+    if (!name || !*name) name = def_name;
+    snprintf(id->name, UINPUT_MAX_NAME_SIZE, "%s", name);
+    for (size_t i = 0; id->name[i]; i++) {
+        if (id->name[i] == ',') id->name[i] = ' ';
+    }
+
+    const char *bus_env = getenv("VPAD_BUS");
+    id->bustype = def_bus;
+    if (bus_env && !strcmp(bus_env, "usb")) id->bustype = BUS_USB;
+    else if (bus_env && !strcmp(bus_env, "host")) id->bustype = BUS_HOST;
+    else if (bus_env && *bus_env) id->bustype = (unsigned short)strtoul(bus_env, NULL, 0);
+
+    id->vendor  = parse_hex_env("VPAD_VENDOR", def_vid);
+    id->product = parse_hex_env("VPAD_PRODUCT", def_pid);
+    id->version = parse_hex_env("VPAD_VERSION", def_ver);
+    id->xbox_layout = xbox;
+    id->sticks = def_sticks;
+
+    const char *st_env = getenv("VPAD_STICKS");
+    if (st_env && *st_env) {
+        int sv = atoi(st_env);
+        if (sv >= 0 && sv <= 2) id->sticks = sv;
+    }
+}
+
+static uint16_t sdl_crc16(const char *s) {
+    uint16_t crc = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        crc ^= (uint16_t)(*p);
+        for (int b = 0; b < 8; ++b) {
+            if (crc & 1U) crc = (uint16_t)((crc >> 1) ^ 0xA001U);
+            else crc >>= 1;
+        }
+    }
+    return crc;
+}
+
+static void format_sdl_guid(const VpadIdentity *id, int include_crc, char out_hex[33]) {
+    uint8_t g[16];
+    memset(g, 0, sizeof(g));
+    uint16_t crc = include_crc ? sdl_crc16(id->name) : 0U;
+    g[0] = (uint8_t)(id->bustype & 0xFFU);
+    g[1] = (uint8_t)((id->bustype >> 8) & 0xFFU);
+    g[2] = (uint8_t)(crc & 0xFFU);
+    g[3] = (uint8_t)((crc >> 8) & 0xFFU);
+    g[4] = (uint8_t)(id->vendor & 0xFFU);
+    g[5] = (uint8_t)((id->vendor >> 8) & 0xFFU);
+    g[8] = (uint8_t)(id->product & 0xFFU);
+    g[9] = (uint8_t)((id->product >> 8) & 0xFFU);
+    g[12] = (uint8_t)(id->version & 0xFFU);
+    g[13] = (uint8_t)((id->version >> 8) & 0xFFU);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 16U; ++i) {
+        out_hex[i * 2U]      = hex[(g[i] >> 4) & 0x0FU];
+        out_hex[i * 2U + 1U] = hex[g[i] & 0x0FU];
+    }
+    out_hex[32] = '\0';
+}
+
+static void format_sdl_mapping(const VpadIdentity *id, int include_crc, char *out, size_t out_cap) {
+    uint8_t key_bits[(KEY_MAX + 8) / 8];
+    uint8_t abs_bits[(ABS_MAX + 8) / 8];
+    memset(key_bits, 0, sizeof(key_bits));
+    memset(abs_bits, 0, sizeof(abs_bits));
+    if (id->xbox_layout) {
+        for (size_t i = 0; i < sizeof(XBOX_BTNS) / sizeof(XBOX_BTNS[0]); i++) {
+            int c = XBOX_BTNS[i];
+            if ((c == BTN_THUMBL && id->sticks < 1) || (c == BTN_THUMBR && id->sticks < 2)) continue;
+            key_bits[c >> 3] |= (uint8_t)(1U << (c & 7));
+        }
+    } else {
+        for (size_t i = 0; i < sizeof(NINTENDO_BTNS) / sizeof(NINTENDO_BTNS[0]); i++) {
+            int c = NINTENDO_BTNS[i];
+            if ((c == BTN_THUMBL && id->sticks < 1) || (c == BTN_THUMBR && id->sticks < 2)) continue;
+            key_bits[c >> 3] |= (uint8_t)(1U << (c & 7));
+        }
+    }
+    if (id->sticks >= 1) { abs_bits[ABS_X >> 3] |= (uint8_t)(1U << (ABS_X & 7)); abs_bits[ABS_Y >> 3] |= (uint8_t)(1U << (ABS_Y & 7)); }
+    if (id->xbox_layout) { abs_bits[ABS_Z >> 3] |= (uint8_t)(1U << (ABS_Z & 7)); abs_bits[ABS_RZ >> 3] |= (uint8_t)(1U << (ABS_RZ & 7)); }
+    if (id->sticks >= 2) { abs_bits[ABS_RX >> 3] |= (uint8_t)(1U << (ABS_RX & 7)); abs_bits[ABS_RY >> 3] |= (uint8_t)(1U << (ABS_RY & 7)); }
+    abs_bits[ABS_HAT0X >> 3] |= (uint8_t)(1U << (ABS_HAT0X & 7));
+    abs_bits[ABS_HAT0Y >> 3] |= (uint8_t)(1U << (ABS_HAT0Y & 7));
+
+    int btn_idx[KEY_MAX + 1], abs_idx[ABS_MAX + 1];
+    for (int i = 0; i <= KEY_MAX; i++) btn_idx[i] = -1;
+    for (int i = 0; i <= ABS_MAX; i++) abs_idx[i] = -1;
+    int nb = 0;
+    for (int c = BTN_JOYSTICK; c <= KEY_MAX; c++) {
+        if (key_bits[c >> 3] & (1U << (c & 7))) btn_idx[c] = nb++;
+    }
+    for (int c = 0; c < BTN_JOYSTICK; c++) {
+        if (key_bits[c >> 3] & (1U << (c & 7))) btn_idx[c] = nb++;
+    }
+    int na = 0;
+    for (int c = 0; c < ABS_HAT0X; c++) {
+        if (abs_bits[c >> 3] & (1U << (c & 7))) abs_idx[c] = na++;
+    }
+
+    char guid[33];
+    format_sdl_guid(id, include_crc, guid);
+    size_t pos = 0;
+#define VP_APP(...) do { \
+    if (pos < out_cap) { int _w = snprintf(out + pos, out_cap - pos, __VA_ARGS__); if (_w > 0) pos += (size_t)_w; } \
+} while (0)
+    VP_APP("%s,%.60s,", guid, id->name);
+    if (id->xbox_layout) {
+        if (btn_idx[BTN_SOUTH] >= 0) VP_APP("a:b%d,", btn_idx[BTN_SOUTH]);
+        if (btn_idx[BTN_EAST]  >= 0) VP_APP("b:b%d,", btn_idx[BTN_EAST]);
+        if (btn_idx[BTN_WEST]  >= 0) VP_APP("x:b%d,", btn_idx[BTN_WEST]);
+        if (btn_idx[BTN_NORTH] >= 0) VP_APP("y:b%d,", btn_idx[BTN_NORTH]);
+    } else {
+        if (btn_idx[BTN_EAST]  >= 0) VP_APP("a:b%d,", btn_idx[BTN_EAST]);
+        if (btn_idx[BTN_SOUTH] >= 0) VP_APP("b:b%d,", btn_idx[BTN_SOUTH]);
+        if (btn_idx[BTN_NORTH] >= 0) VP_APP("x:b%d,", btn_idx[BTN_NORTH]);
+        if (btn_idx[BTN_WEST]  >= 0) VP_APP("y:b%d,", btn_idx[BTN_WEST]);
+    }
+    if (btn_idx[BTN_SELECT] >= 0) VP_APP("back:b%d,", btn_idx[BTN_SELECT]);
+    if (btn_idx[BTN_START]  >= 0) VP_APP("start:b%d,", btn_idx[BTN_START]);
+    if (btn_idx[BTN_MODE]   >= 0) VP_APP("guide:b%d,", btn_idx[BTN_MODE]);
+    if (btn_idx[BTN_TL]     >= 0) VP_APP("leftshoulder:b%d,", btn_idx[BTN_TL]);
+    if (btn_idx[BTN_TR]     >= 0) VP_APP("rightshoulder:b%d,", btn_idx[BTN_TR]);
+    if (btn_idx[BTN_THUMBL] >= 0) VP_APP("leftstick:b%d,", btn_idx[BTN_THUMBL]);
+    if (btn_idx[BTN_THUMBR] >= 0) VP_APP("rightstick:b%d,", btn_idx[BTN_THUMBR]);
+    if (abs_idx[ABS_Z]  >= 0) VP_APP("lefttrigger:a%d,", abs_idx[ABS_Z]);
+    else if (btn_idx[BTN_TL2] >= 0) VP_APP("lefttrigger:b%d,", btn_idx[BTN_TL2]);
+    if (abs_idx[ABS_RZ] >= 0) VP_APP("righttrigger:a%d,", abs_idx[ABS_RZ]);
+    else if (btn_idx[BTN_TR2] >= 0) VP_APP("righttrigger:b%d,", btn_idx[BTN_TR2]);
+    if (btn_idx[BTN_DPAD_UP] >= 0) {
+        VP_APP("dpup:b%d,dpdown:b%d,dpleft:b%d,dpright:b%d,",
+               btn_idx[BTN_DPAD_UP], btn_idx[BTN_DPAD_DOWN], btn_idx[BTN_DPAD_LEFT], btn_idx[BTN_DPAD_RIGHT]);
+    } else {
+        VP_APP("dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,");
+    }
+    if (abs_idx[ABS_X]  >= 0) VP_APP("leftx:a%d,", abs_idx[ABS_X]);
+    if (abs_idx[ABS_Y]  >= 0) VP_APP("lefty:a%d,", abs_idx[ABS_Y]);
+    if (abs_idx[ABS_RX] >= 0) VP_APP("rightx:a%d,", abs_idx[ABS_RX]);
+    if (abs_idx[ABS_RY] >= 0) VP_APP("righty:a%d,", abs_idx[ABS_RY]);
+    VP_APP("platform:Linux,");
+#undef VP_APP
+}
+
+static int create_gamepad(const VpadIdentity *id) {
     int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd < 0) return -1;
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
-    if (g_xbox_layout) {
-        for (size_t i = 0; i < sizeof(XBOX_BTNS) / sizeof(XBOX_BTNS[0]); i++)
-            ioctl(fd, UI_SET_KEYBIT, XBOX_BTNS[i]);
+    if (id->xbox_layout) {
+        for (size_t i = 0; i < sizeof(XBOX_BTNS) / sizeof(XBOX_BTNS[0]); i++) {
+            int c = XBOX_BTNS[i];
+            if ((c == BTN_THUMBL && id->sticks < 1) || (c == BTN_THUMBR && id->sticks < 2)) continue;
+            ioctl(fd, UI_SET_KEYBIT, c);
+        }
     } else {
-        for (size_t i = 0; i < sizeof(NINTENDO_BTNS) / sizeof(NINTENDO_BTNS[0]); i++)
-            ioctl(fd, UI_SET_KEYBIT, NINTENDO_BTNS[i]);
+        for (size_t i = 0; i < sizeof(NINTENDO_BTNS) / sizeof(NINTENDO_BTNS[0]); i++) {
+            int c = NINTENDO_BTNS[i];
+            if ((c == BTN_THUMBL && id->sticks < 1) || (c == BTN_THUMBR && id->sticks < 2)) continue;
+            ioctl(fd, UI_SET_KEYBIT, c);
+        }
     }
 
     ioctl(fd, UI_SET_EVBIT, EV_ABS);
-    int sticks = 2;
-    const char *st_env = getenv("VPAD_STICKS");
-    if (st_env && *st_env) {
-        int sv = atoi(st_env);
-        if (sv >= 0 && sv <= 2) sticks = sv;
-    }
-    if (sticks >= 1) {
+    if (id->sticks >= 1) {
         setup_abs(fd, ABS_X, -32768, 32767);
         setup_abs(fd, ABS_Y, -32768, 32767);
     }
-    if (g_xbox_layout) setup_abs(fd, ABS_Z, 0, 255);
-    if (sticks >= 2) {
+    if (id->xbox_layout) setup_abs(fd, ABS_Z, 0, 255);
+    if (id->sticks >= 2) {
         setup_abs(fd, ABS_RX, -32768, 32767);
         setup_abs(fd, ABS_RY, -32768, 32767);
     }
-    if (g_xbox_layout) setup_abs(fd, ABS_RZ, 0, 255);
+    if (id->xbox_layout) setup_abs(fd, ABS_RZ, 0, 255);
     setup_abs(fd, ABS_HAT0X, -1, 1);
     setup_abs(fd, ABS_HAT0Y, -1, 1);
 
-    const char *name = getenv("VPAD_NAME");
-    if (!name || !*name) name = g_xbox_layout ? "Microsoft X-Box 360 pad" : "GO-Super Gamepad";
-
-    const char *bus_env = getenv("VPAD_BUS");
-    unsigned short bustype = g_xbox_layout ? BUS_USB : BUS_HOST;
-    if (bus_env && !strcmp(bus_env, "usb")) bustype = BUS_USB;
-    else if (bus_env && !strcmp(bus_env, "host")) bustype = BUS_HOST;
-
     struct uinput_setup usetup = {0};
-    snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "%s", name);
-    usetup.id.bustype = bustype;
-    usetup.id.vendor  = parse_hex_env("VPAD_VENDOR", g_xbox_layout ? 0x045e : 0x484b);
-    usetup.id.product = parse_hex_env("VPAD_PRODUCT", g_xbox_layout ? 0x028e : 0x1100);
-    usetup.id.version = parse_hex_env("VPAD_VERSION", g_xbox_layout ? 0x0114 : 0x0100);
+    snprintf(usetup.name, UINPUT_MAX_NAME_SIZE, "%s", id->name);
+    usetup.id.bustype = id->bustype;
+    usetup.id.vendor  = id->vendor;
+    usetup.id.product = id->product;
+    usetup.id.version = id->version;
     ioctl(fd, UI_DEV_SETUP, &usetup);
     ioctl(fd, UI_DEV_CREATE);
     return fd;
@@ -468,17 +652,35 @@ static int drain_fd(int fd, LineBuf *lb, int gfd, int mfd, int kfd, int reply_fd
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    VpadIdentity vid;
+    resolve_vpad_identity(&vid);
+    g_xbox_layout = vid.xbox_layout;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--print-sdl-guid")) {
+            char guid[33];
+            format_sdl_guid(&vid, 0, guid);
+            puts(guid);
+            return 0;
+        }
+        if (!strcmp(argv[i], "--print-sdl-mapping")) {
+            char m0[512], m1[512];
+            format_sdl_mapping(&vid, 0, m0, sizeof(m0));
+            format_sdl_mapping(&vid, 1, m1, sizeof(m1));
+            printf("%s\n%s\n", m0, m1);
+            return 0;
+        }
+    }
+
     g_width = parse_int_env("VPAD_WIDTH", 640);
     g_height = parse_int_env("VPAD_HEIGHT", 480);
-    const char *layout = getenv("VPAD_LAYOUT");
-    if (layout && !strcmp(layout, "xbox")) g_xbox_layout = 1;
     const char *port_name = getenv("VPAD_PORT");
     if (!port_name || !*port_name) port_name = "org.portmaster.vpad";
     const char *fifo_path = getenv("VPAD_FIFO");
     if (!fifo_path || !*fifo_path) fifo_path = "/run/pm-vpad.fifo";
 
-    int gfd = create_gamepad();
+    int gfd = create_gamepad(&vid);
     if (gfd < 0) return 1;
     int mfd = create_mouse();
     int kfd = create_keyboard();

@@ -15,16 +15,16 @@ description: >-
   port (native, SDL2, Unity, Godot, GameMaker, Mono, or Box64).
 ---
 
-# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.12)
+# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.13)
 
 ## 1. Static Pre-Flight First (`pm_lint_port`)
 Always run `pm_lint_port(source_path=..., profile="<target_profile>")` before booting a VM. Fix all static errors and warnings first:
-- CRLF endings, symlinks, `.gitkeep` files, **exFAT/FAT32 illegal filename chars** (`:*?"<>|\` or trailing `.`/` `), exFAT↔ext4 case collisions, `shellcheck -S error`.
+- CRLF endings, **UTF-8 BOM** (`\xef\xbb\xbf` before `#!` or in `.gptk`/`.json`), symlinks, `.gitkeep` files, **exFAT/FAT32 illegal filename chars** (`:*?"<>|\` or trailing `.`/` `), exFAT↔ext4 case collisions, `shellcheck -S error`.
 - Mandatory `control.txt` / `get_controls` / `pm_finish`, **`SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"`** export check, `port.json` `attr.runtime` and `attr.arch` ELF `e_machine` alignment.
 - **`gptokeyb` / `gptokeyb2` static audit**: catches missing background `&`, broken or case-mismatched `-c <file.gptk>` paths on ext4, `.sh` wrapper targets, and process names exceeding Linux's 15-byte `/proc/<pid>/comm` limit (`TASK_COMM_LEN - 1`).
 - **Dual-SD & `DT_NEEDED` audit**: flags hardcoded `/roms/ports` / `/storage/roms/ports` paths (use `$GAMEDIR` / `$directory`) and unresolved `DT_NEEDED` shared libraries missing from port `libs/` that may not exist on minimal CFWs (muOS/CrossMix).
 - **Forbidden system GPU/display driver libs & bundled `libSDL2`**: blocks `libEGL`/`libGLESv2`/`libgbm`/`libdrm`/`libwayland-client`/`libmali` in `libs/` (breaks real handheld `libmali`/Wayland), and warns (`BUNDLED_SDL2_ROTATION_RISK`) if `libSDL2-2.0.so*` is bundled (overrides CFW portrait MIPI-DSI rotation & gamepad mappings).
-- Hardcoded build-host `RPATH`/`RUNPATH` (`/home/...`, `/tmp/...`), `MAX_GLIBC_VER` ceiling, and `$HOME/.config` save leaks missing `bind_directories`.
+- Hardcoded build-host `RPATH`/`RUNPATH` (`/home/...`, `/tmp/...`), **per-symbol `GLIBC_*`/`GLIBCXX_*` ABI ceiling** (zero-dependency `.gnu.version_r` + `.dynsym` parser naming exact offending symbols like `__isoc23_strtol`), and `$HOME/.config` save leaks missing `bind_directories`.
 
 ## 2. Smart Session Start & Default Mali-Strict Mode (GLES + Vulkan Venus)
 - Small ports (< 300 MB): pass `source_path` directly (guest `drop_caches` runs automatically after tar unpack).
@@ -40,9 +40,12 @@ Always run `pm_lint_port(source_path=..., profile="<target_profile>")` before bo
 - For final multi-device sign-off in a single call, use **`pm_bench_matrix(launch_script=..., profiles=["r36s-archr", "tsps-spruce", "rgvitapro-rocknix"], trace="...", sync_visual=True, verify_relaunch=True)`**.
 - Per-profile button layout: `r36s-archr` (Nintendo: `B`=Confirm, `A`=Cancel) vs `rgvitapro-rocknix` / `tsps-spruce` (Xbox: `A`=Confirm, `B`=Cancel).
 
-## 4. Targeted Diagnostics & v4.12 Risk Telemetry (GLES + Vulkan Venus)
-Inspect `gl_stats`, `io_streaming`, `estimated_hw_fps`, `tcg_jit_summary`, and `remediation_hints` on `step(telemetry="full")`, `inspect`, and `close`:
-- `video`: `resolution_ok`, `viewport_warning`, motion, headless `fps_hud` (Mesa `GALLIUM_HUD` → `VK_LAYER_MESA_overlay` CSV → `pm-glstats.so` Vulkan `vkQueuePresentKHR` fallback), and `gl_stats` (GLES + Vulkan VRAM/draws + FBO 0 `glViewport` vs EGL surface geometry).
+## 4. Targeted Diagnostics, Deep Tracing & Reverse-Engineering Loop (`v4.13`)
+Inspect `gl_stats` (including `flight_recorder` cold-path `caller` RVAs), `io_streaming`, `zram_thrashing`, `estimated_hw_fps`, `tcg_jit_summary`, `crash_report`, and `remediation_hints` on `step(telemetry="full")`, `inspect`, and `close`:
+- `video`: `resolution_ok`, `viewport_warning`, motion, headless `fps_hud` (Mesa `GALLIUM_HUD` → `VK_LAYER_MESA_overlay` CSV → `pm-glstats.so` Vulkan `vkQueuePresentKHR` fallback), and `gl_stats` (GLES + Vulkan VRAM/draws + FBO 0 `glViewport` vs EGL surface geometry + `flight_recorder` caller RVAs for `PIPE_STALL`/`DESKTOP_TEX`/`DLOPEN_NULL`/`EXFAT_COMPAT`).
+- `pm_inspect_frame_passes`: one-shot `SIGUSR1` capture of every GLES FBO / `VkRenderPass` in a single presented frame (`size`, `draws`, `clears`, `stalls`, `program`, `caller=module+0xRVA`) to pinpoint exact post-FX/Bloom passes causing high `fbo_switches_avg`.
+- `pm_debug_hang` & `diag_trace`: on frozen/deadlocked ports, call `pm_debug_hang(session_id)` for per-thread `wchan`, guest `gdb` backtraces, host QEMU `gdb.sock`, and resolved post-mortem `crash_report` (`pc_rva`, `lr_rva`, `backtrace_rva`, `flight_tail`). For silent early exits before frame 1, relaunch with `pm_session_start(..., diag_trace="ld"|"syscalls")`.
+- `pm_decompile_target(port_dir, target)`: feed any `module+0xRVA` from `flight_recorder` / `passes.json` / `crash_report` (or `Assembly-CSharp.dll::Type.Method`) directly to local headless `r2`+`r2ghidra` (`pdg`), `ilspycmd`, `Il2CppDumper`, or `objdump` to inspect the culprit function in 0.5–2 s and iterate via `pm_session_patch` + `pm_session_replay`.
 - `audio`: ALSA `RUNNING`, `has_audible_signal`, and `dropout_events == 0` (`audio_underrun_warning: false`).
 - `saves`: exFAT writes via `bind_directories`/`bind_files` with zero `$HOME` leaks.
 - `psi`: memory/CPU pressure + `tcg_jit` (`code_gen_pct`, `tb_flush_count_delta`, `tb_invalidate_per_sec_gameplay`).

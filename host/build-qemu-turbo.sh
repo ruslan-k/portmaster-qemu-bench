@@ -205,6 +205,7 @@ configure_and_build() {
     ../configure \
       --target-list=aarch64-softmmu \
       --disable-modules \
+      --enable-plugins \
       --enable-lto \
       --enable-opengl \
       --enable-virglrenderer \
@@ -224,7 +225,7 @@ configure_and_build() {
       --disable-werror \
       --enable-trace-backends=nop \
       --disable-gtk --disable-sdl --disable-spice --disable-curses --disable-brlapi --disable-xen --disable-vhost-user
-    ninja -j"$(nproc)" qemu-system-aarch64
+    ninja -j"$(nproc)" qemu-system-aarch64 contrib/plugins/libhotblocks.so contrib/plugins/libcache.so || ninja -j"$(nproc)" qemu-system-aarch64
   )
 }
 
@@ -387,6 +388,17 @@ fi
 cp -f "$BUILT_BIN" "${OUT_BIN}.new"
 chmod +x "${OUT_BIN}.new"
 mv -f "${OUT_BIN}.new" "$OUT_BIN"
+PLUGIN_SRC_DIR="$(dirname "$BUILT_BIN")/contrib/plugins"
+if [[ -d "$PLUGIN_SRC_DIR" ]]; then
+  mkdir -p "$BENCH_DIR/lib/qemu-plugins"
+  for _plg in libhotblocks.so libcache.so; do
+    if [[ -f "$PLUGIN_SRC_DIR/$_plg" ]]; then
+      cp -f "$PLUGIN_SRC_DIR/$_plg" "$BENCH_DIR/lib/qemu-plugins/${_plg}.new"
+      chmod 755 "$BENCH_DIR/lib/qemu-plugins/${_plg}.new"
+      mv -f "$BENCH_DIR/lib/qemu-plugins/${_plg}.new" "$BENCH_DIR/lib/qemu-plugins/${_plg}"
+    fi
+  done
+fi
 echo "[build-qemu-turbo] Installed: $OUT_BIN ($(du -h "$OUT_BIN" | awk '{print $1}'), PGO=${ENABLE_PGO})"
 "$OUT_BIN" --version
 
