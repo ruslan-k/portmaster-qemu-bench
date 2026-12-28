@@ -571,6 +571,15 @@ def parse_qmp_jit_info(
             f"TCG_TB_PRESSURE: translation buffer {used_mb}/{max_mb} MB ({pct}% full, {tb_flush_d} flushes) — "
             f"increase QEMU_TB_SIZE_MB in profile.env to avoid mid-gameplay TB flush freezes"
         )
+    inv_rate = float(out.get("tb_invalidate_per_sec_gameplay") or 0.0)
+    smc_bias = bool(inv_rate >= 40.0)
+    out["tcg_smc_jit_bias"] = smc_bias
+    if smc_bias:
+        out["smc_bias_warning"] = (
+            f"TCG_SMC_JIT_BIAS: {inv_rate:.1f} TB invalidations/s during gameplay (>= 40/s) — "
+            f"QEMU SoftMMU 4KB PAGE_WRITE_INV penalty causes VM FPS to underestimate real ARM64 silicon "
+            f"(pre-AOT standalone Mono via host/aot-mono-port.sh or verify FPS via hardware-ssh)"
+        )
     return out
 
 
@@ -685,6 +694,15 @@ def build_remediation_hints(
         hints.append({
             "code": "TCG_TB_PRESSURE",
             "action": "Increase QEMU_TB_SIZE_MB (e.g. 1024 or 2048) in profile.env (host-only RAM, zero impact on guest RAM budget).",
+        })
+    if jit.get("tcg_smc_jit_bias"):
+        hints.append({
+            "code": "TCG_SMC_JIT_BIAS",
+            "action": (
+                f"Heavy gameplay self-modifying code / JIT patching ({jit.get('tb_invalidate_per_sec_gameplay')} TB inv/s): "
+                "QEMU 4KB PAGE_WRITE_INV underestimates physical ARM64 FPS. For standalone Mono/FNA ports run "
+                "host/aot-mono-port.sh (mono --aot -O=all); for Unity Mono verify final FPS via host/hw-ssh-run.sh."
+            ),
         })
     if aud.get("audio_underrun_warning"):
         hints.append({
@@ -886,6 +904,7 @@ def estimate_hw_fps(
     shader_validation: dict | None = None,
     gl_stats: dict | None = None,
     proc_cpu_pct: float | None = None,
+    tcg_jit: dict | None = None,
 ) -> dict | None:
     """Project real handheld CPU-bound FPS range from VM fps_hud + thread-aware Amdahl calibration."""
     if not isinstance(fps_hud, dict) or not isinstance(cal, dict):
@@ -955,6 +974,14 @@ def estimate_hw_fps(
         note += f" Texture size {gs.get('max_tex_dim')}px exceeds {gpu_label} hardware limit."
     if uma_oom:
         note += f" {gs.get('uma_oom_warning', 'UMA_OOM_RISK detected')}."
+    jit = tcg_jit if isinstance(tcg_jit, dict) else {}
+    smc_bias = bool(jit.get("tcg_smc_jit_bias")) or (float(jit.get("tb_invalidate_per_sec_gameplay") or 0.0) >= 40.0)
+    if smc_bias:
+        inv_r = float(jit.get("tb_invalidate_per_sec_gameplay") or 0.0)
+        note += (
+            f" TCG_SMC_JIT_BIAS ({inv_r:.1f} TB inv/s): QEMU 4KB PAGE_WRITE_INV penalizes dynamic JIT/Mono code "
+            "more than real ARM64 silicon — physical handheld FPS is likely higher than projected."
+        )
     out = {
         "vm_avg_fps": round(avg, 1),
         "vm_last_fps": round(last, 1),
@@ -965,6 +992,9 @@ def estimate_hw_fps(
         "gpu_fillrate_caution": gpu_caution,
         "note": note,
     }
+    if smc_bias:
+        out["tcg_smc_jit_bias"] = True
+        out["tb_invalidate_per_sec_gameplay"] = round(float(jit.get("tb_invalidate_per_sec_gameplay") or 0.0), 1)
     if eff_threads is not None:
         out["effective_threads"] = eff_threads
     if dc_avg > 0.0:

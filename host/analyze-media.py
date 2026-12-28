@@ -673,4 +673,5 @@ if __name__ == "__main__":
         sv_obj = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "null") else None
         gs_obj = json.loads(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] not in ("", "null") else None
         pcpu = float(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] not in ("", "null", "-1") else None
-        print(json.dumps(estimate_hw_fps(fps_obj, cal_obj, hz, mali, sv_obj, gs_obj, pcpu)))
+        jit_obj = json.loads(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] not in ("", "null") else None
+        print(json.dumps(estimate_hw_fps(fps_obj, cal_obj, hz, mali, sv_obj, gs_obj, pcpu, jit_obj)))

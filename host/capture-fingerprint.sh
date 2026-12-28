@@ -104,7 +104,15 @@ esac
 restore_frontend() {
   local rc=$?
   trap - EXIT INT TERM
-  timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "rm -f /tmp/pm-probe /tmp/fingerprint.json /tmp/pm_probe_done" 2>/dev/null || true
+  timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" '
+    if [ -f /tmp/pm_gov_backup ]; then
+      while IFS="|" read -r gp gv; do
+        [ -w "$gp" ] && [ -n "$gv" ] && echo "$gv" > "$gp" 2>/dev/null || true
+      done < /tmp/pm_gov_backup
+      rm -f /tmp/pm_gov_backup
+    fi
+    rm -f /tmp/pm-probe /tmp/fingerprint.json /tmp/pm_probe_done
+  ' 2>/dev/null || true
   if [[ -n "$RESTORE_SVC" ]]; then
     local ok=0
     for _attempt in 1 2 3; do
@@ -160,8 +168,22 @@ if [[ "$IS_SPRUCE" -eq 1 ]]; then
     cat > /tmp/cmd_to_run.sh <<'CMDEOF'
 #!/bin/sh
 sleep 1
+rm -f /tmp/pm_gov_backup
+for gp in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  if [ -w \"\$gp\" ]; then
+    cur=\"\$(cat \"\$gp\" 2>/dev/null || true)\"
+    [ -n \"\$cur\" ] && printf '%s|%s\n' \"\$gp\" \"\$cur\" >> /tmp/pm_gov_backup
+    echo performance > \"\$gp\" 2>/dev/null || true
+  fi
+done
 /tmp/pm-probe ${REMOTE_ARGS[*]}
 rc=\$?
+if [ -f /tmp/pm_gov_backup ]; then
+  while IFS='|' read -r gp gv; do
+    [ -w \"\$gp\" ] && [ -n \"\$gv\" ] && echo \"\$gv\" > \"\$gp\" 2>/dev/null || true
+  done < /tmp/pm_gov_backup
+  rm -f /tmp/pm_gov_backup
+fi
 if [ -f /tmp/lastgame.lock.bak ]; then
   mv -f /tmp/lastgame.lock.bak /mnt/SDCARD/spruce/flags/lastgame.lock
 else
@@ -185,6 +207,12 @@ else
     chmod +x /tmp/pm-probe
     STOPPED_SVC=''
     cleanup_remote() {
+      if [ -f /tmp/pm_gov_backup ]; then
+        while IFS='|' read -r gp gv; do
+          [ -w \"\$gp\" ] && [ -n \"\$gv\" ] && echo \"\$gv\" > \"\$gp\" 2>/dev/null || true
+        done < /tmp/pm_gov_backup
+        rm -f /tmp/pm_gov_backup
+      fi
       rm -f /tmp/pm-probe
       if [ -n \"\$STOPPED_SVC\" ]; then
         systemctl start \"\$STOPPED_SVC\" 2>/dev/null || true
@@ -198,6 +226,14 @@ else
         sleep 1
       fi
     fi
+    rm -f /tmp/pm_gov_backup
+    for gp in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+      if [ -w \"\$gp\" ]; then
+        cur=\"\$(cat \"\$gp\" 2>/dev/null || true)\"
+        [ -n \"\$cur\" ] && printf '%s|%s\n' \"\$gp\" \"\$cur\" >> /tmp/pm_gov_backup
+        echo performance > \"\$gp\" 2>/dev/null || true
+      fi
+    done
     /tmp/pm-probe ${REMOTE_ARGS[*]}
   "
 fi
@@ -218,7 +254,10 @@ for c in d["cpu_clusters"]:
     v2 = ""
     if "game_score" in c:
         v2 = f" ptr={c.get('ptr_chase_mops')} ind={c.get('indirect_mops')} fp={c.get('fp_phys_mops')} game={c.get('game_score')}"
-    print(f"  Cluster {c['index']} (cpus={c['cpus']}, cap={c['capacity']}): int={c['int_mops']} neon={c['neon_mops']} mem={c['mem_mbps']} -> score={c['composite_score']}{v2}")
+    if "smc_kops" in c:
+        v2 += f" smc={c.get('smc_kops')}k"
+    gov = f" gov={c.get('scaling_governor')}@{c.get('scaling_cur_freq_mhz')}MHz" if c.get("scaling_cur_freq_mhz") else ""
+    print(f"  Cluster {c['index']} (cpus={c['cpus']}, cap={c['capacity']}{gov}): int={c['int_mops']} neon={c['neon_mops']} mem={c['mem_mbps']} -> score={c['composite_score']}{v2}")
 sp = d["storage_ports"]
 print(f"  Storage ({sp['dir']}): read={sp['seq_read_bps']/1e6:.1f} MB/s, write={sp['seq_write_bps']/1e6:.1f} MB/s, 4K={sp['rand_4k_iops']:.0f} IOPS")
 PY

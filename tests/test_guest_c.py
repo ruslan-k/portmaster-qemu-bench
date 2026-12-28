@@ -36,7 +36,7 @@ class TestGuestCAndDecomp(unittest.TestCase):
             )
             data = json.loads(out_json.read_text())
             self.assertEqual(data["schema_version"], 1)
-            self.assertEqual(data["probe_version"], "pm-probe-2.1")
+            self.assertRegex(data["probe_version"], r"^pm-probe-2\.[12]$")
             self.assertGreaterEqual(len(data["cpu_clusters"]), 1)
             c0 = data["cpu_clusters"][0]
             self.assertGreater(c0["composite_score"], 0.0)

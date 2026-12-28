@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import uuid
+from pathlib import Path
 
-from decompile_target import decompile_target
+from decompile_target import _adjust_elf_vma, _elf_vma_to_file_offset, _find_file, decompile_target
 from lint_port import autofix_port_dir, lint_port_dir
 from .matrix import call_bench_matrix
 from .transport import (
@@ -49,6 +53,23 @@ def call_calibrate_profile(args: dict) -> dict:
     return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_HOST_MOD_CACHE: dict[str, object] = {}
+
+
+def _load_host_module(mod_name: str, filename: str):
+    if mod_name in _HOST_MOD_CACHE:
+        return _HOST_MOD_CACHE[mod_name]
+    path = _REPO_ROOT / "host" / filename
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    if not spec or not spec.loader:
+        raise RuntimeError(f"Unable to load helper module: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _HOST_MOD_CACHE[mod_name] = mod
+    return mod
+
+
 def call_lint_port(args: dict) -> dict:
     profile = args.get("profile")
     if profile:
@@ -65,6 +86,33 @@ def call_lint_port(args: dict) -> dict:
     report = lint_port_dir(args["source_path"], max_glibc=str(max_glibc) if max_glibc else None, profile=profile)
     if af_res is not None:
         report["autofix"] = af_res
+
+    package_zip = bool(args.get("package_zip", False)) or bool(args.get("output_zip"))
+    if package_zip:
+        pkg_mod = _load_host_module("pm_host_package_port", "package-port.py")
+        allow_assets = args.get("allow_assets") or []
+        if not isinstance(allow_assets, list):
+            raise ValueError("allow_assets must be a list of glob strings")
+        pkg_res = pkg_mod.package_port(
+            args["source_path"],
+            args.get("output_zip"),
+            allow_assets=[str(a) for a in allow_assets],
+            run_lint=False,  # already linted above; enforce report["ok"] below unless dry_run
+            dry_run=bool(args.get("package_dry_run", False)),
+            matrix_report=args.get("matrix_report"),
+            update_readme=bool(args.get("update_readme", False)),
+        )
+        if not report.get("ok") and pkg_res.get("ok"):
+            # Do not ship a broken zip if static lint had blocking errors
+            out_z = Path(str(pkg_res.get("out_zip") or ""))
+            if not bool(args.get("package_dry_run", False)) and out_z.is_file():
+                out_z.unlink(missing_ok=True)
+            pkg_res = {
+                "ok": False,
+                "error_code": "LINT_FAILED",
+                "error": f"Blocked packaging because static lint reported {len(report.get('errors') or [])} error(s)",
+            }
+        report["package"] = pkg_res
     return {"content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}], "isError": False}
 
 
@@ -279,9 +327,146 @@ def call_debug_hang(args: dict) -> dict:
     return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
 
 
+def _run_mono_il_patcher(port_dir: Path, target: str, args: dict) -> dict:
+    """Route managed .NET Assembly.dll::Type.Method patch/revert requests to port-shims/mono-il-patcher."""
+    action = str(args.get("patch_action") or "apply").strip().lower()
+    dry_run = bool(args.get("patch_dry_run", False))
+    dll_part, _, sel = target.partition("::")
+    dll_path = port_dir if port_dir.is_file() else _find_file(port_dir, dll_part.strip())
+    if not dll_path or not dll_path.is_file():
+        return {"ok": False, "backend": "mono-il-patcher", "error": f"DLL '{dll_part.strip()}' not found under {port_dir}"}
+
+    if action == "status":
+        orig = Path(str(dll_path) + ".orig")
+        return {
+            "ok": True,
+            "backend": "mono-il-patcher",
+            "dll": str(dll_path),
+            "has_backup_orig": orig.is_file(),
+            "backup_path": str(orig) if orig.is_file() else None,
+        }
+
+    # Locate prebuilt MonoIlPatcher binary or fall back to `dotnet run --project`
+    csproj = _REPO_ROOT / "port-shims" / "mono-il-patcher" / "MonoIlPatcher.csproj"
+    prebuilt_cands = [
+        _REPO_ROOT / "port-shims" / "mono-il-patcher" / "bin" / "Release" / "net8.0" / "MonoIlPatcher",
+        _REPO_ROOT / "port-shims" / "mono-il-patcher" / "bin" / "Debug" / "net8.0" / "MonoIlPatcher",
+    ]
+    base_cmd: list[str] | None = None
+    for cand in prebuilt_cands:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            base_cmd = [str(cand)]
+            break
+    if base_cmd is None:
+        dotnet = shutil.which("dotnet")
+        if not dotnet:
+            return {
+                "ok": False,
+                "backend": "mono-il-patcher",
+                "error": "Neither prebuilt MonoIlPatcher nor 'dotnet' SDK found in PATH",
+            }
+        base_cmd = [dotnet, "run", "--project", str(csproj), "--"]
+
+    cmd = list(base_cmd) + ["--dll", str(dll_path)]
+    if action == "revert":
+        cmd.append("--revert")
+    elif action == "apply":
+        if "." not in sel:
+            return {"ok": False, "backend": "mono-il-patcher", "error": "Managed target must be 'Assembly.dll::Namespace.Type.Method'"}
+        type_name, _, method_name = sel.strip().rpartition(".")
+        patch_op = str(args.get("patch_op") or "").strip()
+        if not patch_op:
+            return {"ok": False, "backend": "mono-il-patcher", "error": "patch_op is required (ret-void|ret-true|ret-false|ret-zero|ret-int:N|ret-float:F|nop-call:Substr)"}
+        cmd += ["--type", type_name, "--method", method_name, "--action", patch_op]
+        if args.get("patch_params") is not None:
+            cmd += ["--params", str(int(args["patch_params"]))]
+    else:
+        return {"ok": False, "backend": "mono-il-patcher", "error": f"Unsupported patch_action: {action}"}
+    if dry_run:
+        cmd.append("--dry-run")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
+    out_s = (proc.stdout or "").strip()
+    try:
+        parsed = json.loads(out_s.splitlines()[-1]) if out_s else {}
+    except Exception:
+        parsed = {"ok": proc.returncode == 0, "stdout": out_s, "stderr": (proc.stderr or "").strip()}
+    parsed.setdefault("backend", "mono-il-patcher")
+    return parsed
+
+
+def _run_elf_patcher(port_dir: Path, target: str, args: dict) -> dict:
+    """Route native ELF module+0xRVA / module@0xOffset patch/revert/status requests to host/patch-elf.py."""
+    patch_mod = _load_host_module("pm_host_patch_elf", "patch-elf.py")
+    action = str(args.get("patch_action") or "apply").strip().lower()
+    dry_run = bool(args.get("patch_dry_run", False))
+    clean = target.split(" ", 1)[0].strip()
+
+    mod_name = clean
+    rva_val: int | None = None
+    explicit_file_off: str | None = args.get("patch_file_offset")
+    if "@" in clean:
+        mod_name, _, explicit_file_off = clean.partition("@")
+    elif "+" in clean:
+        mod_name, _, rva_raw = clean.partition("+")
+        rva_val = int(rva_raw, 16) if rva_raw.lower().startswith("0x") else int(rva_raw, 10)
+
+    bin_path = port_dir if port_dir.is_file() else _find_file(port_dir, mod_name.strip())
+    if not bin_path or not bin_path.is_file():
+        return {"ok": False, "backend": "patch-elf", "error": f"ELF binary '{mod_name.strip()}' not found under {port_dir}"}
+
+    man_path = str(bin_path.parent / "patches.manifest.json")
+    if action == "status":
+        return {"backend": "patch-elf", **patch_mod.status_elf_patches(str(bin_path), man_path)}
+    if action == "revert":
+        return {"backend": "patch-elf", **patch_mod.revert_elf_patches(man_path, patch_id=args.get("patch_id"), dry_run=dry_run)}
+    if action != "apply":
+        return {"ok": False, "backend": "patch-elf", "error": f"Unsupported patch_action: {action}"}
+
+    file_off_str = explicit_file_off
+    if not file_off_str:
+        if rva_val is None:
+            return {"ok": False, "backend": "patch-elf", "error": "Provide target 'module+0xRVA', 'module@0xFileOffset', or patch_file_offset"}
+        vma = _adjust_elf_vma(bin_path, rva_val)
+        foff, _ = _elf_vma_to_file_offset(bin_path, vma, 4)
+        if foff is None:
+            return {"ok": False, "backend": "patch-elf", "error": f"Could not resolve VMA {hex(vma)} to PT_LOAD file offset in {bin_path.name}"}
+        file_off_str = hex(foff)
+
+    orig_hex = str(args.get("patch_orig_hex") or "").strip()
+    if not orig_hex:
+        return {"ok": False, "backend": "patch-elf", "error": "patch_orig_hex is required for verified ELF patching"}
+    patch_hex = str(args.get("patch_hex") or "").strip() or None
+    patch_asm = str(args.get("patch_asm") or "").strip() or None
+    if not patch_hex and not patch_asm:
+        return {"ok": False, "backend": "patch-elf", "error": "Either patch_hex or patch_asm is required"}
+
+    res = patch_mod.apply_elf_patch(
+        elf_path=str(bin_path),
+        offset_hex=file_off_str,
+        expect_hex=orig_hex,
+        patch_hex=patch_hex,
+        asm=patch_asm,
+        arch=str(args.get("patch_arch") or "arm64"),
+        dry_run=dry_run,
+        allow_unaligned=bool(args.get("patch_allow_unaligned", False)),
+        manifest_path=man_path,
+        note=str(args.get("patch_reason") or f"MCP patch {target}"),
+    )
+    return {"backend": "patch-elf", **res}
+
+
 def call_decompile_target(args: dict) -> dict:
     port_dir = args["port_dir"]
     target = args["target"]
+    patch_action = str(args.get("patch_action") or "inspect").strip().lower()
+    if patch_action != "inspect":
+        pdir_path = Path(port_dir).expanduser().resolve()
+        if ".dll" in target.lower():
+            data = _run_mono_il_patcher(pdir_path, target, args)
+        else:
+            data = _run_elf_patcher(pdir_path, target, args)
+        return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
     max_lines = int(args.get("max_lines", 90))
     data = decompile_target(port_dir, target, max_lines)
     return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}

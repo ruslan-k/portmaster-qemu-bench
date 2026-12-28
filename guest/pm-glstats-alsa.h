@@ -35,6 +35,9 @@ static void pm_alsa_record_period(pm_snd_pcm_uframes_t frames, void *ret_addr) {
     if (f32 < 256u && __atomic_fetch_add(&g_fr_cat_alsa, 1, __ATOMIC_RELAXED) < 4u) {
         pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
                      "ALSA_SMALL_PERIOD", ret_addr, "period_frames=%u (<256)", f32);
+        pthread_mutex_lock(&g_stat_lock);
+        flush_stats_locked();
+        pthread_mutex_unlock(&g_stat_lock);
     }
 }
 
@@ -54,6 +57,9 @@ int snd_pcm_open(pm_snd_pcm_t **pcmp, const char *name, int stream, int mode) {
                 pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
                              "ALSA_HARDCODED_HW", __builtin_return_address(0),
                              "snd_pcm_open(%.48s)", name);
+                pthread_mutex_lock(&g_stat_lock);
+                flush_stats_locked();
+                pthread_mutex_unlock(&g_stat_lock);
             }
         }
     }

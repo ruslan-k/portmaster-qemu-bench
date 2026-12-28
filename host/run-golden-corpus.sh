@@ -60,10 +60,11 @@ if [[ -f "$CORPUS_DIR/corpus-gles.tar.gz" ]]; then
     pcnt=$(echo "$p_json" | jq -r '(.passes // []) | length')
     mheavy=$(echo "$c_json" | jq -r '.shader_validation.mali_heavy_shader_risk // false')
     spvcnt=$(echo "$c_json" | jq -r '.shader_validation.spirv_analyzed_count // 0')
-    if (( pcnt >= 1 && spvcnt >= 1 )) && [[ "$mheavy" == "true" ]]; then
-      record_result "gles_spirv" "pass" "profile=${CORE_PROFILE} passes=${pcnt} spirv=${spvcnt} mali_heavy=true"
+    inpfds=$(echo "$s_json" | jq -r 'if .input_fds_open == null then -1 else .input_fds_open end')
+    if (( pcnt >= 1 && spvcnt >= 1 && inpfds >= 0 )) && [[ "$mheavy" == "true" ]]; then
+      record_result "gles_spirv" "pass" "profile=${CORE_PROFILE} passes=${pcnt} spirv=${spvcnt} mali_heavy=true input_fds=${inpfds}"
     else
-      record_result "gles_spirv" "fail" "profile=${CORE_PROFILE} passes=${pcnt} spirv=${spvcnt} mali_heavy=${mheavy}"
+      record_result "gles_spirv" "fail" "profile=${CORE_PROFILE} passes=${pcnt} spirv=${spvcnt} mali_heavy=${mheavy} input_fds=${inpfds}"
     fi
   else
     record_result "gles_spirv" "fail" "session_start failed (${CORE_PROFILE})"
@@ -80,10 +81,13 @@ if [[ -f "$CORPUS_DIR/corpus-offline-shim.tar.gz" ]]; then
   if [[ -n "$sid" ]]; then
     log_d=$(echo "$s_json" | jq -r '.log_delta // ""')
     c_json=$("$BENCH_DIR/session-ctl.sh" close "$sid" 0 2>/dev/null || echo '{}')
-    if [[ "$log_d" == *"ICASE_OK=1"* && "$log_d" == *"OFFLINE_FAST=1"* ]]; then
-      record_result "offline_shim" "pass" "profile=${CORE_PROFILE} libpm_compat.so icase+fast-offline verified"
+    alsa_hw=$(echo "$c_json" | jq -r '.gl_stats.alsa_hardcoded_hw // 0')
+    alsa_per=$(echo "$c_json" | jq -r '.gl_stats.alsa_min_period_frames // 0')
+    alsa_per_risk=$(echo "$c_json" | jq -r '.gl_stats.alsa_small_period_risk // false')
+    if [[ "$log_d" == *"ICASE_OK=1"* && "$log_d" == *"OFFLINE_FAST=1"* && "$alsa_hw" -ge 1 && "$alsa_per" == "64" && "$alsa_per_risk" == "true" ]]; then
+      record_result "offline_shim" "pass" "profile=${CORE_PROFILE} libpm_compat.so icase+fast-offline + alsa_hw=${alsa_hw} period=${alsa_per} verified"
     else
-      record_result "offline_shim" "fail" "profile=${CORE_PROFILE} unexpected log: ${log_d:0:120}"
+      record_result "offline_shim" "fail" "profile=${CORE_PROFILE} alsa_hw=${alsa_hw} alsa_per=${alsa_per} risk=${alsa_per_risk} log=${log_d:0:120}"
     fi
   else
     record_result "offline_shim" "fail" "session_start failed (${CORE_PROFILE})"

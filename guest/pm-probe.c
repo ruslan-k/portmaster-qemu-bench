@@ -1,7 +1,8 @@
-// pm-probe.c — Zero-dependency static Hardware-Twin fingerprinter for PortMaster handhelds & QEMU guests (v2.0).
+// pm-probe.c — Zero-dependency static Hardware-Twin fingerprinter for PortMaster handhelds & QEMU guests (v2.2).
 // Measures per-cluster CPU (INT ALU + ARM NEON SIMD + L2/DRAM bandwidth + game-engine kernels:
-// 32 MiB SoftMMU pointer-chasing, indirect virtual-dispatch interpreter, and scalar IEEE-754 2D physics),
-// idle RAM/ZRAM, exFAT/ports microSD sequential & 4K random IOPS, ABI (GLIBC/pagesize/armhf), display & gamepad identity.
+// 32 MiB SoftMMU pointer-chasing, indirect virtual-dispatch interpreter, scalar IEEE-754 2D physics,
+// and I-cache SMC self-modifying-code micro-benchmark + active cpufreq governor/MHz),
+// idle RAM/ZRAM/CMA, exFAT/ports microSD sequential & 4K random IOPS, ABI (GLIBC/pagesize/armhf), display & gamepad.
 //
 // Build (ARM64 static): aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-probe.c -o pm-probe.aarch64 -lm
 // Build (native test):  gcc -O2 -Wall -Wextra -Werror guest/pm-probe.c -o /tmp/pm-probe -lm
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -42,12 +44,15 @@ typedef struct {
     int count;
     int capacity;
     long max_khz;
+    long cur_khz;
+    char governor[32];
     double int_mops;
     double neon_mops;
     double mem_mbps;
     double ptr_chase_mops;
     double indirect_mops;
     double fp_phys_mops;
+    double smc_kops;
     double composite_score;
     double game_score;
 } CpuCluster;
@@ -447,6 +452,55 @@ static double bench_fp_phys_mops(double target_sec) {
     for (int i = 0; i < 128; i++) sum += b[i].x + b[i].y + b[i].vx + b[i].vy;
     g_phys_sink += sum;
     return (elapsed > 1e-6) ? ((double)ops / 1e6 / elapsed) : 0.0;
+}
+
+// 7. Self-Modifying Code / I-cache invalidation micro-benchmark (kilo-patches/sec).
+// Exposes the exact gap between real ARM64 (dc cvau; ic ivau in ~ns) vs QEMU SoftMMU 4KB PAGE_WRITE_INV traps.
+static volatile uint32_t g_smc_sink = 0;
+
+static double bench_smc_kops(double target_sec) {
+    if (target_sec > 0.25) target_sec = 0.25;
+#if defined(__aarch64__) || defined(__x86_64__)
+    unsigned char *page = (unsigned char *)mmap(
+        NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) return 0.0;
+
+    uint32_t (*fn)(void) = (uint32_t (*)(void))(void *)page;
+    uint64_t ops = 0;
+    uint32_t acc = 0;
+    uint32_t imm = 1u;
+    double t0 = now_sec();
+    double elapsed = 0.0;
+
+    do {
+        for (int i = 0; i < 64; i++) {
+            imm = (imm + 7u) & 0xFFFFu;
+#if defined(__aarch64__)
+            uint32_t insn0 = 0x52800000u | (imm << 5); /* movz w0, #imm */
+            uint32_t insn1 = 0xd65f03c0u;              /* ret */
+            memcpy(page, &insn0, 4);
+            memcpy(page + 4, &insn1, 4);
+            __builtin___clear_cache((char *)page, (char *)page + 8);
+#elif defined(__x86_64__)
+            page[0] = 0xB8; /* mov eax, imm32 */
+            memcpy(page + 1, &imm, 4);
+            page[5] = 0xC3; /* ret */
+            __builtin___clear_cache((char *)page, (char *)page + 6);
+#endif
+            acc += fn();
+        }
+        ops += 64ULL;
+        elapsed = now_sec() - t0;
+    } while (elapsed < target_sec);
+
+    g_smc_sink ^= acc;
+    munmap(page, 4096);
+    return (elapsed > 1e-6) ? ((double)ops / 1e3 / elapsed) : 0.0;
+#else
+    (void)target_sec;
+    return 0.0;
+#endif
 }
 
 static int cpu_is_online(int cpu, const cpu_set_t *avail_mask) {
@@ -867,6 +921,17 @@ int main(int argc, char **argv) {
         clusters[c].ptr_chase_mops = bench_ptr_chase_mops(dur_sec);
         clusters[c].indirect_mops = bench_indirect_mops(dur_sec);
         clusters[c].fp_phys_mops = bench_fp_phys_mops(dur_sec);
+        clusters[c].smc_kops = bench_smc_kops(dur_sec);
+        {
+            char p_cur[128], p_gov[128];
+            int c0 = clusters[c].cpu_ids[0];
+            snprintf(p_cur, sizeof(p_cur), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", c0);
+            clusters[c].cur_khz = read_long_file(p_cur, 0);
+            snprintf(p_gov, sizeof(p_gov), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", c0);
+            if (read_first_line(p_gov, clusters[c].governor, sizeof(clusters[c].governor)) != 0) {
+                snprintf(clusters[c].governor, sizeof(clusters[c].governor), "unknown");
+            }
+        }
         clusters[c].composite_score =
             0.50 * clusters[c].int_mops +
             0.30 * clusters[c].neon_mops +
@@ -920,7 +985,7 @@ int main(int argc, char **argv) {
 
     fprintf(out, "{\n");
     fprintf(out, "  \"schema_version\": 1,\n");
-    fprintf(out, "  \"probe_version\": \"pm-probe-2.1\",\n");
+    fprintf(out, "  \"probe_version\": \"pm-probe-2.2\",\n");
     fprintf(out, "  \"device_tree_model\": "); json_escape(out, dtb_model); fprintf(out, ",\n");
     fprintf(out, "  \"abi\": {\n");
     fprintf(out, "    \"arch\": "); json_escape(out, uts.machine); fprintf(out, ",\n");
@@ -944,12 +1009,15 @@ int main(int argc, char **argv) {
         fprintf(out, "      \"count\": %d,\n", clusters[c].count);
         fprintf(out, "      \"capacity\": %d,\n", clusters[c].capacity);
         fprintf(out, "      \"max_khz\": %ld,\n", clusters[c].max_khz);
+        fprintf(out, "      \"scaling_cur_freq_mhz\": %ld,\n", clusters[c].cur_khz / 1000L);
+        fprintf(out, "      \"scaling_governor\": "); json_escape(out, clusters[c].governor[0] ? clusters[c].governor : "unknown"); fprintf(out, ",\n");
         fprintf(out, "      \"int_mops\": %.2f,\n", clusters[c].int_mops);
         fprintf(out, "      \"neon_mops\": %.2f,\n", clusters[c].neon_mops);
         fprintf(out, "      \"mem_mbps\": %.2f,\n", clusters[c].mem_mbps);
         fprintf(out, "      \"ptr_chase_mops\": %.2f,\n", clusters[c].ptr_chase_mops);
         fprintf(out, "      \"indirect_mops\": %.2f,\n", clusters[c].indirect_mops);
         fprintf(out, "      \"fp_phys_mops\": %.2f,\n", clusters[c].fp_phys_mops);
+        fprintf(out, "      \"smc_kops\": %.2f,\n", clusters[c].smc_kops);
         fprintf(out, "      \"composite_score\": %.2f,\n", clusters[c].composite_score);
         fprintf(out, "      \"game_score\": %.2f\n", clusters[c].game_score);
         fprintf(out, "    }%s\n", (c + 1 < nclusters) ? "," : "");

@@ -322,6 +322,7 @@ CEOF
 cat > "$WORK/corpus_shim.c" <<'CEOF'
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <netdb.h>
 #include <signal.h>
@@ -377,8 +378,20 @@ int main(void) {
     double conn_ms = now_ms() - t1;
 
     int offline_fast = (gai_rc != 0 && gai_ms < 250.0 && conn_rc != 0 && conn_ms < 250.0) ? 1 : 0;
-    printf("ICASE_OK=%d OFFLINE_FAST=%d gai_rc=%d gai_ms=%.1f conn_err=%d conn_ms=%.1f\n",
-           icase_ok, offline_fast, gai_rc, gai_ms, conn_err, conn_ms);
+
+    /* Exercise pm-glstats-alsa.h zero-header hooks live inside the ARM64 guest (no extra VM needed!) */
+    int alsa_hooked = 0;
+    int (*fn_pcm_open)(void **, const char *, int, int) = dlsym(RTLD_DEFAULT, "snd_pcm_open");
+    int (*fn_pcm_per)(void *, void *, unsigned long, int) = dlsym(RTLD_DEFAULT, "snd_pcm_hw_params_set_period_size");
+    if (fn_pcm_open && fn_pcm_per) {
+        void *pcm = NULL;
+        (void)fn_pcm_open(&pcm, "hw:0,0", 0, 0);
+        (void)fn_pcm_per(pcm, NULL, 64UL, 0);
+        alsa_hooked = 1;
+    }
+
+    printf("ICASE_OK=%d OFFLINE_FAST=%d ALSA_HOOKED=%d gai_rc=%d gai_ms=%.1f conn_err=%d conn_ms=%.1f\n",
+           icase_ok, offline_fast, alsa_hooked, gai_rc, gai_ms, conn_err, conn_ms);
     fflush(stdout);
 
     for (int i = 0; i < 60 && !g_stop; i++) {
@@ -390,7 +403,7 @@ CEOF
 
 echo "[build-golden-corpus] Compiling ARM64 corpus binaries with ${CC_ARM64[*]}..."
 "${CC_ARM64[@]}" -O2 -s -Wall -Wextra -Werror "$WORK/corpus_gles.c" -o "$WORK/corpus_gles" -ldl
-"${CC_ARM64[@]}" -O2 -s -Wall -Wextra -Werror "$WORK/corpus_shim.c" -o "$WORK/corpus_shim"
+"${CC_ARM64[@]}" -O2 -s -Wall -Wextra -Werror "$WORK/corpus_shim.c" -o "$WORK/corpus_shim" -ldl
 
 # Package 1: corpus-gles.tar.gz
 mkdir -p "$WORK/pkg1/corpus_gles"
@@ -669,6 +682,7 @@ if [[ ${#CC_ARMHF[@]} -gt 0 && -n "$SHIM32_SO" && -f "$SHIM32_SO" ]]; then
 cat > "$WORK/corpus_armhf.c" <<'A32EOF'
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <netdb.h>
 #include <stdint.h>

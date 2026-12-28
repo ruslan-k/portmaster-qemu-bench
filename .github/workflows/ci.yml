@@ -49,3 +49,12 @@ jobs:
       - name: Run Python unit tests
         run: |
           pytest -v tests/
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build MonoIlPatcher (Mono.Cecil C# IL patcher)
+        run: |
+          dotnet build port-shims/mono-il-patcher/MonoIlPatcher.csproj -c Release

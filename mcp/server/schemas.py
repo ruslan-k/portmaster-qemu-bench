@@ -76,7 +76,9 @@ TOOLS = [
             "GameMaker data.win/LÖVE .love (LuaJIT bytecode & conf.lua)/Box64 x86_64 (emulated sys libs & AVX2/AVX-512) "
             "streaming inspectors, port.json attr.runtime/arch cross-check, gameinfo.xml, screenshot, and 90MB limit. "
             "Pass autofix=True (default dry_run=True; set dry_run=False to apply) to deterministically strip BOM/CRLF, "
-            "remove hardcoded build-host RPATH via patchelf, and apply two-step case renames from case_mismatches."
+            "remove hardcoded build-host RPATH via patchelf, and apply two-step case renames from case_mismatches. "
+            "Pass package_zip=True (or output_zip='<path>.zip') to run host/package-port.py: strips scratch artifacts, "
+            "enforces NON_RTR_ASSET_LEAK_ERROR on rtr=false ports, and optionally updates README.md from matrix_report."
         ),
         "inputSchema": {
             "type": "object",
@@ -111,6 +113,34 @@ TOOLS = [
                         "required": ["requested", "actual"],
                     },
                     "description": "Optional list of {requested, actual} case mismatches (e.g. from gl_stats.exfat_case_mismatches) for safe two-step case rename.",
+                },
+                "package_zip": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Build a clean PortMaster-New release .zip via host/package-port.py (strips scratch files & enforces NON_RTR_ASSET_LEAK_ERROR).",
+                },
+                "output_zip": {
+                    "type": "string",
+                    "description": "Explicit output .zip path (implies package_zip=True).",
+                },
+                "package_dry_run": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Validate packaging & non-RTR leak guard without writing the .zip.",
+                },
+                "allow_assets": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional allowlist globs for free/original files in rtr=false ports.",
+                },
+                "matrix_report": {
+                    "type": "string",
+                    "description": "Optional pm_bench_matrix JSON report path to generate a README compatibility table.",
+                },
+                "update_readme": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Write/update the compatibility table inside the port's README.md during packaging.",
                 },
             },
             "required": ["source_path"],
@@ -321,14 +351,35 @@ TOOLS = [
             "OR a search selector ('[file::]str:<pattern>' "
             "for string + xref lookup, '[file::]xref:<symbol_or_hex>' for callers of glReadPixels / function RVAs). "
             "Native ELF targets also return exact PT_LOAD `file_offset_hex` and 16-byte `orig_bytes_hex` for verified "
-            "binary patching. Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, `Il2CppDumper`, `objdump`, or pure-Python streaming parsers."
+            "binary patching. Set `patch_action` ('apply' | 'revert' | 'status') to transactionally patch native ELFs "
+            "via host/patch-elf.py (verified orig_bytes_hex + .orig + patches.manifest.json) OR managed .NET DLLs via "
+            "port-shims/mono-il-patcher (Mono.Cecil) without leaving MCP. Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, "
+            "`Il2CppDumper`, `objdump`, or pure-Python streaming parsers."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "port_dir": {"type": "string", "description": "Local path to unpacked port directory (or directly to the binary/DLL/archive)."},
-                "target": {"type": "string", "description": "Target 'module+0xRVA', 'Assembly.dll::Type.Method', 'game.pck', 'data.win', 'game.love', 'box64:game.x86_64', '[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'."},
+                "target": {"type": "string", "description": "Target 'module+0xRVA', 'module@0xFileOffset', 'Assembly.dll::Type.Method', 'game.pck', 'data.win', 'game.love', 'box64:game.x86_64', '[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'."},
                 "max_lines": {"type": "integer", "default": 90, "description": "Maximum output lines (10..400, default 90)."},
+                "patch_action": {
+                    "type": "string",
+                    "enum": ["inspect", "apply", "revert", "status"],
+                    "default": "inspect",
+                    "description": "Default 'inspect' decompiles/inspects. 'apply'/'revert'/'status' routes to host/patch-elf.py (ELF) or MonoIlPatcher (.dll).",
+                },
+                "patch_orig_hex": {"type": "string", "description": "Required for ELF apply: expected original bytes hex at target offset (verified before write)."},
+                "patch_hex": {"type": "string", "description": "For ELF apply: replacement machine-code bytes hex."},
+                "patch_asm": {"type": "string", "description": "For ELF apply: ARM64/ARM32/x86_64 assembly mnemonics compiled via rasm2 (alternative to patch_hex)."},
+                "patch_arch": {"type": "string", "default": "arm64", "description": "Assembly arch for patch_asm ('arm64', 'armhf', 'x86_64')."},
+                "patch_file_offset": {"type": "string", "description": "Optional explicit ELF file offset hex (auto-resolved from module+0xRVA via PT_LOAD if omitted)."},
+                "patch_op": {"type": "string", "description": "For managed .dll apply via MonoIlPatcher: 'ret-void', 'ret-true', 'ret-false', 'ret-zero', 'ret-int:N', 'ret-float:F', or 'nop-call:Substr'."},
+                "patch_params": {"type": "integer", "description": "Optional parameter count to disambiguate overloaded .NET methods."},
+                "patch_reason": {"type": "string", "description": "Human-readable audit reason recorded in patches.manifest.json."},
+                "patch_id": {"type": "string", "description": "Optional specific patch_id for ELF revert (defaults to LIFO last patch)."},
+                "patch_revert_all": {"type": "boolean", "default": False, "description": "For ELF revert: restore original .orig binary completely."},
+                "patch_allow_unaligned": {"type": "boolean", "default": False, "description": "Allow non-4-byte aligned ELF data patches."},
+                "patch_dry_run": {"type": "boolean", "default": False, "description": "Preview ELF or .NET IL patch without modifying files."},
             },
             "required": ["port_dir", "target"],
         },

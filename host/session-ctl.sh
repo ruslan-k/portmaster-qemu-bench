@@ -867,7 +867,7 @@ EOF
     fi
     JIT_FINAL=$("$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" "$WORKDIR/jit_start.json" "$WORKDIR/jit_gameplay.json" 2>/dev/null || echo 'null')
     [[ -n "$JIT_FINAL" ]] || JIT_FINAL="null"
-    EST_HW_FINAL=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_FINAL" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "$SHADER_JSON" "$GLSTATS_FINAL" 2>/dev/null || echo 'null')
+    EST_HW_FINAL=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_FINAL" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "$SHADER_JSON" "$GLSTATS_FINAL" "-1" "$JIT_FINAL" 2>/dev/null || echo 'null')
     [[ -n "$EST_HW_FINAL" ]] || EST_HW_FINAL="null"
     ZRAM_FINAL="null"
     if [[ -s "$WORKDIR/zram_worst.json" ]]; then

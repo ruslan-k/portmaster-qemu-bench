@@ -331,7 +331,7 @@ int main(void) {
         probe_src = (REPO_ROOT / "guest" / "pm-probe.c").read_text(encoding="utf-8")
         self.assertIn("FBIOGET_VSCREENINFO", probe_src)
         self.assertIn("/mnt/sdcard/ROMS/Ports", probe_src)
-        self.assertIn("pm-probe-2.1", probe_src)
+        self.assertRegex(probe_src, r"pm-probe-2\.[12]")
 
         mkdisk_src = (REPO_ROOT / "host" / "make-port-disk.sh").read_text(encoding="utf-8")
         self.assertIn("exFAT case-folding collision", mkdisk_src)

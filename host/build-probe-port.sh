@@ -55,11 +55,30 @@ cd "$GAMEDIR" || exit 1
 exec > "$GAMEDIR/log.txt" 2>&1
 
 echo "[PMProbe] Measuring handheld hardware fingerprint (~15-20s)..."
+GOV_BAK="/tmp/pm_gov_backup.$$"
+rm -f "$GOV_BAK"
+restore_gov() {
+  if [ -f "$GOV_BAK" ]; then
+    while IFS="|" read -r gp gv; do
+      [ -w "$gp" ] && [ -n "$gv" ] && echo "$gv" > "$gp" 2>/dev/null || true
+    done < "$GOV_BAK"
+    rm -f "$GOV_BAK"
+  fi
+}
+trap restore_gov EXIT INT TERM
+for gp in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+  if [ -w "$gp" ]; then
+    cur="$(cat "$gp" 2>/dev/null || true)"
+    [ -n "$cur" ] && printf '%s|%s\n' "$gp" "$cur" >> "$GOV_BAK"
+    echo performance > "$gp" 2>/dev/null || true
+  fi
+done
 "$GAMEDIR/bin/pm-probe.aarch64" \
   --out "$GAMEDIR/fingerprint.json" \
   --ports-dir "/$directory/ports" \
   --duration-ms 800
 RC=$?
+restore_gov
 echo "[PMProbe] Finished (rc=$RC). Output: $GAMEDIR/fingerprint.json"
 pm_finish
 exit $RC

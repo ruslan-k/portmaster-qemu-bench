@@ -36,6 +36,7 @@ _EXCLUDED_DIR_NAMES = frozenset({"__pycache__", ".git", ".svn", ".hg", ".pytest_
 _EXCLUDED_FILE_GLOBS = (
     "*.orig",
     "patches.manifest.json",
+    "optimize.manifest.json",
     "*.trace.json",
     "*.latest.json",
     "pass_prog_*.vert",

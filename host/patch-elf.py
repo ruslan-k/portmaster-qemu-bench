@@ -226,6 +226,23 @@ def apply_elf_patch(
     }
 
 
+def status_elf_patches(elf_path: str, manifest_path: str | None = None) -> dict:
+    """Inspect backup & active patch manifest records for an ELF binary."""
+    target = Path(elf_path).expanduser().resolve()
+    man_p = Path(manifest_path).expanduser().resolve() if manifest_path else (target.parent / "patches.manifest.json")
+    backup_p = Path(str(target) + ".orig")
+    manifest = _load_manifest(man_p) if man_p.is_file() else {"version": 1, "patches": []}
+    active = [p for p in manifest.get("patches", []) if not p.get("reverted") and str(p.get("file")) == str(target)]
+    return {
+        "ok": True,
+        "file": str(target),
+        "manifest": str(man_p),
+        "has_backup_orig": backup_p.is_file(),
+        "active_patches": active,
+        "active_count": len(active),
+    }
+
+
 def revert_elf_patches(manifest_path: str, patch_id: str | None = None, dry_run: bool = False) -> dict:
     """Revert one patch by ID or all active patches in reverse LIFO order."""
     man_p = Path(manifest_path).expanduser().resolve()
