@@ -130,7 +130,7 @@ RESTORE_SVC="$(timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
 collect_hw_telemetry() {
   (( ENABLE_GLSTATS == 1 )) || return 0
   local gl_raw mem_raw
-  gl_raw=$(timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "cat '${REMOTE_GLSTATS_DIR}'/stats.*.json 2>/dev/null || true" 2>/dev/null || true)
+  gl_raw=$(timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "for f in '${REMOTE_GLSTATS_DIR}'/stats.*.json; do case \"\$f\" in *.passes.json|*.crash.json) continue;; esac; [ -s \"\$f\" ] && cat \"\$f\" && printf '\\n'; done 2>/dev/null || true" 2>/dev/null || true)
   mem_raw=$(timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "cat '${REMOTE_MEM_LOG}' 2>/dev/null || true" 2>/dev/null || true)
   local summary_json
   summary_json=$(GL_RAW="$gl_raw" MEM_RAW="$mem_raw" python3 - <<'PY'

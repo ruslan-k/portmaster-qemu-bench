@@ -691,6 +691,7 @@ for ff in $(ls -1t /tmp/port-hud/frametime* 2>/dev/null || true); do
 done
 glstats_raw=""
 for gf in /tmp/port-glstats/stats.*.json; do
+  case "$gf" in *.passes.json|*.crash.json) continue ;; esac
   [[ -s "$gf" ]] && glstats_raw+="$(cat "$gf" 2>/dev/null)"$'\n'
 done
 vk_csv_raw=""
@@ -1508,7 +1509,7 @@ case "$CMD" in
       qmp_shot "$WORKDIR" "$WORKDIR/frame_b.png"
       DC_VID_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/draw-calls* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
       FT_VID_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/frametime* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 300 "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
-      GLS_VID_B64=$("${SSH_CMD[@]}" 'cat /tmp/port-glstats/stats.*.json 2>/dev/null || true' 2>/dev/null | base64 -w0 || true)
+      GLS_VID_B64=$("${SSH_CMD[@]}" 'for f in /tmp/port-glstats/stats.*.json; do case "$f" in *.passes.json|*.crash.json) continue;; esac; [ -s "$f" ] && cat "$f" && printf "\n"; done 2>/dev/null || true' 2>/dev/null | base64 -w0 || true)
       MEM_VID_MB=$("${SSH_CMD[@]}" "awk '/MemAvailable/ {print int(\$2/1024)}' /proc/meminfo 2>/dev/null || echo -1" 2>/dev/null || echo -1)
       FPS_VID_RAW=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null || true)
       FPS_HUD_JSON="null"
@@ -1752,7 +1753,7 @@ EOF
       fi
     fi
 
-    GLS_FINAL_B64=$("${SSH_CMD[@]}" 'cat /tmp/port-glstats/stats.*.json 2>/dev/null || true' 2>/dev/null | base64 -w0 || true)
+    GLS_FINAL_B64=$("${SSH_CMD[@]}" 'for f in /tmp/port-glstats/stats.*.json; do case "$f" in *.passes.json|*.crash.json) continue;; esac; [ -s "$f" ] && cat "$f" && printf "\n"; done 2>/dev/null || true' 2>/dev/null | base64 -w0 || true)
     rm -rf "$WORKDIR/crashes" && mkdir -p "$WORKDIR/crashes"
     "${SSH_CMD[@]}" 'cd /tmp/port-glstats 2>/dev/null && files=$(ls *.crash.json *.crash.maps 2>/dev/null || true) && [ -n "$files" ] && tar -cf - $files' 2>/dev/null | tar -C "$WORKDIR/crashes" -xf - 2>/dev/null || true
     CRASH_FINAL=$("$BENCH_DIR/analyze-media.py" parse_crash_dir "$WORKDIR/crashes" 2>/dev/null || echo 'null')

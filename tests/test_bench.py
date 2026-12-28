@@ -1700,7 +1700,11 @@ class TestCalibrationAndProbe(unittest.TestCase):
             env = {**os.environ, "LD_PRELOAD": str(so_path), "PM_GLSTATS_DIR": str(out_dir)}
             subprocess.run([str(driver)], env=env, check=True, timeout=10)
 
-            stats_raw = next(out_dir.glob("stats.*.json")).read_text()
+            stats_file = next(
+                p for p in out_dir.glob("stats.*.json")
+                if not p.name.endswith((".passes.json", ".crash.json"))
+            )
+            stats_raw = stats_file.read_text()
             stats = json.loads(stats_raw)
             fr = stats.get("flight_recorder") or []
             kinds = {e["kind"] for e in fr}
