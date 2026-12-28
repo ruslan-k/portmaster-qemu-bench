@@ -14,12 +14,23 @@ from pathlib import Path
 _SPV_MAGIC = 0x07230203
 _SPV_OP_EXT_INST_IMPORT = 11
 _SPV_OP_EXT_INST = 12
+_SPV_OP_ENTRY_POINT = 15
 _SPV_OP_DECORATE = 71
 _SPV_OP_MEMBER_DECORATE = 72
 _SPV_DECORATION_RELAXED_PRECISION = 0
 _SPV_OP_LOOP_MERGE = 246
 _SPV_OP_KILL = 252
 _SPV_OP_DEMOTE = 238
+
+_SPV_EXEC_MODELS = {
+    0: "vertex",
+    1: "tess_control",
+    2: "tess_eval",
+    3: "geometry",
+    4: "fragment",
+    5: "compute",
+    6: "kernel",
+}
 
 _SPV_IMAGE_SAMPLE_OPS = frozenset({87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97})
 _SPV_FLOAT_ALU_OPS = frozenset({127, 129, 131, 133, 136, 139, 141, 142, 143, 144, 145, 146, 148})
@@ -53,7 +64,8 @@ def analyze_spirv_bytes(spv_bytes: bytes, label: str, target_core: str = "Mali-G
     words = struct.unpack(f"{endian}{nwords}I", spv_bytes)
     out["valid_spirv"] = True
 
-    # Pass 1: collect GLSL.std.450 import IDs & RelaxedPrecision (fp16/mediump) decorations
+    # Pass 1: collect OpEntryPoint execution model, GLSL.std.450 import IDs & RelaxedPrecision decorations
+    exec_model = ""
     glsl_ext_ids: set[int] = set()
     relaxed_ids: set[int] = set()
     insts: list[tuple[int, int, int]] = []
@@ -65,7 +77,11 @@ def analyze_spirv_bytes(spv_bytes: bytes, label: str, target_core: str = "Mali-G
         if wcnt <= 0 or idx + wcnt > nwords:
             break
         insts.append((op, idx, wcnt))
-        if op == _SPV_OP_EXT_INST_IMPORT and wcnt >= 3:
+        if op == _SPV_OP_ENTRY_POINT and wcnt >= 3:
+            em = _SPV_EXEC_MODELS.get(words[idx + 1], "")
+            if em == "fragment" or not exec_model:
+                exec_model = em
+        elif op == _SPV_OP_EXT_INST_IMPORT and wcnt >= 3:
             res_id = words[idx + 1]
             raw_str = struct.pack(f"{endian}{wcnt - 2}I", *words[idx + 2 : idx + wcnt])
             name = raw_str.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
@@ -116,7 +132,7 @@ def analyze_spirv_bytes(spv_bytes: bytes, label: str, target_core: str = "Mali-G
         + (6.0 if has_discard else 0.0),
         1,
     )
-    is_frag = label.endswith(".frag") or label.endswith(":frag")
+    is_frag = (exec_model == "fragment") or label.endswith(".frag") or label.endswith(":frag")
     cost_budget = 36.0 if "G31" in (target_core or "") else 48.0
     reasons: list[str] = []
     if is_frag:
@@ -134,6 +150,7 @@ def analyze_spirv_bytes(spv_bytes: bytes, label: str, target_core: str = "Mali-G
             reasons.append(f"cost({cost})>=budget({cost_budget})")
 
     out.update({
+        "execution_model": exec_model or ("fragment" if is_frag else "unknown"),
         "tex_samples": tex_samples,
         "loops": loops,
         "transcendentals": transcendentals,
@@ -155,7 +172,7 @@ def _extract_shader_stages(shader_dir: Path, tmp_dir: Path) -> list[tuple[str, P
     for p in sorted(shader_dir.iterdir()):
         if not p.is_file():
             continue
-        if p.suffix in (".vert", ".frag"):
+        if p.suffix in (".vert", ".frag", ".spv"):
             stages.append((p.name, p))
         elif p.suffix == ".shader_test":
             text = p.read_text(errors="replace")
@@ -341,18 +358,7 @@ def analyze_shaders(
     elif kind in ("malioc", "glslang") and glslang:
         validator = "glslangValidator"
     else:
-        return {
-            "validator": "none",
-            "validator_spec": spec,
-            "target_core": target,
-            "shaders_checked": 0,
-            "shader_errors": len(runtime_failed),
-            "runtime_failed_shaders": runtime_failed,
-            "fillrate_bottleneck_1080p_risk": False,
-            "heavy_fragment_shaders": [],
-            "stack_spilling_shaders": [],
-            "diagnostics": "\n".join(rt_diag[:20]),
-        }
+        validator = "spirv-only"
 
     errors = len(runtime_failed)
     checked = 0
@@ -366,6 +372,26 @@ def analyze_shaders(
         stages = _extract_shader_stages(shader_dir, tmp_p)
         for label, spath in stages:
             if label.startswith("failed_shader_"):
+                continue
+            if spath.suffix == ".spv":
+                checked += 1
+                spv_info = analyze_spirv_bytes(spath.read_bytes(), label, target_core=target)
+                if spv_info["valid_spirv"]:
+                    spirv_analyzed += 1
+                    if spv_info["heavy_risk"]:
+                        spirv_heavy.append({
+                            "shader": label,
+                            "execution_model": spv_info.get("execution_model", "fragment"),
+                            "tex_samples": spv_info["tex_samples"],
+                            "loops": spv_info["loops"],
+                            "transcendentals": spv_info["transcendentals"],
+                            "has_discard": spv_info["has_discard"],
+                            "fp16_ratio": spv_info["fp16_ratio"],
+                            "est_mali_cost": spv_info["est_mali_cost"],
+                            "reasons": spv_info["reasons"],
+                        })
+                continue
+            if validator == "spirv-only":
                 continue
             checked += 1
             if kind == "glslang" and target == "es":
@@ -431,7 +457,7 @@ def analyze_shaders(
                             })
 
     return {
-        "validator": validator,
+        "validator": "none" if (validator == "spirv-only" and spirv_analyzed == 0) else validator,
         "validator_spec": spec,
         "target_core": target,
         "shaders_checked": checked,

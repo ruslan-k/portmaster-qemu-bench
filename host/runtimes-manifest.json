@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "source": "Official PortsMaster/PortMaster-New & PortsMaster/PortMaster-Runtime GitHub Releases",
+  "runtimes": {
+    "popular": {
+      "kind": "zip_bundle",
+      "file_name": "runtimes.popular.aarch64.zip",
+      "url": "https://github.com/PortsMaster/PortMaster-New/releases/download/2026-07-15_0750/runtimes.popular.aarch64.zip",
+      "md5": "6bd3bac373b97b0e4130d4d5275959ff",
+      "size": 644376025,
+      "includes": [
+        "weston_pkg_0.2.squashfs",
+        "frt_3.5.2.squashfs",
+        "mono-6.12.0.122-aarch64.squashfs",
+        "gmtoolkit.squashfs",
+        "dotnet-8.0.12.squashfs",
+        "zulu17.54.21-ca-jre17.0.13-linux.squashfs",
+        "godot_4.3.squashfs",
+        "godot_4.2.2.squashfs",
+        "pyxel_2.2.8_python_3.11.squashfs"
+      ]
+    },
+    "frt_3.5.2": {
+      "kind": "squashfs",
+      "file_name": "frt_3.5.2.squashfs",
+      "url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/frt_3.5.2.squashfs",
+      "md5_url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/frt_3.5.2.squashfs.md5",
+      "size": 12775424
+    },
+    "frt_3.6": {
+      "kind": "squashfs",
+      "file_name": "frt_3.6.squashfs",
+      "url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/frt_3.6.squashfs",
+      "md5_url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/frt_3.6.squashfs.md5",
+      "size": 12324864
+    },
+    "mono": {
+      "kind": "squashfs",
+      "file_name": "mono-6.12.0.122-aarch64.squashfs",
+      "url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/mono-6.12.0.122-aarch64.squashfs",
+      "md5_url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/mono-6.12.0.122-aarch64.squashfs.md5",
+      "size": 262057984
+    },
+    "pyxel": {
+      "kind": "squashfs",
+      "file_name": "pyxel_2.2.8_python_3.11.squashfs",
+      "url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/pyxel_2.2.8_python_3.11.squashfs",
+      "md5_url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/pyxel_2.2.8_python_3.11.squashfs.md5",
+      "size": 37130240
+    },
+    "zulu17": {
+      "kind": "squashfs",
+      "file_name": "zulu17.54.21-ca-jre17.0.13-linux.squashfs",
+      "url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/zulu17.54.21-ca-jre17.0.13-linux.squashfs",
+      "md5_url": "https://github.com/PortsMaster/PortMaster-Runtime/releases/download/runtimes/zulu17.54.21-ca-jre17.0.13-linux.squashfs.md5",
+      "size": 46895104
+    }
+  }
+}

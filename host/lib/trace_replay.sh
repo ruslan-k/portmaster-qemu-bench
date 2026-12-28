@@ -329,3 +329,143 @@ MAPEOF
   jq -n --arg prof "$PROFILE" --arg tp "$TCG_PROF" --arg ls "$LAUNCH_SH" --argjson res "$TCG_RES" \
     '{profile: $prof, tcg_profile: $tp, launch_script: $ls} + $res'
 }
+
+cmd_session_test_res() {
+  local PROFILE_ARG="${1:?profile required}"
+  local ARCHIVE="${2:?archive or port_disk:name required}"
+  local LAUNCH_SH="${3:?launch_script required}"
+  local OVERRIDE_RES="${4:?override_res WxH required (e.g. 720x720)}"
+  local INPUT_SEQ="${5:-sleep 3; tap START 150; sleep 2}"
+  local BOOT_WAIT="${6:-5}"
+  load_profile "$PROFILE_ARG"
+
+  if [[ ! "$OVERRIDE_RES" =~ ^([0-9]{3,4})x([0-9]{3,4})$ ]]; then
+    echo "Invalid override_res: $OVERRIDE_RES (expected WxH, e.g. 720x720)" >&2
+    exit 1
+  fi
+  local OVR_W="${BASH_REMATCH[1]}"
+  local OVR_H="${BASH_REMATCH[2]}"
+  DISPLAY_WIDTH="$OVR_W"
+  DISPLAY_HEIGHT="$OVR_H"
+
+  SLOT=48
+  exec 9>"$LOCKDIR/slot-${SLOT}.lock"
+  flock 9
+  WORKDIR="/dev/shm/pm-${PROFILE}-slot-${SLOT}"
+  SSH_PORT=$((SSH_PORT_BASE + SLOT))
+  SSH_CMD=(ssh "${SSH_BASE[@]}" -p "${SSH_PORT}" root@127.0.0.1)
+
+  cleanup_res_slot() {
+    [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+    sleep 0.2
+    cleanup_slot_cgroup
+    rm -rf "$WORKDIR"
+    exec 9>&- 2>/dev/null || true
+  }
+  trap cleanup_res_slot EXIT
+
+  PM_OVERRIDE_RES="$OVERRIDE_RES" "$BENCH_DIR/start-slot.sh" "$SLOT" accurate "$PROFILE" 9>&-
+  local BOOT_OK=0
+  for _ in $(seq 1 90); do
+    if "${SSH_CMD[@]}" "true" 2>/dev/null; then
+      BOOT_OK=1; break
+    fi
+    sleep 1
+  done
+  if (( BOOT_OK == 0 )); then
+    echo '{"ok":false,"error":"Cold override_res VM failed to boot within timeout"}'
+    exit 0
+  fi
+  if [[ -n "${GUEST_WAYLAND_DISPLAY:-}" ]]; then
+    for _ in $(seq 1 25); do
+      "${SSH_CMD[@]}" "test -S '${GUEST_XDG_RUNTIME_DIR}/${GUEST_WAYLAND_DISPLAY}'" 2>/dev/null && break
+      sleep 1
+    done
+  fi
+  local PREP_CMD="${PROFILE_PREPARE_CMD:-}"
+  if [[ -z "$PREP_CMD" && -n "${GUEST_LAUNCHER_SVC:-}" ]]; then
+    PREP_CMD="systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true"
+  fi
+  "${SSH_CMD[@]}" "${PREP_CMD:-true}; mkdir -p '${GUEST_PORTS_DIR}'"
+
+  if [[ "$ARCHIVE" == port_disk:* ]]; then
+    local DISK_NAME="${ARCHIVE#port_disk:}"
+    local BACKING="$BENCH_DIR/port-disks/${DISK_NAME}.qcow2"
+    if [[ ! -f "$BACKING" ]]; then
+      echo "Cached port disk not found: $BACKING" >&2
+      exit 1
+    fi
+    qemu-img create -q -f qcow2 -b "$BACKING" -F qcow2 "$WORKDIR/game.qcow2"
+    "$BENCH_DIR/analyze-media.py" qmp_hotplug_scsi "$WORKDIR/qmp.sock" "$WORKDIR/game.qcow2" sdcard_io >/dev/null
+    local ROMS_ROOT ROMS_ROOT_Q
+    ROMS_ROOT="$(dirname "$GUEST_PORTS_DIR")"
+    ROMS_ROOT_Q="$(printf '%q' "$ROMS_ROOT")"
+    "${SSH_CMD[@]}" "
+      for _ in \$(seq 1 30); do [ -b /dev/sda ] && break; sleep 0.1; done
+      modprobe exfat 2>/dev/null || true
+      for _ in 1 2 3; do umount -l ${ROMS_ROOT_Q} 2>/dev/null || break; done
+      mkdir -p ${ROMS_ROOT_Q}
+      mount -t exfat -o umask=000 /dev/sda ${ROMS_ROOT_Q}
+    "
+  else
+    cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/') && sync"
+  fi
+
+  local ENV_OVR_B64
+  ENV_OVR_B64=$(printf 'export DISPLAY_WIDTH=%s\nexport DISPLAY_HEIGHT=%s\n' "$OVR_W" "$OVR_H" | base64 -w0)
+  echo "$LAUNCH_SH" > "$WORKDIR/launch_sh.name"
+  launch_guest_port "$LAUNCH_SH" "$ENV_OVR_B64"
+  sleep "$BOOT_WAIT"
+  qmp_shot "$WORKDIR" "$WORKDIR/res_boot.png"
+
+  if [[ -n "$INPUT_SEQ" ]]; then
+    run_step_actions "$INPUT_SEQ" 0 || true
+  fi
+  qmp_shot "$WORKDIR" "$WORKDIR/res_ingame.png"
+
+  local VID_JSON GLSTATS_RAW GLSTATS_JSON HOTKEY_OK=false
+  VID_JSON=$("$BENCH_DIR/analyze-media.py" video "$WORKDIR/res_boot.png" "$WORKDIR/res_ingame.png" "$OVR_W" "$OVR_H" 2>/dev/null || echo '{}')
+  VID_JSON=$(sanitize_json "$VID_JSON" '{}')
+  GLSTATS_RAW=$("${SSH_CMD[@]}" "for gf in /tmp/port-glstats/stats.*.json; do case \"\$gf\" in *.passes.json|*.crash.json) continue ;; esac; [ -s \"\$gf\" ] && cat \"\$gf\" && echo; done" 2>/dev/null || true)
+  GLSTATS_JSON="null"
+  if [[ -n "$GLSTATS_RAW" ]]; then
+    GLSTATS_JSON=$(printf '%s' "$GLSTATS_RAW" | "$BENCH_DIR/analyze-media.py" glstats - -1 "${UMA_VRAM_TAX_MB:-0}" "${QEMU_RAM_MB:-0}" 1 "${MALI_CORE:-}" 2>/dev/null || echo 'null')
+    GLSTATS_JSON=$(sanitize_json "$GLSTATS_JSON" 'null')
+  fi
+
+  vpad_send_quick "chord ${EXIT_HOTKEY:-SELECT START} 300"
+  sleep 2
+  local ALIVE_AFTER
+  ALIVE_AFTER=$("${SSH_CMD[@]}" "p=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [ \"\$p\" -gt 0 ] && kill -0 \"\$p\" 2>/dev/null && echo 1 || echo 0" 2>/dev/null || echo 0)
+  [[ "$ALIVE_AFTER" == "0" ]] && HOTKEY_OK=true
+
+  local B1="" B2=""
+  [[ -s "$WORKDIR/res_boot.png" ]] && B1=$(base64 -w0 "$WORKDIR/res_boot.png" 2>/dev/null || true)
+  [[ -s "$WORKDIR/res_ingame.png" ]] && B2=$(base64 -w0 "$WORKDIR/res_ingame.png" 2>/dev/null || true)
+
+  jq -n \
+    --arg prof "$PROFILE" \
+    --arg ls "$LAUNCH_SH" \
+    --arg ores "$OVERRIDE_RES" \
+    --argjson w "$OVR_W" \
+    --argjson h "$OVR_H" \
+    --argjson vid "$VID_JSON" \
+    --argjson gs "$GLSTATS_JSON" \
+    --argjson hok "$HOTKEY_OK" \
+    --arg b1 "$B1" \
+    --arg b2 "$B2" \
+    '{
+      ok: true,
+      profile: $prof,
+      launch_script: $ls,
+      override_res: $ores,
+      display_width: $w,
+      display_height: $h,
+      hotkey_exit_ok: $hok,
+      video: $vid,
+      gl_stats: $gs,
+      viewport_clip_risk: (($gs.viewport_clip_risk // false) or (($vid.resolution_ok // true) == false)),
+      viewport_unscaled_risk: ($gs.viewport_unscaled_risk // false),
+      frames_b64: ([$b1, $b2] | map(select(length > 0)))
+    }'
+}

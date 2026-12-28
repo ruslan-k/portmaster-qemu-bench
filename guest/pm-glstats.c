@@ -24,10 +24,12 @@
 #undef _FILE_OFFSET_BITS
 #endif
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -36,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include "pm-glstats-trace.h"
@@ -63,7 +66,16 @@ typedef void    *pm_VkQueue;
 typedef void    *pm_VkCommandBuffer;
 typedef uint64_t pm_VkDeviceMemory;
 typedef uint64_t pm_VkImage;
+typedef uint64_t pm_VkShaderModule;
 typedef void   (*pm_PFN_vkVoidFunction)(void);
+
+typedef struct {
+    uint32_t        sType;
+    const void     *pNext;
+    uint32_t        flags;
+    size_t          codeSize;
+    const uint32_t *pCode;
+} pm_VkShaderModuleCreateInfo;
 
 typedef struct {
     uint32_t    sType;
@@ -298,6 +310,12 @@ static uint64_t g_vk_late_pipelines      = 0;
 static uint64_t g_exfat_symlinks         = 0;
 static uint64_t g_exfat_bad_names        = 0;
 static char     g_exfat_sample[ENOENT_PATH_MAX] = "";
+static uint64_t g_net_call_attempts      = 0;
+static uint32_t g_fr_cat_net             = 0;
+static uint64_t g_vk_spv_dumped          = 0;
+static pthread_mutex_t g_vk_spv_lock     = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_vk_spv_hashes[64];
+static uint32_t g_vk_spv_hash_count      = 0;
 
 static uint32_t g_max_tex_dim      = 0;
 static uint64_t g_desktop_tex_s3tc = 0;
@@ -398,6 +416,8 @@ static int (*real_openat)(int, const char *, int, ...) = NULL;
 static FILE *(*real_fopen)(const char *, const char *) = NULL;
 static int (*real_symlink)(const char *, const char *) = NULL;
 static int (*real_symlinkat)(const char *, int, const char *) = NULL;
+static int (*real_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
+static int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
 #if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
 static int (*real_open64)(const char *, int, ...) = NULL;
 static int (*real_openat64)(int, const char *, int, ...) = NULL;
@@ -465,6 +485,7 @@ static pm_VkResult (*real_vkGetPhysicalDeviceImageFormatProperties2)(pm_VkPhysic
 static pm_VkResult (*real_vkGetPhysicalDeviceImageFormatProperties2KHR)(pm_VkPhysicalDevice, const pm_VkPhysicalDeviceImageFormatInfo2 *, void *) = NULL;
 static pm_VkResult (*real_vkCreateGraphicsPipelines)(pm_VkDevice, uint64_t, uint32_t, const void *, const void *, uint64_t *) = NULL;
 static pm_VkResult (*real_vkCreateComputePipelines)(pm_VkDevice, uint64_t, uint32_t, const void *, const void *, uint64_t *) = NULL;
+static pm_VkResult (*real_vkCreateShaderModule)(pm_VkDevice, const pm_VkShaderModuleCreateInfo *, const void *, pm_VkShaderModule *) = NULL;
 static pm_VkResult (*real_vkCreateImage)(pm_VkDevice, const pm_VkImageCreateInfoPrefix *, const void *, pm_VkImage *) = NULL;
 static pm_VkResult (*real_vkAllocateMemory)(pm_VkDevice, const pm_VkMemoryAllocateInfo *, const void *, pm_VkDeviceMemory *) = NULL;
 static void (*real_vkFreeMemory)(pm_VkDevice, pm_VkDeviceMemory, const void *) = NULL;
@@ -1050,7 +1071,9 @@ static void flush_stats_locked(void) {
     uint64_t exfat_chk = __atomic_load_n(&g_exfat_symlinks, __ATOMIC_RELAXED) + __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
     uint64_t sh_err_chk = __atomic_load_n(&g_shader_compile_errors, __ATOMIC_RELAXED) + __atomic_load_n(&g_shader_link_errors, __ATOMIC_RELAXED);
     uint64_t pre_vram_chk = __atomic_load_n(&g_last_preframe_vram_flush, __ATOMIC_RELAXED);
-    if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk && exfat_chk == 0 && sh_err_chk == 0 && pre_vram_chk == 0)) return;
+    uint64_t net_chk = __atomic_load_n(&g_net_call_attempts, __ATOMIC_RELAXED);
+    uint64_t spv_chk = __atomic_load_n(&g_vk_spv_dumped, __ATOMIC_RELAXED);
+    if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk && exfat_chk == 0 && sh_err_chk == 0 && pre_vram_chk == 0 && net_chk == 0 && spv_chk == 0)) return;
     load_comm_once();
 
     uint64_t tex_b, buf_b, rb_b, vk_tot_b, vk_map_b, vk_peak_b, peak_b;
@@ -1104,6 +1127,8 @@ static void flush_stats_locked(void) {
     uint64_t vk_pso_lt = __atomic_load_n(&g_vk_late_pipelines, __ATOMIC_RELAXED);
     uint64_t ex_sym    = __atomic_load_n(&g_exfat_symlinks, __ATOMIC_RELAXED);
     uint64_t ex_bad    = __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
+    uint64_t net_cnt   = __atomic_load_n(&g_net_call_attempts, __ATOMIC_RELAXED);
+    uint64_t vk_spv    = __atomic_load_n(&g_vk_spv_dumped, __ATOMIC_RELAXED);
 
     char gl_ver_copy[64];
     pthread_mutex_lock(&g_ext_lock);
@@ -1138,6 +1163,7 @@ static void flush_stats_locked(void) {
         "\"late_shader_compiles\":%llu,\"late_program_links\":%llu,"
         "\"vk_pipelines_total\":%llu,\"vk_late_pipelines\":%llu,"
         "\"exfat_symlinks\":%llu,\"exfat_bad_names\":%llu,"
+        "\"net_call_attempts\":%llu,\"vk_spv_dumped\":%llu,"
         "\"mali_strict\":%s,\"mali_masked_exts\":%u,\"mali_masked_comp_fmts\":%u,\"mali_vk_bc_masked\":%u,"
         "\"surface_w\":%d,\"surface_h\":%d,\"fbo0_vp\":[%d,%d,%d,%d],"
         "\"uma_vram_mb\":%.1f,\"uma_vram_peak_mb\":%.1f,"
@@ -1159,6 +1185,7 @@ static void flush_stats_locked(void) {
         (unsigned long long)sh_late, (unsigned long long)pr_late,
         (unsigned long long)vk_pso, (unsigned long long)vk_pso_lt,
         (unsigned long long)ex_sym, (unsigned long long)ex_bad,
+        (unsigned long long)net_cnt, (unsigned long long)vk_spv,
         g_mali_strict ? "true" : "false", masked_exts, masked_cfmt,
         __atomic_load_n(&g_vk_bc_masked, __ATOMIC_RELAXED),
         (int)g_surf_w, (int)g_surf_h,
@@ -1364,7 +1391,9 @@ static void pm_glstats_fini(void) {
     uint64_t d_gl_rej = __atomic_load_n(&g_desktop_gl_rejected, __ATOMIC_RELAXED);
     int d_gl_ctx = __atomic_load_n(&g_desktop_gl_context, __ATOMIC_RELAXED);
     uint64_t exfat_cnt = __atomic_load_n(&g_exfat_symlinks, __ATOMIC_RELAXED) + __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
-    if (g_out_dir && (g_frames > 0 || d_gl_rej > 0 || d_gl_ctx || exfat_cnt > 0)) {
+    uint64_t net_cnt = __atomic_load_n(&g_net_call_attempts, __ATOMIC_RELAXED);
+    uint64_t spv_cnt = __atomic_load_n(&g_vk_spv_dumped, __ATOMIC_RELAXED);
+    if (g_out_dir && (g_frames > 0 || d_gl_rej > 0 || d_gl_ctx || exfat_cnt > 0 || net_cnt > 0 || spv_cnt > 0)) {
         pthread_mutex_lock(&g_stat_lock);
         flush_stats_locked();
         pthread_mutex_unlock(&g_stat_lock);
@@ -1404,6 +1433,7 @@ static void *intercept_symbol(const char *procname, void *real_p) {
         HOOK_PROC(vkGetPhysicalDeviceImageFormatProperties2KHR);
         HOOK_PROC(vkCreateGraphicsPipelines);
         HOOK_PROC(vkCreateComputePipelines);
+        HOOK_PROC(vkCreateShaderModule);
         HOOK_PROC(vkCreateImage);
         HOOK_PROC(vkAllocateMemory);
         HOOK_PROC(vkFreeMemory);

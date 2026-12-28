@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller v4.15 (runs inside distrobox pm-lab or Linux host)
+# Multi-profile interactive session controller v4.16 (runs inside distrobox pm-lab or Linux host)
 # Usage:
 #   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0] [strict_input=0]
 #   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
@@ -9,6 +9,7 @@
 #   session-ctl.sh inspect-passes <session_id>
 #   session-ctl.sh debug-hang <session_id>
 #   session-ctl.sh profile-tcg <profile> <archive_or_port_disk> <launch_sh> [tcg_profile=rk3326-cache] [trace_ref=""] [boot_wait=5] [run_sec=4]
+#   session-ctl.sh test-res <profile> <archive_or_port_disk> <launch_sh> <override_res> [input_seq] [boot_wait=5]
 #   session-ctl.sh patch <session_id> <tar_gz_path>
 #   session-ctl.sh exec <session_id> <command_b64>
 #   session-ctl.sh relaunch <session_id> [boot_wait=5] [frame_mode=compact]
@@ -1009,6 +1010,10 @@ EOF
 
   profile-tcg)
     cmd_session_profile_tcg "$@"
+    ;;
+
+  test-res)
+    cmd_session_test_res "$@"
     ;;
 
   *)

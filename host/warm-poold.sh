@@ -15,6 +15,10 @@ if [[ ! -f "$PROFILE_FILE" ]]; then
 fi
 # shellcheck disable=SC1090
 source "$PROFILE_FILE"
+if [[ -f "$BENCH_DIR/lib/core.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$BENCH_DIR/lib/core.sh"
+fi
 
 DEFAULT_SLOTS=$([[ "$MODE" == "accurate" ]] && echo "$MAX_SLOTS_ACCURATE" || echo "$MAX_SLOTS_SMOKE")
 MAX_SLOTS="${3:-$DEFAULT_SLOTS}"
@@ -24,6 +28,11 @@ mkdir -p "$LOCKDIR"
 SSH_OPTS=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=3)
 
 while true; do
+  ROTATED_THIS_CYCLE=0
+  CUR_BOOT_SIG=""
+  if declare -F compute_slot_boot_sig >/dev/null 2>&1; then
+    CUR_BOOT_SIG=$(compute_slot_boot_sig "$PROFILE" 2>/dev/null || true)
+  fi
   for s in $(seq 1 "$MAX_SLOTS"); do
     WORKDIR="/dev/shm/pm-${PROFILE}-slot-${s}"
     SSH_PORT=$((SSH_PORT_BASE + s))
@@ -31,8 +40,19 @@ while true; do
     exec 9>"$LOCKDIR/slot-${s}.lock"
     if flock -n 9; then
       if [[ -f "$WORKDIR/READY" && -f "$WORKDIR/qemu.pid" ]] && kill -0 "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null; then
-        exec 9>&-
-        continue
+        SLOT_SIG=$(cat "$WORKDIR/boot.sig" 2>/dev/null || true)
+        if [[ -n "$CUR_BOOT_SIG" && "$SLOT_SIG" != "$CUR_BOOT_SIG" && ! -f "$WORKDIR/session.id" && "$ROTATED_THIS_CYCLE" -eq 0 && "${PM_DISABLE_AUTO_ROTATE:-0}" != "1" ]]; then
+          echo "[warm-poold:${PROFILE}] Lazy-rotating stale READY slot $s (sig ${SLOT_SIG:-none} -> ${CUR_BOOT_SIG})" >&2
+          kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+          sleep 0.2
+          SLOT="$s"
+          declare -F cleanup_slot_cgroup >/dev/null 2>&1 && cleanup_slot_cgroup || true
+          rm -rf "$WORKDIR"
+          ROTATED_THIS_CYCLE=1
+        else
+          exec 9>&-
+          continue
+        fi
       fi
       # Reap orphaned interactive sessions whose lease watchdog died or whose heartbeat expired (> ORPHAN_TTL_SEC)
       if [[ -f "$WORKDIR/session.id" ]]; then

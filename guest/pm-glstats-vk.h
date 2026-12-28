@@ -146,6 +146,52 @@ pm_VkResult vkCreateComputePipelines(pm_VkDevice device, uint64_t cache, uint32_
     return real_vkCreateComputePipelines ? real_vkCreateComputePipelines(device, cache, count, pCreateInfos, pAllocator, pPipelines) : -1;
 }
 
+static void pm_vk_dump_spirv_module(const uint32_t *code, size_t code_size) {
+    if (!code || code_size < 20u || (code_size & 3u) != 0u || code_size > (2u * 1024u * 1024u)) return;
+    if (code[0] != 0x07230203u) return;
+
+    /* FNV-1a 64-bit hash to deduplicate identical SPIR-V modules across pipelines */
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t *bytes = (const uint8_t *)code;
+    for (size_t i = 0; i < code_size; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= 1099511628211ULL;
+    }
+
+    pthread_mutex_lock(&g_vk_spv_lock);
+    if (g_vk_spv_hash_count >= 64u) {
+        pthread_mutex_unlock(&g_vk_spv_lock);
+        return;
+    }
+    for (uint32_t i = 0; i < g_vk_spv_hash_count; i++) {
+        if (g_vk_spv_hashes[i] == h) {
+            pthread_mutex_unlock(&g_vk_spv_lock);
+            return;
+        }
+    }
+    g_vk_spv_hashes[g_vk_spv_hash_count++] = h;
+    pthread_mutex_unlock(&g_vk_spv_lock);
+
+    pthread_mutex_lock(&g_sh_lock);
+    pm_sh_init_once_locked();
+    if (g_sh_dump_mode >= 2 && g_sh_dump_dir[0]) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/vk_mod_%d_%016llx.spv",
+                 g_sh_dump_dir, (int)getpid(), (unsigned long long)h);
+        pm_sh_write_file_raw(path, (const char *)code, code_size);
+        __atomic_fetch_add(&g_vk_spv_dumped, 1ULL, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&g_sh_lock);
+}
+
+pm_VkResult vkCreateShaderModule(pm_VkDevice device, const pm_VkShaderModuleCreateInfo *pCreateInfo, const void *pAllocator, pm_VkShaderModule *pShaderModule) {
+    RESOLVE_VK(vkCreateShaderModule);
+    if (stats_enabled() && pCreateInfo && pCreateInfo->pCode && pCreateInfo->codeSize >= 20u) {
+        pm_vk_dump_spirv_module(pCreateInfo->pCode, pCreateInfo->codeSize);
+    }
+    return real_vkCreateShaderModule ? real_vkCreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule) : -1;
+}
+
 pm_VkResult vkCreateImage(pm_VkDevice device, const pm_VkImageCreateInfoPrefix *pCreateInfo, const void *pAllocator, pm_VkImage *pImage) {
     RESOLVE_VK(vkCreateImage);
     if (!real_vkCreateImage) return -1;
@@ -338,6 +384,7 @@ static pm_PFN_vkVoidFunction intercept_vk_proc(const char *pName, void *real_p) 
     HOOK_VK_PROC(vkGetPhysicalDeviceImageFormatProperties2KHR);
     HOOK_VK_PROC(vkCreateGraphicsPipelines);
     HOOK_VK_PROC(vkCreateComputePipelines);
+    HOOK_VK_PROC(vkCreateShaderModule);
     HOOK_VK_PROC(vkCreateImage);
     HOOK_VK_PROC(vkAllocateMemory);
     HOOK_VK_PROC(vkFreeMemory);

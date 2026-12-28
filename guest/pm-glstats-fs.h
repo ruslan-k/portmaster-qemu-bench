@@ -335,5 +335,66 @@ FILE *fopen64(const char *pathname, const char *mode) {
 }
 #endif
 
+/* ---- Offline handheld audit: non-local DNS/TCP call attempts (zero overhead on AF_UNIX / loopback) ---- */
+
+static int pm_is_local_host_str(const char *node) {
+    if (!node || node[0] == '\0') return 1;
+    if (strcmp(node, "localhost") == 0 || strcmp(node, "127.0.0.1") == 0 ||
+        strcmp(node, "::1") == 0 || strcmp(node, "0.0.0.0") == 0 || strcmp(node, "::") == 0) {
+        return 1;
+    }
+    if (strncmp(node, "127.", 4) == 0) return 1;
+    return 0;
+}
+
+int getaddrinfo(const char *node, const char *service,
+                const struct addrinfo *hints, struct addrinfo **res) {
+    RESOLVE_LIBC(getaddrinfo);
+    if (stats_enabled() && !pm_is_local_host_str(node)) {
+        __atomic_fetch_add(&g_net_call_attempts, 1, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&g_fr_cat_net, 1, __ATOMIC_RELAXED) < 8u) {
+            pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                         "NET_CALL_ATTEMPT", __builtin_extract_return_addr(__builtin_return_address(0)),
+                         "getaddrinfo(%s:%s)", node, service ? service : "");
+        }
+    }
+    if (!real_getaddrinfo) return EAI_SYSTEM;
+    return real_getaddrinfo(node, service, hints, res);
+}
+
+int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    RESOLVE_LIBC(connect);
+    if (stats_enabled() && addr != NULL) {
+        if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+            uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+            if (ip_h != 0u && (ip_h >> 24) != 127u) {
+                __atomic_fetch_add(&g_net_call_attempts, 1, __ATOMIC_RELAXED);
+                if (__atomic_fetch_add(&g_fr_cat_net, 1, __ATOMIC_RELAXED) < 8u) {
+                    char ipbuf[INET_ADDRSTRLEN] = "?";
+                    inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
+                    pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                                 "NET_CALL_ATTEMPT", __builtin_extract_return_addr(__builtin_return_address(0)),
+                                 "connect(%s:%u)", ipbuf, (unsigned)ntohs(sin->sin_port));
+                }
+            }
+        } else if (addr->sa_family == AF_INET6 && addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+            if (!IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) && !IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
+                __atomic_fetch_add(&g_net_call_attempts, 1, __ATOMIC_RELAXED);
+                if (__atomic_fetch_add(&g_fr_cat_net, 1, __ATOMIC_RELAXED) < 8u) {
+                    char ipbuf[INET6_ADDRSTRLEN] = "?";
+                    inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf));
+                    pm_fr_record((uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED),
+                                 "NET_CALL_ATTEMPT", __builtin_extract_return_addr(__builtin_return_address(0)),
+                                 "connect([%s]:%u)", ipbuf, (unsigned)ntohs(sin6->sin6_port));
+                }
+            }
+        }
+    }
+    if (!real_connect) { errno = ENOSYS; return -1; }
+    return real_connect(sockfd, addr, addrlen);
+}
+
 
 #endif /* PM_GLSTATS_FS_H */

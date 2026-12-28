@@ -33,6 +33,14 @@ if [[ -n "${PM_TCG_PROFILE:-}" && "${HOST_CORES_PER_SLOT:-1}" -lt 4 ]]; then
   HOST_CORE_OFFSET="0"
 fi
 
+# Optional cold-boot resolution override (e.g. PM_OVERRIDE_RES=720x720 for 1:1 RG CubeXX/RGB30
+# or 720x480 for 3:2 RG34XX) without spinning up a permanent warm pool.
+if [[ "${PM_OVERRIDE_RES:-}" =~ ^([0-9]{3,4})x([0-9]{3,4})$ ]]; then
+  DISPLAY_WIDTH="${BASH_REMATCH[1]}"
+  DISPLAY_HEIGHT="${BASH_REMATCH[2]}"
+  KERNEL_APPEND="$(printf '%s' "$KERNEL_APPEND" | sed -E 's/(^| )video=Virtual-1:[^ ]+//g') video=Virtual-1:${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}@60"
+fi
+
 BASEDIR="$BENCH_DIR/base/${PROFILE}"
 if [[ ! -d "$BASEDIR" && "$PROFILE" == "r36s-archr" && -d "$BENCH_DIR/base" ]]; then
   BASEDIR="$BENCH_DIR/base"
@@ -48,6 +56,12 @@ if [[ -f "$WORKDIR/qemu.pid" ]]; then
 fi
 rm -rf "$WORKDIR"
 mkdir -p "$WORKDIR/shaders"
+[[ -n "${PM_OVERRIDE_RES:-}" ]] && printf '%s\n' "$PM_OVERRIDE_RES" > "$WORKDIR/override_res"
+if [[ -z "${PM_OVERRIDE_RES:-}" && -z "${PM_TCG_PROFILE:-}" && -f "$BENCH_DIR/lib/core.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$BENCH_DIR/lib/core.sh"
+  compute_slot_boot_sig "$PROFILE" > "$WORKDIR/boot.sig" 2>/dev/null || true
+fi
 
 # Instant CoW qcow2 overlays inside /dev/shm tmpfs
 qemu-img create -q -f qcow2 -b "$BASEDIR/sys-golden.qcow2" -F qcow2 "$WORKDIR/sys.qcow2"
@@ -119,6 +133,11 @@ fi
 DTB_PATH="$BASEDIR/virt-device.dtb"
 [[ ! -f "$DTB_PATH" && -f "$BASEDIR/virt-r36s.dtb" ]] && DTB_PATH="$BASEDIR/virt-r36s.dtb"
 
+# Offline-first SLIRP isolation: blocks guest outbound Internet/DNS (reproducing real offline handhelds
+# and sandboxing unknown port binaries) while preserving incoming host->guest SSH port forwarding.
+NET_RESTRICT=",restrict=on"
+[[ "${PM_ALLOW_NET:-${PROFILE_ALLOW_NET:-0}}" == "1" ]] && NET_RESTRICT=""
+
 QEMU_ARGS=(
   -name "pm-${PROFILE}-slot-${SLOT}"
   "${MACHINE_ARGS[@]}"
@@ -145,7 +164,7 @@ QEMU_ARGS=(
   -gdb "unix:$WORKDIR/gdb.sock,server=on,wait=off"
   -audiodev "wav,id=snd0,path=$WORKDIR/audio.wav,timer-period=4000"
   -device ich9-intel-hda -device hda-duplex,audiodev=snd0
-  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
+  -netdev "user,id=net0${NET_RESTRICT},hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
   -device virtio-net-pci,netdev=net0,romfile=
   -serial "file:$WORKDIR/console.log"
   -daemonize

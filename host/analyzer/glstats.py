@@ -45,6 +45,8 @@ def parse_glstats(
                 or bool(obj.get("desktop_gl_context"))
                 or int(obj.get("exfat_symlinks") or 0) > 0
                 or int(obj.get("exfat_bad_names") or 0) > 0
+                or int(obj.get("net_call_attempts") or 0) > 0
+                or int(obj.get("vk_spv_dumped") or 0) > 0
             ):
                 entries.append(obj)
         except Exception:
@@ -90,6 +92,8 @@ def parse_glstats(
     exfat_sym = int(primary.get("exfat_symlinks") or 0)
     exfat_bad = int(primary.get("exfat_bad_names") or 0)
     exfat_sample = str(primary.get("exfat_sample") or "")
+    net_calls = int(primary.get("net_call_attempts") or 0)
+    vk_spv_dumped = int(primary.get("vk_spv_dumped") or 0)
     # Merge critical risk flags across all non-compositor child PIDs (e.g. splash -> crashed main binary)
     case_mm_seen: set[tuple[str, str]] = set()
     case_mm: list[dict] = []
@@ -103,6 +107,8 @@ def parse_glstats(
                 desktop_gl_rejected += int(entry.get("desktop_gl_rejected") or 0)
             exfat_sym += int(entry.get("exfat_symlinks") or 0)
             exfat_bad += int(entry.get("exfat_bad_names") or 0)
+            net_calls += int(entry.get("net_call_attempts") or 0)
+            vk_spv_dumped += int(entry.get("vk_spv_dumped") or 0)
             if not exfat_sample and entry.get("exfat_sample"):
                 exfat_sample = str(entry.get("exfat_sample"))
         for mm in entry.get("enoent_case_mismatches") or []:
@@ -128,6 +134,7 @@ def parse_glstats(
     stall_risk = (stalls_avg >= 0.5) or (stalls_max >= 2.0)
     late_shader_risk = (late_sh >= 5) or (late_pr >= 5) or (vk_pso_late >= 5)
     exfat_compat_risk = (exfat_sym > 0) or (exfat_bad > 0)
+    net_call_risk = net_calls > 0
 
     vp_clip_risk = False
     vp_unscaled_risk = False
@@ -197,6 +204,10 @@ def parse_glstats(
         warnings.append(
             f"EXFAT_COMPAT_RISK: runtime attempted {exfat_sym} symlink(s) and {exfat_bad} exFAT-illegal write path(s) inside ports dir{sample_note}"
         )
+    if net_call_risk:
+        warnings.append(
+            f"NET_CALL_OFFLINE_RISK: runtime attempted {net_calls} non-local DNS/TCP call(s) (see flight_recorder NET_CALL_ATTEMPT; may stall 30-60s on offline handhelds)"
+        )
     if case_mm:
         warnings.append(
             f"CASE_MISMATCH_ENOENT: {len(case_mm)} asset path(s) failed ENOENT on ext4 but exist under different case "
@@ -251,6 +262,9 @@ def parse_glstats(
         "exfat_symlinks": exfat_sym,
         "exfat_bad_names": exfat_bad,
         "exfat_compat_risk": exfat_compat_risk,
+        "net_call_attempts": net_calls,
+        "net_call_offline_risk": net_call_risk,
+        "vk_spv_dumped": vk_spv_dumped,
         "enoent_ports_total": int(primary.get("enoent_ports_total") or 0),
         "enoent_case_mismatches": case_mm,
         "enoent_spam": enoent_spam,
@@ -514,6 +528,11 @@ def build_remediation_hints(
             "code": "EXFAT_COMPAT_RISK",
             "action": f"Eliminate runtime symlink()/symlinkat() calls or exFAT-illegal write paths (:*?\"<>|\\ or trailing dot/space){sample_note} inside the ports directory; use bind_directories/bind_files or sanitize save filenames.",
         })
+    if gs.get("net_call_offline_risk"):
+        hints.append({
+            "code": "NET_CALL_OFFLINE_RISK",
+            "action": f"Runtime made {int(gs.get('net_call_attempts') or 0)} external DNS/socket call(s) (check flight_recorder NET_CALL_ATTEMPT caller RVA); stub Steamworks/analytics/telemetry or set short connect timeouts so offline handhelds never stall.",
+        })
     if gs.get("enoent_case_mismatches"):
         hints.append({
             "code": "CASE_MISMATCH_ENOENT",
@@ -590,6 +609,7 @@ def _extract_report_risks(rep: dict) -> set[str]:
         ("pipeline_stall_risk", "MALI_TBDR_FBO_OR_STALL"),
         ("late_shader_stutter_risk", "LATE_SHADER_STUTTER_RISK"),
         ("exfat_compat_risk", "EXFAT_COMPAT_RISK"),
+        ("net_call_offline_risk", "NET_CALL_OFFLINE_RISK"),
     )
     for k, code in flag_map:
         if gs.get(k):

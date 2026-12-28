@@ -183,3 +183,38 @@ read_cal_fidelity_json() {
   fi
   echo "null"
 }
+
+compute_slot_boot_sig() {
+  local prof="${1:-$PROFILE}"
+  local pfile="$BENCH_DIR/profiles/${prof}/profile.env"
+  local basedir="$BENCH_DIR/base/${prof}"
+  [[ ! -d "$basedir" && "$prof" == "r36s-archr" && -d "$BENCH_DIR/base" ]] && basedir="$BENCH_DIR/base"
+  local dtb="$basedir/virt-device.dtb"
+  [[ ! -f "$dtb" && -f "$basedir/virt-r36s.dtb" ]] && dtb="$basedir/virt-r36s.dtb"
+  local cal_file=""
+  if [[ -x "$BENCH_DIR/calibrate-slot.py" ]]; then
+    cal_file=$("$BENCH_DIR/calibrate-slot.py" --profile "$prof" --print-cal-path 2>/dev/null || true)
+  fi
+  local qbin="${PM_QEMU_BIN:-}"
+  if [[ -z "$qbin" && -x "$BENCH_DIR/bin/qemu-system-aarch64" ]]; then
+    qbin="$BENCH_DIR/bin/qemu-system-aarch64"
+  fi
+  qbin="${qbin:-$(command -v qemu-system-aarch64 2>/dev/null || echo qemu-system-aarch64)}"
+  local rt_disk="${PM_RUNTIMES_DISK:-$BENCH_DIR/port-disks/runtimes-cache.qcow2}"
+  local sig_src="" f
+  for f in \
+    "$pfile" \
+    "$cal_file" \
+    "$rt_disk" \
+    "$qbin" \
+    "$basedir/sys-golden.qcow2" \
+    "$basedir/ports-golden.qcow2" \
+    "$dtb"; do
+    if [[ -n "$f" && -e "$f" ]]; then
+      sig_src+="${f}=$(stat -Lc '%Y:%s' "$f" 2>/dev/null || echo 0)"$'\n'
+    else
+      sig_src+="${f:-none}=missing"$'\n'
+    fi
+  done
+  printf '%s' "$sig_src" | sha256sum | awk '{print substr($1, 1, 16)}'
+}
