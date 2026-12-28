@@ -227,7 +227,7 @@ aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/
 python3 -m unittest discover -s tests -v   # or: pytest -v tests/
 ```
 
-## Hardware-Twin Auto-Calibration & Roadmap (`v4.4`+)
+## Hardware-Twin Auto-Calibration & Architecture Highlights (`v4.4`–`v4.19`)
 
 To keep virtual handheld profiles portable across different worker CPUs and QEMU/kernel upgrades, immutable physical device passports (`profiles/<device>/fingerprint.json`, committed in Git) are decoupled from host-specific tuning overlays (`~/.cache/portmaster-bench/<host-id>/<profile>.cal.env`):
 
@@ -245,10 +245,11 @@ To keep virtual handheld profiles portable across different worker CPUs and QEMU
 - [x] **Physical Fingerprint — `rgvitapro-rocknix`** ([`profiles/rgvitapro-rocknix/fingerprint.json`](profiles/rgvitapro-rocknix/fingerprint.json)): captured on real Anbernic RG Vita PRO (`RK3576`, ROCKNIX `7.3.5`, `4×A53 @ 2016 MHz` score `1515.6` + `4×A72 @ 2208 MHz` score `3397.7`, `3923 MiB` RAM / `3381 MiB` idle, `22.3 / 21.3 MB/s` & `2145 IOPS` microSD) and cross-validated 1:1 against real hardware (`QEMU_RAM_MB=3248` within `±5 MiB`, `PM_CPU_FIDELITY=0.596` on Ryzen 7 255).
 - [x] **Physical Fingerprint & 1:1 Calibrated KMSDRM Profile — `tsps-spruce`** ([`profiles/tsps-spruce/fingerprint.json`](profiles/tsps-spruce/fingerprint.json)): captured on real TrimUI Smart Pro S (`Allwinner A523 / sun55iw3`, spruceOS `4.7.0`, `glibc 2.38`, `4×A55 @ 1992 MHz` score `1667.4`, `962 MiB` RAM / `734 MiB` idle, `481 MiB` ZRAM, `Mali-G57 MC1`, `1280×720` KMSDRM + ALSA, `TRIMUI Player1` `045e:028e`) and calibrated to **`1.00×` fidelity (`2.94%` CPU error, `±4 MiB` RAM error, `verified: true`)** with rootless `podman` builder [`profiles/tsps-spruce/build-image.sh`](profiles/tsps-spruce/build-image.sh).
 - [x] **Physical Fingerprint & KMSDRM Zero-ZRAM Profile — `h700-muos`** ([`profiles/h700-muos/fingerprint.json`](profiles/h700-muos/fingerprint.json)): captured on real Allwinner H700 (`sun50iw9`, muOS, `4×A53 @ 1800 MHz` `game_score=293.3`, narrow `576.8 MB/s` RAM, `973 MiB` RAM / `847 MiB` idle, **`0 MiB` ZRAM**, `64 MiB` CMA, `23.3 / 11.9 MB/s` microSD, `muOS-Input-Source 0x0001:0x0001`), with rootless `podman` builder [`profiles/h700-muos/build-image.sh`](profiles/h700-muos/build-image.sh) (`QEMU_RAM_MB=832`, `-9 MiB` idle RAM error, `zram=0`), plus worst-case mainline `1.42 GHz` H700 template + fingerprint ([`profiles/templates/rg40xxh-rocknix.env`](profiles/templates/rg40xxh-rocknix.env)).
-- [x] **RK3326 v2 Reference Fingerprint — `r36s-archr`** ([`profiles/r36s-archr/fingerprint.json`](profiles/r36s-archr/fingerprint.json)): hardware-identical RK3326 `pm-probe-2.0` passport (`BatleXP G350`, `4×A35 @ 1416 MHz`, `game_score=226.5`, `983 MiB` RAM / `712 MiB` idle, `1024 MiB` ZRAM, `32 MiB` CMA, `QEMU_RAM_MB=784`, `+3 MiB` idle RAM error).
-- [ ] **Remaining Physical Fingerprint Database**: capture and commit real `fingerprint.json` passports on physical hardware (`a133p-crossmix`, `rk3566-rocknix`, `sm8250-rocknix`) and validate with `./host/calibrate-slot.py --profile <id> --verify`.
+- [x] **RK3326 v2 Reference Fingerprint — `r36s-archr`** ([`profiles/r36s-archr/fingerprint.json`](profiles/r36s-archr/fingerprint.json)): hardware-identical RK3326 `pm-probe-2.0` passport (`BatleXP G350`, `4×A35 @ 1416 MHz`, `game_score=226.5`, `983 MiB` RAM / `712 MiB` idle, `1024 MiB` ZRAM, `32 MiB` CMA, `QEMU_RAM_MB=816`, `1:1 4-core` `η = 0.451`).
 
 ## Adding Your Own Device / CFW
+
+Additional handheld profiles and community-submitted physical `fingerprint.json` passports (for example `a133p-crossmix`, `rk3566-rocknix`, `sm8250-rocknix`, or any other PortMaster device) can be added at any time via PR — capture a passport with `./host/capture-fingerprint.sh` (SSH) or `./host/build-probe-port.sh` (offline microSD zip) and validate with `./host/calibrate-slot.py --profile <id> --verify`.
 
 See **[`docs/ADDING_DEVICES.md`](docs/ADDING_DEVICES.md)** for full step-by-step instructions and concrete examples for **RG Vita PRO (ROCKNIX)**, **R36S (Arch-R / ArkOS / AmberELEC)**, **RG35XX / RG40XX (H700 muOS / Knulli)**, **TrimUI Smart Pro (CrossMix / Knulli)**, **RGB30 / X55 / RG353 (RK3566 ROCKNIX)**, and **Retroid Pocket 5 / Odin 2 (Snapdragon ROCKNIX)**.
 
