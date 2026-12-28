@@ -141,8 +141,9 @@ else
   LOOP=""
 fi
 
-chmod 644 "$OUT_QCOW2" 2>/dev/null || true
-echo "[make-runtimes-disk] Converting to read-only qcow2: $OUT_QCOW2"
-"${QEMU_IMG[@]}" convert -f raw -O qcow2 -o cluster_size=65536 "$WORK/runtimes.raw" "$OUT_QCOW2"
-chmod 444 "$OUT_QCOW2"
+OUT_TMP="${OUT_QCOW2}.new.$$"
+echo "[make-runtimes-disk] Converting to read-only qcow2 (atomic swap): $OUT_QCOW2"
+"${QEMU_IMG[@]}" convert -f raw -O qcow2 -o cluster_size=65536 "$WORK/runtimes.raw" "$OUT_TMP"
+chmod 444 "$OUT_TMP"
+mv -f "$OUT_TMP" "$OUT_QCOW2"
 ls -lh "$OUT_QCOW2"

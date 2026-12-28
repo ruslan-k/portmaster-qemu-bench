@@ -876,7 +876,12 @@ EOF
       ZRAM_FINAL=$(cat "$WORKDIR/zram_last.json" 2>/dev/null || echo 'null')
     fi
     ZRAM_FINAL=$(sanitize_json "$ZRAM_FINAL" "null")
-    HINTS_FINAL=$("$BENCH_DIR/analyze-media.py" remediation "$GLSTATS_FINAL" "null" "$JIT_FINAL" "$AUDIO_FINAL" "$SHADER_JSON" "null" "$ZRAM_FINAL" 2>/dev/null || echo '[]')
+    LEAK_FINAL="null"
+    if [[ -s "$WORKDIR/leak_analysis.json" ]]; then
+      LEAK_FINAL=$(cat "$WORKDIR/leak_analysis.json" 2>/dev/null || echo 'null')
+    fi
+    LEAK_FINAL=$(sanitize_json "$LEAK_FINAL" "null")
+    HINTS_FINAL=$("$BENCH_DIR/analyze-media.py" remediation "$GLSTATS_FINAL" "null" "$JIT_FINAL" "$AUDIO_FINAL" "$SHADER_JSON" "null" "$ZRAM_FINAL" "$LEAK_FINAL" 2>/dev/null || echo '[]')
     [[ -n "$HINTS_FINAL" ]] || HINTS_FINAL="[]"
     CONT_FINAL=$(detect_core_contention_json 2>/dev/null || echo '[]')
     if [[ "$(echo "$CONT_FINAL" | jq 'length')" -gt 0 ]]; then
@@ -941,6 +946,7 @@ EOF
       --argjson peers "$CONT_FINAL" \
       --argjson crash "$CRASH_FINAL" \
       --argjson oom "$OOM_FINAL" \
+      --argjson leak "$LEAK_FINAL" \
       '{
         session_id: $sid,
         profile: $prof,
@@ -956,7 +962,7 @@ EOF
         audio_summary: $audio,
         shader_validation: $shaders,
         shader_errors: ($shaders.shader_errors // 0)
-      } + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end) + (if $crash != null then {crash_report: $crash} else {} end) + (if $oom != null then {guest_oom_killed: $oom} else {} end)')
+      } + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end) + (if $crash != null then {crash_report: $crash} else {} end) + (if $oom != null then {guest_oom_killed: $oom} else {} end) + (if $leak != null then {memory_leak_analysis: $leak} else {} end)')
     printf '%s\n' "$COMPACT_JSON" > "$CUR_REPORT_PATH"
 
     DIFF_JSON="null"

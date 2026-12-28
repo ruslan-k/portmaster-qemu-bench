@@ -32,6 +32,7 @@ from analyzer.glstats import (  # noqa: E402,F401
     _COMPOSITOR_COMMS,
     _extract_report_risks,
     analyze_io_streaming,
+    analyze_memory_leak_slope,
     analyze_zram_thrashing,
     build_remediation_hints,
     diff_session_reports,
@@ -550,7 +551,11 @@ if __name__ == "__main__":
     elif mode == "remediation":
         def _jarg(idx: int):
             return json.loads(sys.argv[idx]) if len(sys.argv) > idx and sys.argv[idx] not in ("", "null") else None
-        print(json.dumps(build_remediation_hints(_jarg(2), _jarg(3), _jarg(4), _jarg(5), _jarg(6), _jarg(7), _jarg(8))))
+        print(json.dumps(build_remediation_hints(_jarg(2), _jarg(3), _jarg(4), _jarg(5), _jarg(6), _jarg(7), _jarg(8), _jarg(9))))
+    elif mode == "leak_slope":
+        src = sys.argv[2] if len(sys.argv) > 2 else "-"
+        raw_s = sys.stdin.read() if src == "-" else (Path(src).read_text(encoding="utf-8") if os.path.isfile(src) else src)
+        print(json.dumps(analyze_memory_leak_slope(json.loads(raw_s) if raw_s.strip() else [])))
     elif mode == "io_stream":
         rb = int(sys.argv[2]) if len(sys.argv) > 2 else 0
         ri = int(sys.argv[3]) if len(sys.argv) > 3 else 0

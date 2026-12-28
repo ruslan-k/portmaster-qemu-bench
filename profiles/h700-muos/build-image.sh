@@ -133,6 +133,14 @@ cp -a "$WORKDIR/alarm/usr/lib/modules/"* "$WORKDIR/dst_p2/usr/lib/modules/"
 ln -sfn aarch64-linux-gnu/dri "$WORKDIR/dst_p2/usr/lib/dri"
 ln -sfn aarch64-linux-gnu/gbm "$WORKDIR/dst_p2/usr/lib/gbm"
 
+# Unversioned EGL/GLESv2/DRM/GBM symlinks required by PortMaster weston_pkg_0.2.squashfs (crusty_gbm/findlib)
+for _pair in "libdrm.so:libdrm.so.2" "libgbm.so:libgbm.so.1" "libEGL.so:libEGL.so.1" "libGLESv2.so:libGLESv2.so.2"; do
+  _u="${_pair%%:*}"; _v="${_pair##*:}"
+  if [[ -e "$WORKDIR/dst_p2/usr/lib/aarch64-linux-gnu/${_v}" && ! -e "$WORKDIR/dst_p2/usr/lib/aarch64-linux-gnu/${_u}" ]]; then
+    ln -sf "$_v" "$WORKDIR/dst_p2/usr/lib/aarch64-linux-gnu/${_u}"
+  fi
+done
+
 # Hide desktop libGL.so.1 so ports missing gl4es fail accurately (real Mali-G31 is GLES-only)
 for glp in "$WORKDIR/dst_p2/usr/lib/aarch64-linux-gnu/libGL.so.1" "$WORKDIR/dst_p2/usr/lib/libGL.so.1"; do
   if [[ -e "$glp" && ! -e "${glp}.host_bak" ]]; then

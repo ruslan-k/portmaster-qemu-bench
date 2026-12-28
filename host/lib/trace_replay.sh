@@ -37,6 +37,10 @@ cmd_session_replay() {
   SYNC_VISUAL="${6:-0}"
   VISUAL_TIMEOUT_SEC="${7:-12}"
   VISUAL_MAX_HAMMING="${8:-12}"
+  REPEAT="${9:-1}"
+  [[ "$REPEAT" =~ ^[0-9]+$ ]] || REPEAT=1
+  (( REPEAT < 1 )) && REPEAT=1
+  (( REPEAT > 10 )) && REPEAT=10
   verify_session "$SID"
 
   REPORT_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/reports"
@@ -98,31 +102,77 @@ cmd_session_replay() {
   ALLOW_STRIP=0
   [[ "$FRAME_MODE" == "strip" ]] && ALLOW_STRIP=1
 
-  for STEP_OBJ in "${REPLAY_STEP_JSONS[@]}"; do
-    STEP_LINE=$(echo "$STEP_OBJ" | jq -r '.actions // ""')
-    STEP_ANCHOR=$(echo "$STEP_OBJ" | jq -r '.anchor // ""')
-    [[ -n "$STEP_LINE" ]] || continue
-    if [[ "$SYNC_VISUAL" == "1" && "$STEP_ANCHOR" =~ ^[0-9a-fA-F]{16}$ ]]; then
-      ANCHOR_RES=$("$BENCH_DIR/analyze-media.py" wait_dhash "$WORKDIR/qmp.sock" "$WORKDIR" "$STEP_ANCHOR" "$VISUAL_TIMEOUT_SEC" "$VISUAL_MAX_HAMMING" 2>/dev/null || echo '{"matched":false,"waited_ms":0}')
-      if [[ "$(echo "$ANCHOR_RES" | jq -r '.matched // false')" == "true" ]]; then
-        VISUAL_MATCHED=$((VISUAL_MATCHED + 1))
-      else
-        VISUAL_TIMEOUTS=$((VISUAL_TIMEOUTS + 1))
+  LEAK_SAMPLES_FILE="$WORKDIR/leak_samples.jsonl"
+  rm -f "$LEAK_SAMPLES_FILE" "$WORKDIR/leak_analysis.json"
+
+  sample_leak_point() {
+    local ports_q raw_pt
+    ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
+    raw_pt=$("${SSH_CMD[@]}" "PORTS_DIR=${ports_q} bash -s" <<'LKEOF' 2>/dev/null || true
+best_pid=0; best_fr=0; best_vram=0
+for gf in /tmp/port-glstats/stats.*.json; do
+  case "$gf" in *.passes.json|*.crash.json) continue ;; esac
+  [ -s "$gf" ] || continue
+  line=$(cat "$gf" 2>/dev/null || true)
+  pid=$(printf '%s' "$line" | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
+  fr=$(printf '%s' "$line" | sed -n 's/.*"frames":\([0-9]*\).*/\1/p')
+  vram=$(printf '%s' "$line" | sed -n 's/.*"uma_vram_mb":\([0-9.]*\).*/\1/p')
+  if [ -n "${pid:-}" ] && [ "${fr:-0}" -ge "$best_fr" ]; then
+    best_pid="$pid"; best_fr="${fr:-0}"; best_vram="${vram:-0}"
+  fi
+done
+if [ "$best_pid" -eq 0 ]; then
+  best_pid=$(cat /tmp/port.pid 2>/dev/null || echo 0)
+fi
+rss_kb=0
+if [ "$best_pid" -gt 0 ] && [ -r "/proc/${best_pid}/status" ]; then
+  rss_kb=$(awk '/^VmRSS:/{print $2; exit}' "/proc/${best_pid}/status" 2>/dev/null || echo 0)
+fi
+awk -v f="${best_fr:-0}" -v rk="${rss_kb:-0}" -v v="${best_vram:-0}" 'BEGIN{printf "{\"frames\":%d,\"rss_mb\":%.2f,\"vram_mb\":%.2f}\n", f+0, rk/1024.0, v+0.0}'
+LKEOF
+)
+    [[ -n "$raw_pt" ]] && printf '%s\n' "$raw_pt" >> "$LEAK_SAMPLES_FILE"
+  }
+
+  for (( _rep=1; _rep<=REPEAT; _rep++ )); do
+    for STEP_OBJ in "${REPLAY_STEP_JSONS[@]}"; do
+      STEP_LINE=$(echo "$STEP_OBJ" | jq -r '.actions // ""')
+      STEP_ANCHOR=$(echo "$STEP_OBJ" | jq -r '.anchor // ""')
+      [[ -n "$STEP_LINE" ]] || continue
+      if [[ "$SYNC_VISUAL" == "1" && "$STEP_ANCHOR" =~ ^[0-9a-fA-F]{16}$ ]]; then
+        ANCHOR_RES=$("$BENCH_DIR/analyze-media.py" wait_dhash "$WORKDIR/qmp.sock" "$WORKDIR" "$STEP_ANCHOR" "$VISUAL_TIMEOUT_SEC" "$VISUAL_MAX_HAMMING" 2>/dev/null || echo '{"matched":false,"waited_ms":0}')
+        if [[ "$(echo "$ANCHOR_RES" | jq -r '.matched // false')" == "true" ]]; then
+          VISUAL_MATCHED=$((VISUAL_MATCHED + 1))
+        else
+          VISUAL_TIMEOUTS=$((VISUAL_TIMEOUTS + 1))
+        fi
+        _aw=$(echo "$ANCHOR_RES" | jq -r '.waited_ms // 0')
+        if [[ "$_aw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+          VISUAL_WAITED_MS=$(awk -v a="$VISUAL_WAITED_MS" -v b="$_aw" 'BEGIN {printf "%.1f", a + b}')
+        fi
       fi
-      _aw=$(echo "$ANCHOR_RES" | jq -r '.waited_ms // 0')
-      if [[ "$_aw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-        VISUAL_WAITED_MS=$(awk -v a="$VISUAL_WAITED_MS" -v b="$_aw" 'BEGIN {printf "%.1f", a + b}')
+      run_step_actions "$STEP_LINE" "$ALLOW_STRIP"
+      if (( _rep == 1 )); then
+        record_trace_step "$STEP_LINE" "$TELEMETRY" "$FREEZE_AFTER" "$STEP_ANCHOR"
       fi
-    fi
-    run_step_actions "$STEP_LINE" "$ALLOW_STRIP"
-    record_trace_step "$STEP_LINE" "$TELEMETRY" "$FREEZE_AFTER" "$STEP_ANCHOR"
-    STEPS_REPLAYED=$((STEPS_REPLAYED + 1))
-    STEP_ACT_CNT=$(printf '%s' "$STEP_LINE" | awk -F';' '{c=0; for(i=1;i<=NF;i++){gsub(/^[ \t]+|[ \t]+$/,"",$i); if(length($i)>0) c++} print c}')
-    ACTIONS_REPLAYED=$((ACTIONS_REPLAYED + STEP_ACT_CNT))
-    if [[ "$INPUT_ELAPSED_MS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-      TOTAL_ELAPSED_MS=$(awk -v a="$TOTAL_ELAPSED_MS" -v b="$INPUT_ELAPSED_MS" 'BEGIN {printf "%.1f", a + b}')
+      STEPS_REPLAYED=$((STEPS_REPLAYED + 1))
+      STEP_ACT_CNT=$(printf '%s' "$STEP_LINE" | awk -F';' '{c=0; for(i=1;i<=NF;i++){gsub(/^[ \t]+|[ \t]+$/,"",$i); if(length($i)>0) c++} print c}')
+      ACTIONS_REPLAYED=$((ACTIONS_REPLAYED + STEP_ACT_CNT))
+      if [[ "$INPUT_ELAPSED_MS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        TOTAL_ELAPSED_MS=$(awk -v a="$TOTAL_ELAPSED_MS" -v b="$INPUT_ELAPSED_MS" 'BEGIN {printf "%.1f", a + b}')
+      fi
+    done
+    if (( REPEAT >= 3 )); then
+      sample_leak_point
     fi
   done
+
+  LEAK_JSON="null"
+  if [[ -s "$LEAK_SAMPLES_FILE" ]]; then
+    LEAK_JSON=$(jq -s '.' "$LEAK_SAMPLES_FILE" 2>/dev/null | "$BENCH_DIR/analyze-media.py" leak_slope - 2>/dev/null || echo 'null')
+    LEAK_JSON=$(sanitize_json "$LEAK_JSON" "null")
+    [[ "$LEAK_JSON" != "null" ]] && printf '%s\n' "$LEAK_JSON" > "$WORKDIR/leak_analysis.json"
+  fi
 
   VISUAL_SYNC_JSON=$(jq -n \
     --argjson en "$([[ "$SYNC_VISUAL" == "1" ]] && echo true || echo false)" \
@@ -161,15 +211,16 @@ cmd_session_replay() {
       --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
       --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
       --argjson vsync "$VISUAL_SYNC_JSON" \
+      --argjson rep_cnt "$REPEAT" --argjson leak "$LEAK_JSON" \
       --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
       '{
         session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber),
-        replayed: true, trace_path: $tpath,
+        replayed: true, repeat: $rep_cnt, trace_path: $tpath,
         trace_source_profile: (if $tprof == "" then null else $tprof end),
         steps_replayed: $srep, actions_replayed: $arep, visual_sync: $vsync,
         telemetry: "fast", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
         vm_paused: $paused, audio_live: $audio, frame_mime: $fmime, frame_b64: $frame
-      }'
+      } + (if $leak != null then {memory_leak_analysis: $leak} else {} end)'
   else
     STATE_OUT=$(collect_state_json "$SID" "$OUT_FMODE")
     VM_PAUSED=false
@@ -184,13 +235,14 @@ cmd_session_replay() {
       --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
       --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
       --argjson vsync "$VISUAL_SYNC_JSON" \
+      --argjson rep_cnt "$REPEAT" --argjson leak "$LEAK_JSON" \
       '. + {
-        replayed: true, trace_path: $tpath,
+        replayed: true, repeat: $rep_cnt, trace_path: $tpath,
         trace_source_profile: (if $tprof == "" then null else $tprof end),
         steps_replayed: $srep, actions_replayed: $arep, visual_sync: $vsync,
         telemetry: "full", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
         vm_paused: $paused
-      }'
+      } + (if $leak != null then {memory_leak_analysis: $leak} else {} end)'
   fi
 }
 
@@ -439,9 +491,10 @@ cmd_session_test_res() {
   ALIVE_AFTER=$("${SSH_CMD[@]}" "p=\$(cat /tmp/port.pid 2>/dev/null || echo 0); [ \"\$p\" -gt 0 ] && kill -0 \"\$p\" 2>/dev/null && echo 1 || echo 0" 2>/dev/null || echo 0)
   [[ "$ALIVE_AFTER" == "0" ]] && HOTKEY_OK=true
 
-  local B1="" B2=""
-  [[ -s "$WORKDIR/res_boot.png" ]] && B1=$(base64 -w0 "$WORKDIR/res_boot.png" 2>/dev/null || true)
-  [[ -s "$WORKDIR/res_ingame.png" ]] && B2=$(base64 -w0 "$WORKDIR/res_ingame.png" 2>/dev/null || true)
+  : > "$WORKDIR/res_boot.b64"
+  : > "$WORKDIR/res_ingame.b64"
+  [[ -s "$WORKDIR/res_boot.png" ]] && base64 -w0 "$WORKDIR/res_boot.png" > "$WORKDIR/res_boot.b64" 2>/dev/null || true
+  [[ -s "$WORKDIR/res_ingame.png" ]] && base64 -w0 "$WORKDIR/res_ingame.png" > "$WORKDIR/res_ingame.b64" 2>/dev/null || true
 
   jq -n \
     --arg prof "$PROFILE" \
@@ -452,8 +505,8 @@ cmd_session_test_res() {
     --argjson vid "$VID_JSON" \
     --argjson gs "$GLSTATS_JSON" \
     --argjson hok "$HOTKEY_OK" \
-    --arg b1 "$B1" \
-    --arg b2 "$B2" \
+    --rawfile b1 "$WORKDIR/res_boot.b64" \
+    --rawfile b2 "$WORKDIR/res_ingame.b64" \
     '{
       ok: true,
       profile: $prof,

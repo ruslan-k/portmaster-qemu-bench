@@ -18,7 +18,7 @@ MALI_MAX_TEX_DIM = {
     "Mali-G52": 8192,
     "Mali-G57": 8192,
 }
-_COMPOSITOR_COMMS = {"sway", "weston", "cage", "wayfire", "labwc"}
+_COMPOSITOR_COMMS = {"sway", "weston", "wp_weston", "xwayland", "cage", "wayfire", "labwc"}
 
 
 def parse_glstats(
@@ -408,6 +408,74 @@ def analyze_zram_thrashing(
     return out
 
 
+def analyze_memory_leak_slope(samples: list[dict] | None) -> dict | None:
+    """Detect sustained monotonic RAM/VRAM leaks via OLS linear regression over repeated replay passes."""
+    clean: list[tuple[float, float, float]] = []
+    for s in samples or []:
+        if not isinstance(s, dict):
+            continue
+        fr = float(s.get("frames") if s.get("frames") is not None else s.get("frame", 0) or 0)
+        rss = float(s.get("rss_mb") or 0.0)
+        vram = float(s.get("vram_mb") or 0.0)
+        clean.append((fr, rss, vram))
+    if len(clean) < 3:
+        return None
+    win = clean[1:] if len(clean) >= 4 else clean
+    xs = [p[0] for p in win]
+    frames_span = xs[-1] - xs[0]
+    unit = "mb_per_1k_frames"
+    if frames_span < 30.0:
+        xs = [float(i * 250) for i in range(len(win))]
+        frames_span = xs[-1] - xs[0]
+        unit = "mb_per_4_passes"
+
+    def _ols(ys: list[float]) -> tuple[float, float]:
+        n = len(xs)
+        mx = sum(xs) / n
+        my = sum(ys) / n
+        sxx = sum((x - mx) ** 2 for x in xs)
+        if sxx <= 1e-9:
+            return 0.0, 0.0
+        sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+        slope = sxy / sxx
+        syy = sum((y - my) ** 2 for y in ys)
+        if syy <= 1e-9:
+            return slope, 0.0
+        r2 = (sxy * sxy) / (sxx * syy)
+        return slope, max(0.0, min(1.0, r2))
+
+    rss_ys = [p[1] for p in win]
+    vram_ys = [p[2] for p in win]
+    tot_ys = [p[1] + p[2] for p in win]
+    rss_slope, _ = _ols(rss_ys)
+    vram_slope, _ = _ols(vram_ys)
+    tot_slope, r2 = _ols(tot_ys)
+
+    rss_per_1k = round(rss_slope * 1000.0, 2)
+    vram_per_1k = round(vram_slope * 1000.0, 2)
+    tot_per_1k = round(tot_slope * 1000.0, 2)
+    tot_delta = round(tot_ys[-1] - tot_ys[0], 2)
+    leak_risk = bool(tot_per_1k >= 4.0 and tot_delta >= 4.0 and r2 >= 0.70)
+
+    out = {
+        "samples_used": len(win),
+        "frames_span": int(round(frames_span)),
+        "unit": unit,
+        "rss_slope_mb_per_1k": rss_per_1k,
+        "vram_slope_mb_per_1k": vram_per_1k,
+        "total_slope_mb_per_1k": tot_per_1k,
+        "total_delta_mb": tot_delta,
+        "r_squared": round(r2, 3),
+        "memory_leak_slope_risk": leak_risk,
+    }
+    if leak_risk:
+        out["warning"] = (
+            f"MEMORY_LEAK_SLOPE_RISK: sustained +{tot_per_1k:.1f} MB/1k frames "
+            f"(RSS {rss_per_1k:+.1f}, VRAM {vram_per_1k:+.1f}, Δ{tot_delta:+.1f} MB, R²={r2:.2f})"
+        )
+    return out
+
+
 def parse_qmp_jit_info(
     raw_text: str,
     baseline: dict | None = None,
@@ -471,6 +539,7 @@ def build_remediation_hints(
     shaders: dict | None = None,
     video: dict | None = None,
     zram_thrash: dict | None = None,
+    leak_slope: dict | None = None,
 ) -> list[dict]:
     """Map active QA risk flags to concrete, actionable PortMaster remediation steps for AI agents."""
     hints: list[dict] = []
@@ -481,6 +550,7 @@ def build_remediation_hints(
     sh = shaders if isinstance(shaders, dict) else {}
     vid = video if isinstance(video, dict) else {}
     zt = zram_thrash if isinstance(zram_thrash, dict) else {}
+    lk = leak_slope if isinstance(leak_slope, dict) else {}
 
     if gs.get("desktop_gl_context_risk"):
         hints.append({
@@ -588,6 +658,14 @@ def build_remediation_hints(
             "code": "MALI_HEAVY_SHADER_RISK",
             "action": "Inspect shader_validation.spirv_heavy_shaders (high OpImageSample/loop/transcendental/discard count or missing mediump fp16) and simplify fullscreen fragment shaders for Mali TBDR.",
         })
+    if lk.get("memory_leak_slope_risk"):
+        hints.append({
+            "code": "MEMORY_LEAK_SLOPE_RISK",
+            "action": (
+                f"Sustained memory/VRAM growth detected (+{lk.get('total_slope_mb_per_1k', 0)} MB/1k frames, R²={lk.get('r_squared', 0)}): "
+                "enable LIBGL_SHRINK for gl4es, audit missing glDeleteTextures/UnloadUnusedAssets across scene transitions, and re-verify with pm_session_replay(repeat=4)."
+            ),
+        })
     return hints
 
 
@@ -632,6 +710,9 @@ def _extract_report_risks(rep: dict) -> set[str]:
     zt = rep.get("zram_thrashing") if isinstance(rep.get("zram_thrashing"), dict) else {}
     if zt.get("zram_thrash_risk"):
         risks.add("ZRAM_THRASH_RISK")
+    lk = rep.get("memory_leak_analysis") if isinstance(rep.get("memory_leak_analysis"), dict) else {}
+    if lk.get("memory_leak_slope_risk"):
+        risks.add("MEMORY_LEAK_SLOPE_RISK")
     if int(rep.get("shader_errors") or 0) > 0:
         risks.add("SHADER_COMPILE_ERRORS")
     return risks

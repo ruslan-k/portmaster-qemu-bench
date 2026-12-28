@@ -173,11 +173,14 @@ def call_session_replay(args: dict) -> dict:
     sync_visual = "1" if args.get("sync_visual", False) else "0"
     visual_timeout = float(args.get("visual_timeout_sec", 12))
     visual_max_hamming = int(args.get("visual_max_hamming", 12))
+    repeat = int(args.get("repeat", 1))
+    if not (1 <= repeat <= 10):
+        raise ValueError("repeat must be between 1 and 10")
     data = run_remote_bench(
         f"{BENCH_DIR}/session-ctl.sh replay {shlex.quote(sid)} {shlex.quote(trace)} "
         f"{shlex.quote(frame_mode)} {shlex.quote(freeze_after)} {shlex.quote(telemetry)} "
-        f"{sync_visual} {shlex.quote(str(visual_timeout))} {shlex.quote(str(visual_max_hamming))}",
-        timeout=300,
+        f"{sync_visual} {shlex.quote(str(visual_timeout))} {shlex.quote(str(visual_max_hamming))} {repeat}",
+        timeout=max(300, 120 * repeat),
     )
     return format_frame_response(data)
 

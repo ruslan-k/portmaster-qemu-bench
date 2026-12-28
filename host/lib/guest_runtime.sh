@@ -45,7 +45,7 @@ launch_guest_port() {
   glstats_64=$(find_or_build_glstats_so aarch64 2>/dev/null || true)
   glstats_32=$(find_or_build_glstats_so armhf 2>/dev/null || true)
   if [[ -n "$glstats_64" && -f "$glstats_64" ]]; then
-    cat "$glstats_64" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/aarch64 && cat > /tmp/pm-glstats/aarch64/pm-glstats.so && chmod 755 /tmp/pm-glstats/aarch64/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/pm-glstats.so /tmp/pm-glstats.so" 2>/dev/null || true
+    cat "$glstats_64" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/aarch64 && cat > /tmp/pm-glstats/aarch64/pm-glstats.so && chmod 755 /tmp/pm-glstats/aarch64/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/pm-glstats.so /tmp/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/pm-glstats.so /tmp/pm-glstats/pm-glstats.so" 2>/dev/null || true
   fi
   if [[ -n "$glstats_32" && -f "$glstats_32" ]]; then
     cat "$glstats_32" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/v8l /tmp/pm-glstats/v7l /tmp/pm-glstats/armv7l && cat > /tmp/pm-glstats/v8l/pm-glstats.so && chmod 755 /tmp/pm-glstats/v8l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/v7l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/armv7l/pm-glstats.so" 2>/dev/null || true
@@ -170,6 +170,13 @@ if [[ "$GUEST_USER" == "root" ]]; then
   elif [[ -d /usr/lib/aarch64-linux-gnu/gbm ]]; then
     export GBM_BACKENDS_PATH=/usr/lib/aarch64-linux-gnu/gbm
   fi
+  # Ensure unversioned EGL/GLESv2/DRM/GBM symlinks exist on Debian/Ubuntu guests (required by weston_pkg_0.2 / crusty)
+  if [[ -d /usr/lib/aarch64-linux-gnu ]]; then
+    for _pair in "libdrm.so:libdrm.so.2" "libgbm.so:libgbm.so.1" "libEGL.so:libEGL.so.1" "libGLESv2.so:libGLESv2.so.2"; do
+      _u="${_pair%%:*}"; _v="${_pair##*:}"
+      [[ -e "/usr/lib/aarch64-linux-gnu/${_v}" && ! -e "/usr/lib/aarch64-linux-gnu/${_u}" ]] && ln -sf "$_v" "/usr/lib/aarch64-linux-gnu/${_u}" 2>/dev/null || true
+    done
+  fi
   rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats
   export MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders
   export BOX64_SHOWSEGV=1
@@ -233,7 +240,7 @@ elif [[ -f /etc/r36s-bench.env ]]; then
   source /etc/r36s-bench.env
 fi
 join_csv() { tr '\n' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'; }
-orphans=$(cat /proc/[0-9]*/comm 2>/dev/null | grep -E '^(gptokeyb|gptokeyb2|box64|box86|gmloader|gmloadernext|love|godot|frt|higu-native|ua_host)$' | sort -u | join_csv || true)
+orphans=$(cat /proc/[0-9]*/comm 2>/dev/null | grep -E '^(gptokeyb|gptokeyb2|box64|box86|gmloader|gmloadernext|love|godot|frt|higu-native|ua_host|wp_weston)$' | sort -u | join_csv || true)
 ports_procs=$(ls -l /proc/[0-9]*/exe 2>/dev/null | awk -v pd="$PORTS_DIR/" 'index($0, "-> " pd) { split($0, a, "/"); p=a[3]; cmd=""; getline cmd < ("/proc/" p "/comm"); close("/proc/" p "/comm"); if (cmd != "") print cmd }' | sort -u | join_csv || true)
 if [[ -n "$ports_procs" ]]; then
   if [[ -n "$orphans" ]]; then orphans="${orphans},${ports_procs}"; else orphans="$ports_procs"; fi

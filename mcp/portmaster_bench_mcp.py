@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.16.0)."""
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.17.0)."""
 import json
 import sys
 from pathlib import Path
@@ -80,7 +80,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.16.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.17.0"},
                 },
             })
         elif method == "notifications/initialized":

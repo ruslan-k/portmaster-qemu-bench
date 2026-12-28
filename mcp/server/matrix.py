@@ -153,6 +153,16 @@ def call_bench_matrix(args: dict) -> dict:
     baseline = str(args.get("baseline_report") or "").strip()
     if baseline and not re.match(r"^[a-zA-Z0-9_.:/~-]+$", baseline):
         raise ValueError(f"Invalid baseline_report: {baseline}")
+    hw_ssh_target = str(args.get("hw_ssh_target") or "").strip()
+    if hw_ssh_target and not re.match(r"^[a-zA-Z0-9._@-]+(?::\d+)?$", hw_ssh_target):
+        raise ValueError(f"Invalid hw_ssh_target: {hw_ssh_target}")
+    hw_cmd = str(args.get("hw_cmd") or "").strip()
+    hw_compare_profile = str(args.get("hw_compare_profile") or "").strip()
+    if hw_compare_profile:
+        hw_compare_profile = validate_profile(hw_compare_profile)
+    hw_duration = int(args.get("hw_duration_sec", 25))
+    if not (5 <= hw_duration <= 180):
+        raise ValueError("hw_duration_sec must be between 5 and 180")
 
     lint_results: dict[str, dict] = {}
     if args.get("run_lint", True) and source_path and not path_on_worker and Path(source_path).expanduser().is_dir():
@@ -236,6 +246,43 @@ def call_bench_matrix(args: dict) -> dict:
         if uploaded:
             subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(staging_tgz)}"], capture_output=True)
 
+    hardware_comparison = None
+    if hw_ssh_target:
+        hw_out = f"/dev/shm/pm-hw-matrix-{uuid.uuid4().hex}.json"
+        hw_run_cmd = hw_cmd or f"cd /storage/roms/ports && ./{shlex.quote(launch_script)}"
+        try:
+            hw_shell = (
+                f"{BENCH_DIR}/hw-ssh-run.sh --ssh {shlex.quote(hw_ssh_target)} "
+                f"--duration {hw_duration} --glstats --telemetry-out {shlex.quote(hw_out)} "
+                f"-- {shlex.quote(hw_run_cmd)} >/dev/null 2>&1; "
+                f"cat {shlex.quote(hw_out)} 2>/dev/null || echo '{{\"ok\":false,\"error\":\"hw-ssh-run produced no telemetry\"}}'"
+            )
+            hw_data = run_remote_bench(f"bash -c {shlex.quote(hw_shell)}", timeout=hw_duration + 60)
+            hw_gs = hw_data.get("gl_stats") if isinstance(hw_data.get("gl_stats"), dict) else {}
+            hw_fps = hw_data.get("fps_summary") if isinstance(hw_data.get("fps_summary"), dict) else {}
+            rows.append({
+                "profile": f"hardware:{hw_ssh_target}",
+                "ok": bool(hw_data.get("ok", True)) and bool(hw_gs or hw_fps),
+                "hardware_ssh": True,
+                "fps_avg": hw_fps.get("avg"),
+                "draw_calls_avg": hw_gs.get("draw_calls_avg"),
+                "fbo_switches_avg": hw_gs.get("fbo_switches_avg"),
+                "uma_vram_peak_mb": hw_gs.get("estimated_uma_vram_peak_mb"),
+                "risks": [],
+            })
+            cmp_prof = hw_compare_profile or (profiles[-1] if profiles else "")
+            cmp_row = next((r for r in rows if r.get("profile") == cmp_prof and r.get("report_path")), None)
+            if cmp_row:
+                cmp_cmd = (
+                    f"{BENCH_DIR}/calibrate-slot.py --compare-hw "
+                    f"{shlex.quote(str(cmp_row['report_path']))} {shlex.quote(hw_out)}"
+                )
+                hardware_comparison = run_remote_bench(cmp_cmd, timeout=30)
+        except Exception as exc:
+            rows.append({"profile": f"hardware:{hw_ssh_target}", "ok": False, "hardware_ssh": True, "error": str(exc)})
+        finally:
+            subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(hw_out)}"], capture_output=True)
+
     summary = {
         "launch_script": launch_script,
         "profiles_tested": len(rows),
@@ -244,6 +291,8 @@ def call_bench_matrix(args: dict) -> dict:
         "lint": lint_results if lint_results else None,
         "matrix": rows,
     }
+    if hardware_comparison is not None:
+        summary["hardware_comparison"] = hardware_comparison
     return {"content": [{"type": "text", "text": json.dumps(summary, ensure_ascii=False, indent=2)}], "isError": False}
 
 
