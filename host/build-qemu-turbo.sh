@@ -191,6 +191,10 @@ if "pm_vnc_active_clients" not in s:
     p.write_text(s)
 PY
 
+if [[ -f "$SRC_DIR/contrib/plugins/hotblocks.c" ]]; then
+  sed -i 's/limit = 20;/limit = 256;/' "$SRC_DIR/contrib/plugins/hotblocks.c"
+fi
+
 BASE_CFLAGS="-O3 -march=${MARCH} -mtune=${MARCH} -fno-plt -fno-semantic-interposition"
 BASE_CXXFLAGS="-O3 -march=${MARCH} -mtune=${MARCH} -fno-plt"
 

@@ -15,6 +15,27 @@ import time
 from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw
 
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from analyzer.crash_tcg import (  # noqa: E402,F401
+    _is_app_frame,
+    _load_maps_segments,
+    _resolve_addr_from_maps,
+    parse_box64_crash_log,
+    parse_crash_dir,
+    parse_crash_report,
+    parse_tcg_plugin_log,
+)
+from analyzer.shaders import (  # noqa: E402,F401
+    _collect_runtime_failed_shaders,
+    _extract_shader_stages,
+    _find_shader_tool,
+    analyze_shaders,
+    parse_malioc_json,
+)
+
 
 def analyze_wav_live(path: str, tail_sec: float = 3.0) -> dict:
     if not os.path.exists(path) or os.path.getsize(path) <= 44:
@@ -480,6 +501,8 @@ def parse_glstats(
         "desktop_gl_rejected": desktop_gl_rejected,
         "shaders_compiled_total": int(primary.get("shaders_compiled_total") or 0),
         "programs_linked_total": int(primary.get("programs_linked_total") or 0),
+        "shader_compile_errors": int(primary.get("shader_compile_errors") or 0),
+        "shader_link_errors": int(primary.get("shader_link_errors") or 0),
         "late_shader_compiles": late_sh,
         "late_program_links": late_pr,
         "mali_strict": bool(primary.get("mali_strict")),
@@ -669,74 +692,7 @@ def dhash_hamming(h1: str | None, h2: str | None) -> int:
         return 64
 
 
-_PROC_MAPS_RE = re.compile(
-    r"^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s+(\S+)\s+([0-9a-fA-F]+)\s+\S+\s+\d+\s*(.*)$"
-)
-
-
-def parse_crash_report(crash_json_path: str) -> dict | None:
-    """Resolve raw PC/LR/backtrace hex addresses in pm-glstats .crash.json via paired .crash.maps."""
-    p = Path(crash_json_path)
-    if not p.is_file():
-        return None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
-        return None
-    if not isinstance(data, dict):
-        return None
-
-    maps_path = Path(str(p).replace(".crash.json", ".crash.maps"))
-    segments: list[tuple[int, int, int, str]] = []
-    base_by_path: dict[str, int] = {}
-    if maps_path.is_file():
-        for line in maps_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = _PROC_MAPS_RE.match(line)
-            if not m:
-                continue
-            start, end = int(m.group(1), 16), int(m.group(2), 16)
-            perms, pgoff, pathname = m.group(3), int(m.group(4), 16), m.group(5).strip()
-            if pathname and not pathname.startswith("["):
-                base_by_path.setdefault(pathname, start - pgoff)
-            if "x" in perms:
-                segments.append((start, end, pgoff, pathname or "[jit/anon]"))
-
-    def _resolve_hex(hex_str: str) -> str:
-        if not isinstance(hex_str, str) or not hex_str:
-            return "0x0"
-        try:
-            addr = int(hex_str, 16)
-        except ValueError:
-            return hex_str
-        if addr == 0:
-            return "0x0"
-        for start, end, pgoff, pathname in segments:
-            if start <= addr < end:
-                mod_base = base_by_path.get(pathname, start - pgoff)
-                rva = addr - mod_base
-                mod_name = os.path.basename(pathname) if "/" in pathname else pathname
-                return f"{mod_name}+0x{rva:x}"
-        return hex_str
-
-    sig_names = {4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
-    sig_num = int(data.get("signal") or 0)
-    data["signal_name"] = sig_names.get(sig_num, f"SIG{sig_num}")
-    data["pc_rva"] = _resolve_hex(str(data.get("pc") or "0x0"))
-    data["lr_rva"] = _resolve_hex(str(data.get("lr") or "0x0"))
-    data["backtrace_rva"] = [_resolve_hex(str(x)) for x in (data.get("backtrace_pcs") or [])]
-    return data
-
-
-def parse_crash_dir(crash_dir: str) -> dict | None:
-    d = Path(crash_dir)
-    if not d.is_dir():
-        return None
-    files = sorted(d.glob("*.crash.json"), key=lambda x: x.stat().st_mtime, reverse=True)
-    for f in files:
-        rep = parse_crash_report(str(f))
-        if rep:
-            return rep
-    return None
+# Crash/box64/TCG plugin resolvers live in host/analyzer/crash_tcg.py (re-exported above).
 
 
 def parse_qmp_jit_info(
@@ -898,6 +854,11 @@ def build_remediation_hints(
         hints.append({
             "code": "MAGENTA_SHADER_FALLBACK_RISK",
             "action": f"Pure #FF00FF magenta area detected ({round(float(vid.get('magenta_pixel_ratio') or 0.0) * 100.0, 2)}% of frame — typical Unity Hidden/InternalErrorShader); inspect/patch missing GLES3/Vulkan shader variants.",
+        })
+    if int(gs.get("shader_compile_errors") or 0) + int(gs.get("shader_link_errors") or 0) > 0 or int(sh.get("shader_errors") or 0) > 0:
+        hints.append({
+            "code": "SHADER_COMPILE_ERRORS",
+            "action": "Inspect shader_validation.runtime_failed_shaders / diagnostics (source + InfoLog + caller RVA) and patch desktop GLSL (#version, precision qualifiers, unsupported extensions).",
         })
     if sh.get("fillrate_bottleneck_1080p_risk") or sh.get("stack_spilling_shaders"):
         hints.append({
@@ -1193,191 +1154,7 @@ def analyze_frames(
     }
 
 
-def _extract_shader_stages(shader_dir: Path, tmp_dir: Path) -> list[tuple[str, Path]]:
-    stages: list[tuple[str, Path]] = []
-    if not shader_dir.is_dir():
-        return stages
-    for p in sorted(shader_dir.iterdir()):
-        if not p.is_file():
-            continue
-        if p.suffix in (".vert", ".frag"):
-            stages.append((p.name, p))
-        elif p.suffix == ".shader_test":
-            text = p.read_text(errors="replace")
-            for header, ext in (("[vertex shader]", ".vert"), ("[fragment shader]", ".frag")):
-                idx = text.find(header)
-                if idx == -1:
-                    continue
-                body = text[idx + len(header):]
-                next_sec = re.search(r"^\[[^\]]+\]", body, re.MULTILINE)
-                if next_sec:
-                    body = body[: next_sec.start()]
-                body = body.strip()
-                if not body:
-                    continue
-                out_path = tmp_dir / f"{p.stem}{ext}"
-                out_path.write_text(body + "\n")
-                stages.append((f"{p.name}:{ext[1:]}", out_path))
-    return stages
-
-
-def parse_malioc_json(raw_json: str, label: str, max_frag_cycles: float = 0.0) -> dict:
-    """Parse `malioc --format json` output for cycle budget, 1080p fillrate bottleneck & stack spilling."""
-    info = {
-        "label": label,
-        "longest_path_cycles": None,
-        "shortest_path_cycles": None,
-        "total_cycles": None,
-        "has_stack_spilling": False,
-        "fillrate_risk": False,
-    }
-    try:
-        doc = json.loads(raw_json)
-    except Exception:
-        return info
-
-    # Walk Mali Offline Compiler schema (supports both v7.x and v8.x JSON layouts)
-    shaders = doc.get("shaders") or []
-    for sh in shaders:
-        variants = sh.get("variants") or [sh]
-        for var in variants:
-            perf = var.get("performance") or {}
-            for key in ("longest_path_cycles", "shortest_path_cycles", "total_cycles"):
-                val = perf.get(key)
-                if isinstance(val, dict):
-                    nums = [float(v) for v in val.get("cycle_count", []) if isinstance(v, (int, float))]
-                    if nums:
-                        val = max(nums)
-                    else:
-                        bound = val.get("total")
-                        val = float(bound) if isinstance(bound, (int, float)) else None
-                if isinstance(val, (int, float)):
-                    cur = info[key]
-                    info[key] = max(cur, float(val)) if cur is not None else float(val)
-
-            props = var.get("properties") or []
-            for prop in props:
-                if prop.get("name") == "has_stack_spilling" and prop.get("value") is True:
-                    info["has_stack_spilling"] = True
-            if var.get("has_stack_spilling") is True:
-                info["has_stack_spilling"] = True
-
-    is_frag = label.endswith(".frag") or label.endswith(":frag")
-    peak_cycles = max(
-        [c for c in (info["longest_path_cycles"], info["total_cycles"]) if c is not None],
-        default=0.0,
-    )
-    if is_frag and max_frag_cycles > 0 and peak_cycles > max_frag_cycles:
-        info["fillrate_risk"] = True
-    return info
-
-
-def analyze_shaders(
-    shader_dir_str: str,
-    validator_spec: str = "malioc:Mali-G31",
-    max_frag_cycles: float = 0.0,
-) -> dict:
-    """Validate captured guest GLES shaders according to profile SHADER_VALIDATOR spec:
-    - 'malioc:Mali-G31' / 'malioc:Mali-G52' (uses malioc --format json when installed, else glslangValidator)
-    - 'glslang:es' (strict OpenGL ES check — ideal for PowerVR GE8300 / A133P)
-    - 'glslang' (standard glslangValidator — e.g. Adreno / generic)
-    - 'none' (skip shader validation)
-    Also flags 1080p Mali fillrate bottlenecks (`fillrate_bottleneck_1080p_risk`) when
-    fragment shader longest/total cycles exceed `max_frag_cycles` (e.g. 18 for Mali-G52 1080p60).
-    """
-    spec = (validator_spec or "none").strip()
-    if spec.lower() == "none":
-        return {
-            "validator": "none",
-            "validator_spec": spec,
-            "target_core": "",
-            "shaders_checked": 0,
-            "shader_errors": 0,
-            "fillrate_bottleneck_1080p_risk": False,
-            "heavy_fragment_shaders": [],
-            "stack_spilling_shaders": [],
-            "diagnostics": "",
-        }
-
-    if ":" in spec:
-        kind, target = spec.split(":", 1)
-    elif spec.lower().startswith("mali"):
-        kind, target = "malioc", spec
-    else:
-        kind, target = spec.lower(), ""
-
-    shader_dir = Path(shader_dir_str)
-    malioc = shutil.which("malioc")
-    glslang = shutil.which("glslangValidator")
-
-    if kind == "malioc" and malioc:
-        validator = "malioc"
-    elif kind in ("malioc", "glslang") and glslang:
-        validator = "glslangValidator"
-    else:
-        return {
-            "validator": "none",
-            "validator_spec": spec,
-            "target_core": target,
-            "shaders_checked": 0,
-            "shader_errors": 0,
-            "fillrate_bottleneck_1080p_risk": False,
-            "heavy_fragment_shaders": [],
-            "stack_spilling_shaders": [],
-            "diagnostics": "",
-        }
-
-    errors = 0
-    checked = 0
-    diag_lines: list[str] = []
-    heavy_frags: list[dict] = []
-    spilling: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="pm-shdr-") as tmp:
-        stages = _extract_shader_stages(shader_dir, Path(tmp))
-        for label, spath in stages:
-            checked += 1
-            if kind == "glslang" and target == "es":
-                src_txt = spath.read_text(errors="replace")
-                vm = re.search(r"^\s*#version\s+(\d+)(\s+\w+)?", src_txt, re.MULTILINE)
-                if vm:
-                    ver_num = int(vm.group(1))
-                    profile_kw = (vm.group(2) or "").strip().lower()
-                    if ver_num != 100 and profile_kw != "es":
-                        errors += 1
-                        diag_lines.append(f"[{label}] Non-ES #version {ver_num} {profile_kw} rejected in strict glslang:es mode")
-                        continue
-            if validator == "malioc":
-                cmd = [malioc, "--core", target or "Mali-G31", "--format", "json", str(spath)]
-            else:
-                cmd = [glslang, str(spath)]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            if res.returncode != 0:
-                errors += 1
-                msg = (res.stdout + "\n" + res.stderr).strip().splitlines()[:6]
-                diag_lines.append(f"[{label}] " + " | ".join(msg))
-            elif validator == "malioc":
-                m_info = parse_malioc_json(res.stdout, label, max_frag_cycles=max_frag_cycles)
-                if m_info["has_stack_spilling"]:
-                    spilling.append(label)
-                if m_info["fillrate_risk"]:
-                    heavy_frags.append({
-                        "shader": label,
-                        "longest_path_cycles": m_info["longest_path_cycles"],
-                        "total_cycles": m_info["total_cycles"],
-                        "budget_cycles": max_frag_cycles,
-                    })
-
-    return {
-        "validator": validator,
-        "validator_spec": spec,
-        "target_core": target,
-        "shaders_checked": checked,
-        "shader_errors": errors,
-        "fillrate_bottleneck_1080p_risk": len(heavy_frags) > 0,
-        "heavy_fragment_shaders": heavy_frags[:15],
-        "stack_spilling_shaders": spilling[:15],
-        "diagnostics": "\n".join(diag_lines[:20]),
-    }
+# Shader extraction & malioc/glslang validation live in host/analyzer/shaders.py (re-exported above).
 
 
 def _qmp_exec(qmp_sock: str, commands: list[dict], timeout: float = 10.0) -> list[dict]:
@@ -1934,9 +1711,14 @@ if __name__ == "__main__":
         mham = int(sys.argv[6]) if len(sys.argv) > 6 else 12
         print(json.dumps(wait_visual_anchor(sys.argv[2], sys.argv[3], sys.argv[4], tmo, mham)))
     elif mode == "parse_crash":
-        print(json.dumps(parse_crash_report(sys.argv[2]) if len(sys.argv) > 2 else None))
+        lp = sys.argv[3] if len(sys.argv) > 3 else ""
+        print(json.dumps(parse_crash_report(sys.argv[2], lp) if len(sys.argv) > 2 else None))
     elif mode == "parse_crash_dir":
-        print(json.dumps(parse_crash_dir(sys.argv[2]) if len(sys.argv) > 2 else None))
+        lp = sys.argv[3] if len(sys.argv) > 3 else ""
+        print(json.dumps(parse_crash_dir(sys.argv[2], lp) if len(sys.argv) > 2 else None))
+    elif mode == "parse_tcg_plugin":
+        mi = int(sys.argv[4]) if len(sys.argv) > 4 else 15
+        print(json.dumps(parse_tcg_plugin_log(sys.argv[2], sys.argv[3], mi)))
     elif mode == "vpad_run":
         print(json.dumps(vpad_run(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])))
     elif mode == "encode_frame":

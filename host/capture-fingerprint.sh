@@ -211,9 +211,14 @@ d = json.load(open(p, encoding="utf-8"))
 for k in ("schema_version", "abi", "cpu_clusters", "memory", "storage_ports"):
     assert k in d, f"Missing key in fingerprint: {k}"
 print(f"[capture-fingerprint] OK: {p}")
-print(f"  Model: {d.get('device_tree_model')} | GLIBC: {d['abi'].get('max_glibc')} | RAM avail: {d['memory'].get('mem_avail_idle_mb')} MiB")
+mem = d["memory"]
+cma_str = f" | CMA: {mem['cma_free_mb']}/{mem['cma_total_mb']} MiB" if "cma_total_mb" in mem else ""
+print(f"  Model: {d.get('device_tree_model')} | GLIBC: {d['abi'].get('max_glibc')} | RAM avail: {mem.get('mem_avail_idle_mb')} MiB | ZRAM: {mem.get('zram_mb', 0)} MiB{cma_str}")
 for c in d["cpu_clusters"]:
-    print(f"  Cluster {c['index']} (cpus={c['cpus']}, cap={c['capacity']}): int={c['int_mops']} neon={c['neon_mops']} mem={c['mem_mbps']} -> score={c['composite_score']}")
+    v2 = ""
+    if "game_score" in c:
+        v2 = f" ptr={c.get('ptr_chase_mops')} ind={c.get('indirect_mops')} fp={c.get('fp_phys_mops')} game={c.get('game_score')}"
+    print(f"  Cluster {c['index']} (cpus={c['cpus']}, cap={c['capacity']}): int={c['int_mops']} neon={c['neon_mops']} mem={c['mem_mbps']} -> score={c['composite_score']}{v2}")
 sp = d["storage_ports"]
 print(f"  Storage ({sp['dir']}): read={sp['seq_read_bps']/1e6:.1f} MB/s, write={sp['seq_write_bps']/1e6:.1f} MB/s, 4K={sp['rand_4k_iops']:.0f} IOPS")
 PY

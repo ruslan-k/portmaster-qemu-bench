@@ -2,7 +2,7 @@
 // Static ARM64 build: aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -Werror -o pm-vpad.aarch64 guest/pm-vpad.c
 //
 // Configurable via environment variables:
-//   VPAD_PERSONA (optional preset: "r36s", "retrogame", "h700", "tsps", "xbox360"; overridden by explicit VPAD_* vars)
+//   VPAD_PERSONA (optional preset: "r36s", "retrogame", "h700", "muos", "rg40xxh", "tsps", "xbox360"; overridden by explicit VPAD_* vars)
 //   VPAD_NAME    (default: "Microsoft X-Box 360 pad" for xbox, "GO-Super Gamepad" for nintendo)
 //   VPAD_VENDOR  (default: "0x045e" for xbox, "0x484b" for nintendo)
 //   VPAD_PRODUCT (default: "0x028e" for xbox, "0x1100" for nintendo)
@@ -192,8 +192,12 @@ static void resolve_vpad_identity(VpadIdentity *id) {
     if (persona && *persona) {
         if (!strcmp(persona, "h700")) {
             def_name = "deeplay-keys"; def_bus = BUS_HOST; def_vid = 0x0001; def_pid = 0x0001; def_ver = 0x0100; def_sticks = 0; xbox = 0;
+        } else if (!strcmp(persona, "muos")) {
+            def_name = "muOS-Input-Source"; def_bus = BUS_HOST; def_vid = 0x0001; def_pid = 0x0001; def_ver = 0x0100; def_sticks = 2; xbox = 0;
+        } else if (!strcmp(persona, "rg40xxh")) {
+            def_name = "H700 Gamepad"; def_bus = BUS_HOST; def_vid = 0x484b; def_pid = 0x14df; def_ver = 0x0100; def_sticks = 2; xbox = 0;
         } else if (!strcmp(persona, "retrogame")) {
-            def_name = "retrogame_joypad"; def_bus = BUS_HOST; def_vid = 0x484b; def_pid = 0x9365; def_ver = 0x0100; def_sticks = 2; xbox = 0;
+            def_name = "retrogame_joypad"; def_bus = BUS_HOST; def_vid = 0x484b; def_pid = 0x1101; def_ver = 0x0100; def_sticks = 2; xbox = 0;
         } else if (!strcmp(persona, "r36s")) {
             def_name = "GO-Super Gamepad"; def_bus = BUS_HOST; def_vid = 0x484b; def_pid = 0x1100; def_ver = 0x0100; def_sticks = 2; xbox = 0;
         } else if (!strcmp(persona, "tsps")) {

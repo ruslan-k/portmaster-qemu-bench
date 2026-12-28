@@ -127,7 +127,7 @@ When creating a new `profile.env`, keep these defaults enabled (already synced i
 | **CPU cluster score** | Within **±7%** of physical `fingerprint.json` (or `fidelity_ratio >= 0.85`) | If host TCG is slower than the physical core (`S_unthrottled < S_target`), quota stays `max` and `calibration_fidelity` (`η`) is surfaced in MCP responses (`recommend_hardware_ssh: true` when `η < 0.75`). |
 | **Idle `MemAvailable`** | Within **±32 MiB** of `target_mem_avail_idle_mb - UMA_VRAM_TAX_MB` | `UMA_VRAM_TAX_MB` defaults to ~`200` (480p), `350` (720p), or `700` (1080p) and can be overridden in `profile.env`. |
 | **microSD exFAT I/O** | Within **±12%** of `storage_ports` after `drop_caches` | Derived directly from `seq_read_bps`, `seq_write_bps`, and `rand_4k_iops`. |
-| **Static GLIBC lint** | `pm_lint_port(source_path, profile="<device>")` | Automatically reads `abi.max_glibc` from `fingerprint.json` (falling back to `MAX_GLIBC_VER` in `profile.env`). |
+| **Static GLIBC lint** | `pm_lint_port(source_path, profile="<device>")` | Reads conservative `MAX_GLIBC_VER` from `profile.env` / templates first (falling back to `abi.max_glibc` in `fingerprint.json`), so fresh CFW snapshots never silently weaken backward compatibility checks. |
 
 ---
 
@@ -167,13 +167,12 @@ Ready-to-adapt `.env` templates live in [`profiles/templates/`](../profiles/temp
 - **CFW:** **ROCKNIX RK3566** (`ROCKNIX-RK3566.aarch64-*-Generic.img.gz`).
 - **How to build:** Identical to `profiles/rgvitapro-rocknix/build-image.sh`! Simply copy `profiles/rgvitapro-rocknix/build-image.sh`, point it at `ROCKNIX-RK3566.aarch64-*-Generic.img.gz`, and set `DTB_MODEL="Powkiddy RGB30"` (or `"Powkiddy x55"` / `"Anbernic RG353M"`), `DISPLAY_WIDTH=720`, `DISPLAY_HEIGHT=720`.
 
-### 4. Anbernic RG35XX Plus / H / SP / RG40XX — Allwinner H700 (`profiles/templates/h700-muos.env`)
+### 4. Anbernic RG35XX Plus / H / SP / RG40XX — Allwinner H700 (`h700-muos`, Included & Live-Verified + `rg40xxh-rocknix` template)
 
-- **Hardware:** 4× Cortex-A53 (`-cpu cortex-a53 -smp 4`), Mali-G31 MP2, 1 GB RAM (`896M` UMA), `640×480` 4:3 (`720×720` on RG CubeXX).
+- **Hardware:** 4× Cortex-A53 (`-cpu cortex-a53 -smp 4`), Mali-G31 MP2, 1 GB LPDDR4 (`0 MiB` ZRAM hard-OOM ceiling, narrow `~540–577 MB/s` RAM bandwidth, `64 MiB` CMA on muOS / `32 MiB` on mainline), `640×480` 4:3 (`720×720` on RG CubeXX).
 - **CFW Variants:**
-  - **muOS** (`muOS-RG35XX-*.img.gz`): Uses a lightweight Buildroot/BusyBox init (not systemd!), `ext4` rootfs + `exfat` `/mnt/mmc`, DRM/KMS + `libmali` (no Wayland compositor), PortMaster in `/mnt/mmc/ROMS/Ports/` and `/mnt/mmc/MUOS/PortMaster/`.
-    - **QEMU tips:** Start `dropbear`/`sshd` and `/usr/local/bin/pm-vpad` from `/etc/init.d/S99bench`; replace `libmali` with glibc-matched Mesa `virgl` (`-Dgallium-drivers=virgl` or Debian Bookworm/Trixie `arm64` Mesa depending on muOS glibc); set `GUEST_WAYLAND_DISPLAY=""`, `PROFILE_ENV_VARS="SDL_VIDEODRIVER=kmsdrm"`, `EXIT_HOTKEY="GUIDE START"`, and `GUEST_PORTS_DIR="/mnt/mmc/ROMS/Ports"`.
-  - **Knulli (Batocera fork)** (`knulli-h700-*.img.gz`): Stores rootfs in `p1/boot/batocera` squashfs + `ext4`/`exfat` `SHARE` partition (`/userdata/roms/ports`). Unpack `batocera` squashfs to `ext4`, replace `libmali` with Mesa `virgl`, disable `S31emulationstation`, and set `GUEST_PORTS_DIR="/userdata/roms/ports"`.
+  - **muOS** (`profiles/h700-muos/`, Included & Live-Verified): Rootless `podman` KMSDRM + ALSA builder (`profiles/h700-muos/build-image.sh`) matching real `sun50iw9` muOS (`4×A53 @ 1.8 GHz`, `0 MiB` ZRAM/swap, `/mnt/sdcard/ROMS/Ports` + `/mnt/mmc/ROMS/Ports` symlink, `GUIDE+START` exit hotkey, `23.3/11.9 MB/s` microSD, measured `muOS-Input-Source 0x0001:0x0001` uinput, self-contained PortMaster `control.txt`).
+  - **Mainline ROCKNIX / Knulli on RG40XX H** (`profiles/templates/rg40xxh-rocknix.env` + `rg40xxh-rocknix.fingerprint.json`): Worst-case `1.416 GHz` mainline H700 profile (`0 MiB` ZRAM, `/storage/roms/ports`, measured `H700 Gamepad 0x484b:0x14df`).
 
 ### 5. TrimUI Smart Pro / Brick — Allwinner A133P (`profiles/templates/a133p-crossmix.env`)
 

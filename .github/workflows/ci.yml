@@ -21,7 +21,7 @@ jobs:
 
       - name: ShellCheck host & profile scripts
         run: |
-          shellcheck -S error host/*.sh profiles/*/build-image.sh
+          shellcheck -S error host/*.sh host/lib/*.sh profiles/*/build-image.sh
 
       - name: Compile guest/pm-vpad.c, pm-probe.c & pm-glstats.c (native x86_64 + ARM64 + armhf)
         run: |

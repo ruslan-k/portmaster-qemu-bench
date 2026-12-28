@@ -48,6 +48,30 @@ LOOP=$(sudo losetup -f --show "$WORK/ports.raw")
 sudo mount -t exfat -o umask=000 "$LOOP" "$WORK/mnt"
 mkdir -p "$WORK/mnt/ports"
 
+echo "[make-port-disk] Auditing $SRC_DIR for exFAT case-folding collisions..."
+python3 - "$SRC_DIR" <<'PY'
+import os, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+seen: dict[str, str] = {}
+collisions: list[tuple[str, str]] = []
+for dirpath, dirnames, filenames in os.walk(root):
+    rel_dir = os.path.relpath(dirpath, root)
+    for name in list(dirnames) + list(filenames):
+        rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+        key = rel.lower()
+        if key in seen and seen[key] != rel:
+            collisions.append((seen[key], rel))
+        else:
+            seen[key] = rel
+if collisions:
+    print("[make-port-disk] ERROR: exFAT case-folding collision(s) would silently overwrite files:", file=sys.stderr)
+    for a, b in collisions[:20]:
+        print(f"  - {a}  <-->  {b}", file=sys.stderr)
+    sys.exit(2)
+PY
+
 echo "[make-port-disk] Copying $SRC_DIR -> exFAT /ports/..."
 cp -r "$SRC_DIR/." "$WORK/mnt/ports/"
 sync

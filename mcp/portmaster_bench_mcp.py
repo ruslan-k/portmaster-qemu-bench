@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.13.0).
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.14.0).
 
 Device-agnostic `pm_*` tool suite optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
 - Instant 0.1s CoW QMP SCSI hot-plug for cached multi-GB exFAT port disks (`port_disk`)
@@ -227,6 +227,13 @@ def call_session_start(args: dict) -> dict:
     if checkpoint and not DISK_RE.match(checkpoint):
         raise ValueError(f"Invalid checkpoint name: {checkpoint}")
     freeze_after = "1" if args.get("freeze_on_think", False) else "0"
+    strict_raw = args.get("strict_input", False)
+    if isinstance(strict_raw, bool):
+        strict_arg = "1" if strict_raw else "0"
+    else:
+        strict_arg = str(strict_raw or "0").strip()
+        if strict_arg and strict_arg not in ("0", "1", "true", "false", "retrogame", "muos", "h700", "rg40xxh", "r36s"):
+            raise ValueError(f"Invalid strict_input persona: {strict_arg}")
     path_on_worker = bool(args.get("path_on_worker", False))
 
     staging_tgz = f"/dev/shm/mcp-upload-{uuid.uuid4().hex}.tar.gz"
@@ -252,7 +259,7 @@ def call_session_start(args: dict) -> dict:
             f"{shlex.quote(remote_archive)} {shlex.quote(launch_script)} "
             f"{shlex.quote(str(boot_wait))} {shlex.quote(str(lease_ttl))} "
             f"{shlex.quote(profile)} {shlex.quote(frame_mode)} {shlex.quote(env_b64)} "
-            f"{shlex.quote(checkpoint)} {shlex.quote(freeze_after)}",
+            f"{shlex.quote(checkpoint)} {shlex.quote(freeze_after)} {shlex.quote(strict_arg)}",
             timeout=240,
         )
         return format_frame_response(data)
@@ -362,6 +369,10 @@ def call_session_inspect(args: dict) -> dict:
     if not SID_RE.match(sid):
         raise ValueError("Invalid session_id")
     kind = args.get("kind", "ps")
+    if kind == "passes":
+        return call_inspect_frame_passes(args)
+    if kind == "hang":
+        return call_debug_hang(args)
     if kind not in ("ps", "maps", "psi", "log", "audio", "video", "saves", "input"):
         raise ValueError("Unsupported inspect kind")
     data = run_remote_bench(
@@ -430,7 +441,8 @@ def call_session_close(args: dict) -> dict:
 
 
 def call_batch_test(args: dict) -> dict:
-    source_path = args["source_path"]
+    source_path = args.get("source_path")
+    port_disk = args.get("port_disk")
     launch_script = args["launch_script"]
     profile = validate_profile(args.get("profile"))
     mode = args.get("mode", "accurate")
@@ -438,15 +450,46 @@ def call_batch_test(args: dict) -> dict:
         raise ValueError("mode must be 'accurate' or 'smoke'")
     path_on_worker = bool(args.get("path_on_worker", False))
     verify_relaunch = "1" if args.get("verify_relaunch", False) else "0"
-    steps = args.get("input_sequence") or [
-        "sleep 6", "tap START 150", "sleep 2", "tap A 150", "sleep 5"
-    ]
-    input_script = validate_steps(steps)
+    tcg_profile = str(args.get("tcg_profile") or "").strip()
+    if tcg_profile and tcg_profile not in ("rk3326-cache", "hotblocks"):
+        raise ValueError("tcg_profile must be 'rk3326-cache' or 'hotblocks'")
+
     staging_tgz = f"/dev/shm/mcp-upload-{uuid.uuid4().hex}.tar.gz"
+    uploaded = False
     try:
-        remote_archive = source_path if path_on_worker else staging_tgz
-        if not path_on_worker:
-            stream_port_to_host(source_path, staging_tgz)
+        if port_disk:
+            if not DISK_RE.match(str(port_disk)):
+                raise ValueError(f"Invalid port_disk name: {port_disk}")
+            remote_archive = f"port_disk:{port_disk}"
+        else:
+            if not source_path:
+                raise ValueError("Either 'source_path' or 'port_disk' must be provided")
+            if path_on_worker:
+                remote_archive = source_path
+            else:
+                stream_port_to_host(source_path, staging_tgz)
+                remote_archive = staging_tgz
+                uploaded = True
+
+        if tcg_profile:
+            trace = str(args.get("trace") or "").strip()
+            if trace and not re.match(r"^[a-zA-Z0-9_.:/~-]+$", trace):
+                raise ValueError(f"Invalid trace reference: {trace}")
+            boot_wait = float(args.get("boot_wait_sec", 5))
+            run_sec = float(args.get("run_sec", 4))
+            data = run_remote_bench(
+                f"{BENCH_DIR}/session-ctl.sh profile-tcg {shlex.quote(profile)} "
+                f"{shlex.quote(remote_archive)} {shlex.quote(launch_script)} "
+                f"{shlex.quote(tcg_profile)} {shlex.quote(trace)} "
+                f"{shlex.quote(str(boot_wait))} {shlex.quote(str(run_sec))}",
+                timeout=240,
+            )
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+
+        steps = args.get("input_sequence") or [
+            "sleep 6", "tap START 150", "sleep 2", "tap A 150", "sleep 5"
+        ]
+        input_script = validate_steps(steps)
         data = run_remote_bench(
             f"{BENCH_DIR}/pool-run-mcp.sh {shlex.quote(mode)} "
             f"{shlex.quote(remote_archive)} {shlex.quote(launch_script)} "
@@ -460,7 +503,7 @@ def call_batch_test(args: dict) -> dict:
                 content.append({"type": "image", "data": b64_img, "mimeType": "image/png"})
         return {"content": content, "isError": False}
     finally:
-        if not path_on_worker:
+        if uploaded:
             subprocess.run(SSH_OPTS + [f"rm -f {shlex.quote(staging_tgz)}"], capture_output=True)
 
 
@@ -769,6 +812,7 @@ TOOLS = [
                 "checkpoint": {"type": "string", "description": "Optional saved disk_state checkpoint name to pre-inject (saves + shader cache + configs) before launch."},
                 "freeze_on_think": {"type": "boolean", "default": False, "description": "If true, pause VM virtual clock (QMP stop) immediately after boot_wait so agent thinking consumes 0ms game time."},
                 "diag_trace": {"type": "string", "enum": ["ld", "syscalls"], "description": "Optional early-crash diagnostic mode: 'ld' (glibc LD_DEBUG=libs,bindings) or 'syscalls' (strace -f on file/process/ioctl/mmap), surfaced in pm_session_inspect(kind='log')."},
+                "strict_input": {"description": "Strict non-Xbox BUS_HOST controller test: pass true (uses profile non-Xbox persona) or explicit persona ('retrogame', 'muos', 'h700', 'rg40xxh'). Injects SDL mapping ONLY into PortMaster control.txt and unsets global SDL_GAMECONTROLLERCONFIG so launchers missing $sdl_controllerconfig fail immediately."},
                 "path_on_worker": {"type": "boolean", "default": False, "description": "If true, `source_path` refers to an archive path already residing on the worker host."},
             },
             "required": ["launch_script"],
@@ -908,7 +952,9 @@ TOOLS = [
             "Inspect a running handheld QEMU session without sending input: "
             "'ps' (RSS/CPU), 'maps' (.so/gl4es/unity), 'psi' (memory pressure), 'log' (/tmp/port.log + port log.txt + LD_DEBUG/strace), "
             "'audio' (ALSA status + live WAV RMS dBFS), 'video' (native resolution bbox + 300ms motion), "
-            "'saves' (bind mounts + exFAT writes + $HOME leaks), 'input' (gptokeyb + evdev/uinput holders)."
+            "'saves' (bind mounts + exFAT writes + $HOME leaks), 'input' (gptokeyb + evdev/uinput holders), "
+            "'passes' (one-shot SIGUSR1 GLES FBO / Vulkan VkRenderPass breakdown with caller module+0xRVA), "
+            "'hang' (per-thread wchan, guest gdb -batch bt, gdb.sock, and resolved .crash.json / box64 crash report)."
         ),
         "inputSchema": {
             "type": "object",
@@ -916,7 +962,7 @@ TOOLS = [
                 "session_id": {"type": "string"},
                 "kind": {
                     "type": "string",
-                    "enum": ["ps", "maps", "psi", "log", "audio", "video", "saves", "input"],
+                    "enum": ["ps", "maps", "psi", "log", "audio", "video", "saves", "input", "passes", "hang"],
                     "default": "ps",
                 },
             },
@@ -924,48 +970,18 @@ TOOLS = [
         },
     },
     {
-        "name": "pm_inspect_frame_passes",
-        "description": (
-            "Trigger a one-shot SIGUSR1 single-frame render-pass capture in guest pm-glstats.so (zero overhead when idle): "
-            "returns the exact chronological list of GLES FBOs / Vulkan VkRenderPasses for one presented frame with viewport size, "
-            "draws, clears, mid-frame stalls, GL program ID, and caller module+0xRVA (pinpoints Bloom/GrabPass/post-FX bottlenecks)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": {"type": "string"},
-            },
-            "required": ["session_id"],
-        },
-    },
-    {
-        "name": "pm_debug_hang",
-        "description": (
-            "Inspect hung or deadlocked port processes inside a live session: dumps per-thread state and /proc/<pid>/task/*/wchan, "
-            "runs guest `gdb -batch thread apply all bt` if available, reports the host QEMU gdbstub Unix socket (`gdb.sock`), "
-            "and returns any resolved post-mortem pm-glstats `.crash.json` report (`pc_rva`, `lr_rva`, `backtrace_rva`, `flight_tail`)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": {"type": "string"},
-            },
-            "required": ["session_id"],
-        },
-    },
-    {
         "name": "pm_decompile_target",
         "description": (
-            "Local headless targeted decompilation router for closed-source ports: takes a local `port_dir` and a target string "
-            "straight from pm-glstats Flight Recorder / passes.json / crash_report (e.g. 'libgame.so+0x42f10', "
-            "'libil2cpp.so+0x8b4210', or 'Assembly-CSharp.dll::PlayerController.Update') and returns bounded C/C# pseudocode "
-            "or disassembly via r2/rizin + ghidra (`pdg`), `ilspycmd`, `Il2CppDumper`, or `objdump` in 0.5-2s."
+            "Local headless targeted decompilation & search router for closed-source ports: takes a local `port_dir` and "
+            "either an address/symbol ('libgame.so+0x42f10', 'libil2cpp.so+0x8b4210', 'Assembly-CSharp.dll::Player.Update') "
+            "OR a search selector ('[file::]str:<pattern>' for string + xref lookup, '[file::]xref:<symbol_or_hex>' for "
+            "callers of glReadPixels / function RVAs). Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, `Il2CppDumper`, or `objdump`."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "port_dir": {"type": "string", "description": "Local path to unpacked port directory (or directly to the binary/DLL)."},
-                "target": {"type": "string", "description": "Target address or managed symbol, e.g. 'libgame.so+0x42f10' or 'Assembly-CSharp.dll::Namespace.Type.Method'."},
+                "target": {"type": "string", "description": "Target 'module+0xRVA', 'Assembly.dll::Type.Method', '[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'."},
                 "max_lines": {"type": "integer", "default": 90, "description": "Maximum output lines (10..400, default 90)."},
             },
             "required": ["port_dir", "target"],
@@ -1015,12 +1031,14 @@ TOOLS = [
         "description": (
             "One-shot batch test on a warm handheld QEMU slot: deploy port, execute input_sequence, capture 3 PNGs "
             "(boot, ingame, after EXIT_HOTKEY exit), audio RMS, memory/OOM stats, GLES shader diagnostics, and "
-            "optional verify_relaunch idempotency + save-leak check."
+            "optional verify_relaunch idempotency + save-leak check. Set `tcg_profile` ('rk3326-cache' or 'hotblocks') "
+            "to run an ephemeral cold-slot QEMU TCG plugin profiling pass returning ASLR-resolved `module+0xRVA` hotspots."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "source_path": {"type": "string"},
+                "port_disk": {"type": "string", "description": "Optional cached read-only exFAT port_disk name (supported when tcg_profile is set)."},
                 "launch_script": {"type": "string"},
                 "profile": PROFILE_PROP,
                 "mode": {"type": "string", "enum": ["accurate", "smoke"], "default": "accurate"},
@@ -1031,8 +1049,16 @@ TOOLS = [
                     "default": False,
                     "description": "If true, audit exFAT saves / $HOME leaks after first exit and perform a second launch + exit check to catch non-idempotent launch scripts.",
                 },
+                "tcg_profile": {
+                    "type": "string",
+                    "enum": ["rk3326-cache", "hotblocks"],
+                    "description": "Run an ephemeral cold slot with QEMU libcache.so (256 KB L2 RK3326 model) or libhotblocks.so and resolve hotspots against /proc/<pid>/maps into module+0xRVA.",
+                },
+                "trace": {"type": "string", "description": "Optional recorded trace reference replayed during tcg_profile runs (e.g. 'latest')."},
+                "boot_wait_sec": {"type": "number", "default": 5},
+                "run_sec": {"type": "number", "default": 4},
             },
-            "required": ["source_path", "launch_script"],
+            "required": ["launch_script"],
         },
     },
     {
@@ -1143,7 +1169,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.13.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.14.0"},
                 },
             })
         elif method == "notifications/initialized":

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "probe_version": "pm-probe-2.0",
+  "device_tree_model": "BatleXP G350",
+  "reference_note": "Hardware-identical RK3326 (4x Cortex-A35 @ 1.416 GHz, Mali-G31, 1 GB DDR3L, 640x480) reference fingerprint for r36s-archr calibration.",
+  "abi": {
+    "arch": "aarch64",
+    "kernel_release": "6.12.114",
+    "pagesize": 4096,
+    "max_glibc": "2.39",
+    "compat_armhf": true,
+    "neon_enabled": true,
+    "display_backend": "kmsdrm"
+  },
+  "cpu_clusters": [
+    {
+      "index": 0,
+      "cpus": [0, 1, 2, 3],
+      "count": 4,
+      "capacity": 1024,
+      "max_khz": 1416000,
+      "int_mops": 509.67,
+      "neon_mops": 1319.05,
+      "mem_mbps": 1075.61,
+      "ptr_chase_mops": 5.77,
+      "indirect_mops": 57.96,
+      "fp_phys_mops": 349.47,
+      "composite_score": 865.67,
+      "game_score": 226.46
+    }
+  ],
+  "memory": {
+    "mem_total_mb": 983,
+    "mem_avail_idle_mb": 712,
+    "zram_mb": 1024,
+    "cma_total_mb": 32,
+    "cma_free_mb": 30
+  },
+  "storage_ports": {
+    "ok": true,
+    "dir": "/storage/roms/ports",
+    "seq_read_bps": 65380251,
+    "seq_write_bps": 27622538,
+    "rand_4k_iops": 3235.0
+  },
+  "display": {
+    "width": 640,
+    "height": 480,
+    "refresh_hz": 60
+  },
+  "gamepad": {
+    "name": "retrogame_joypad",
+    "vendor": "0x484b",
+    "product": "0x1101"
+  }
+}

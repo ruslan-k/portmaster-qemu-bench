@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "probe_version": "pm-probe-2.0",
+  "device_tree_model": "Anbernic RG40XX H",
+  "abi": {
+    "arch": "aarch64",
+    "kernel_release": "7.2.0",
+    "pagesize": 4096,
+    "max_glibc": "2.44",
+    "compat_armhf": true,
+    "neon_enabled": true,
+    "display_backend": "kmsdrm"
+  },
+  "cpu_clusters": [
+    {
+      "index": 0,
+      "cpus": [0, 1, 2, 3],
+      "count": 4,
+      "capacity": 1024,
+      "max_khz": 1416000,
+      "int_mops": 613.64,
+      "neon_mops": 1428.27,
+      "mem_mbps": 540.67,
+      "ptr_chase_mops": 4.63,
+      "indirect_mops": 57.87,
+      "fp_phys_mops": 389.53,
+      "composite_score": 843.44,
+      "game_score": 234.32
+    }
+  ],
+  "memory": {
+    "mem_total_mb": 975,
+    "mem_avail_idle_mb": 766,
+    "zram_mb": 0,
+    "cma_total_mb": 32,
+    "cma_free_mb": 27
+  },
+  "storage_ports": {
+    "ok": true,
+    "dir": "/storage/roms/ports",
+    "seq_read_bps": 22940086,
+    "seq_write_bps": 15583915,
+    "rand_4k_iops": 2596.2
+  },
+  "display": {
+    "width": 640,
+    "height": 480,
+    "refresh_hz": 60
+  },
+  "gamepad": {
+    "name": "H700 Gamepad",
+    "vendor": "0x484b",
+    "product": "0x14df"
+  }
+}

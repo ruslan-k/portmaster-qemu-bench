@@ -18,12 +18,19 @@ fi
 source "$PROFILE_FILE"
 
 # Auto-source host-specific Hardware-Twin calibration overlay (~/.cache/portmaster-bench/<host-id>/<profile>.cal.env)
-if [[ "${PM_SKIP_CAL_ENV:-0}" != "1" && -x "$BENCH_DIR/calibrate-slot.py" ]]; then
+if [[ -z "${PM_TCG_PROFILE:-}" && "${PM_SKIP_CAL_ENV:-0}" != "1" && -x "$BENCH_DIR/calibrate-slot.py" ]]; then
   CAL_FILE=$("$BENCH_DIR/calibrate-slot.py" --profile "$PROFILE" --print-cal-path 2>/dev/null || true)
   if [[ -n "$CAL_FILE" && -f "$CAL_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$CAL_FILE"
   fi
+fi
+
+# When running deterministic QEMU TCG plugins (instruction/cache counters are wall-clock invariant),
+# allow up to 4 physical cores so full-system boot completes quickly even under libcache.so instrumentation.
+if [[ -n "${PM_TCG_PROFILE:-}" && "${HOST_CORES_PER_SLOT:-1}" -lt 4 ]]; then
+  HOST_CORES_PER_SLOT="4"
+  HOST_CORE_OFFSET="0"
 fi
 
 BASEDIR="$BENCH_DIR/base/${PROFILE}"
@@ -152,7 +159,7 @@ if [[ -n "${PM_TCG_PROFILE:-}" && -d "$QEMU_PLUGIN_DIR" ]]; then
     rk3326-cache)
       if [[ -f "$QEMU_PLUGIN_DIR/libcache.so" ]]; then
         QEMU_ARGS+=(
-          -plugin "$QEMU_PLUGIN_DIR/libcache.so,iblksize=64,iassoc=2,icachesize=32768,dblksize=64,dassoc=4,dcachesize=32768,l2blksize=64,l2assoc=8,l2cachesize=262144"
+          -plugin "$QEMU_PLUGIN_DIR/libcache.so,iblksize=64,iassoc=2,icachesize=32768,dblksize=64,dassoc=4,dcachesize=32768,l2blksize=64,l2assoc=8,l2cachesize=262144,limit=256"
           -d plugin -D "$WORKDIR/tcg-cache.log"
         )
       fi
@@ -160,7 +167,7 @@ if [[ -n "${PM_TCG_PROFILE:-}" && -d "$QEMU_PLUGIN_DIR" ]]; then
     hotblocks)
       if [[ -f "$QEMU_PLUGIN_DIR/libhotblocks.so" ]]; then
         QEMU_ARGS+=(
-          -plugin "$QEMU_PLUGIN_DIR/libhotblocks.so"
+          -plugin "$QEMU_PLUGIN_DIR/libhotblocks.so,inline=true"
           -d plugin -D "$WORKDIR/tcg-hotblocks.log"
         )
       fi

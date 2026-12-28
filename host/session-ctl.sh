@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller v4.13 (runs inside distrobox pm-lab or Linux host)
+# Multi-profile interactive session controller v4.14 (runs inside distrobox pm-lab or Linux host)
 # Usage:
-#   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
+#   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0] [strict_input=0]
 #   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
 #   session-ctl.sh replay <session_id> [trace_ref="latest"] [frame_mode=compact] [freeze_after=0] [telemetry=full] [sync_visual=0] [visual_timeout_sec=12] [visual_max_hamming=12]
 #   session-ctl.sh checkpoint <session_id> <save|load|list|delete> [name=""] [relaunch=1] [boot_wait=5] [frame_mode=compact]
 #   session-ctl.sh inspect <session_id> <kind>
 #   session-ctl.sh inspect-passes <session_id>
 #   session-ctl.sh debug-hang <session_id>
+#   session-ctl.sh profile-tcg <profile> <archive_or_port_disk> <launch_sh> [tcg_profile=rk3326-cache] [trace_ref=""] [boot_wait=5] [run_sec=4]
 #   session-ctl.sh patch <session_id> <tar_gz_path>
 #   session-ctl.sh exec <session_id> <command_b64>
 #   session-ctl.sh relaunch <session_id> [boot_wait=5] [frame_mode=compact]
@@ -16,403 +17,19 @@
 #   session-ctl.sh profiles
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCH_DIR="${PM_BENCH_DIR:-$HOME/pm-bench}"
 [[ ! -d "$BENCH_DIR" && -d "$HOME/r36s-bench" ]] && BENCH_DIR="$HOME/r36s-bench"
 CMD="${1:?command required}"
 shift
 SSH_BASE=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5)
 
-load_profile() {
-  local prof="$1"
-  local pfile="$BENCH_DIR/profiles/${prof}/profile.env"
-  if [[ ! -f "$pfile" ]]; then
-    echo "Unknown profile: $prof (missing $pfile)" >&2
-    exit 1
-  fi
-  PROFILE="$prof"
-  # shellcheck disable=SC1090
-  source "$pfile"
-  LOCKDIR="/dev/shm/pm-${PROFILE}-locks"
-  mkdir -p "$LOCKDIR" /dev/shm/pm-core-locks
-}
-
-sanitize_json() {
-  local raw="${1:-}" fallback="${2:-null}"
-  if [[ -n "$raw" ]] && printf '%s\n' "$raw" | jq -e . >/dev/null 2>&1; then
-    printf '%s' "$raw"
-  else
-    printf '%s' "$fallback"
-  fi
-}
-
-profile_phys_cores() {
-  local mode="${1:-accurate}" slot="${2:-1}"
-  local raw=""
-  if [[ -n "${BIGLITTLE_BIG_CORES:-}" || -n "${BIGLITTLE_LITTLE_CORES:-}" ]]; then
-    raw="${BIGLITTLE_LITTLE_CORES:-},${BIGLITTLE_BIG_CORES:-}"
-  elif [[ -x "$BENCH_DIR/get-slot-cpus.sh" ]]; then
-    raw=$("$BENCH_DIR/get-slot-cpus.sh" "$mode" "$slot" "${HOST_CORES_PER_SLOT:-2}" "${HOST_CORE_OFFSET:-0}" 2>/dev/null || true)
-  fi
-  printf '%s\n' "$raw" | tr ',' '\n' | awk '/^[0-9]+$/ {seen[$1]=1} END {for (c in seen) print c}' | sort -n | paste -sd ' ' -
-}
-
-cores_touch_high_cluster() {
-  local cores_str="$1" c
-  for c in $cores_str; do
-    if [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 2 )); then
-      return 0
-    fi
-  done
-  return 1
-}
-
-acquire_core_group_lock() {
-  local mode="${1:-accurate}" cores_str="${2:-}"
-  [[ "$mode" == "accurate" ]] || return 0
-  cores_touch_high_cluster "$cores_str" || return 0
-  mkdir -p /dev/shm/pm-core-locks
-  exec 8>"/dev/shm/pm-core-locks/high-cores.lock"
-  flock -w "${PM_CORE_LOCK_WAIT_SEC:-60}" 8 || true
-}
-
-release_core_group_lock() {
-  exec 8>&- 2>/dev/null || true
-}
-
-detect_core_contention_json() {
-  local my_dir="$WORKDIR"
-  local my_mode
-  my_mode=$(cat "$my_dir/mode" 2>/dev/null || echo "${MODE:-accurate}")
-  [[ "$my_mode" == "accurate" ]] || { echo '[]'; return 0; }
-  local my_cores
-  my_cores=$(cat "$my_dir/phys_cores" 2>/dev/null || true)
-  [[ -n "$my_cores" ]] || { echo '[]'; return 0; }
-
-  local peers=() dir psid ppid pcores pmode pst c mc overlap
-  for dir in /dev/shm/pm-*-slot-*; do
-    [[ -d "$dir" && "$dir" != "$my_dir" ]] || continue
-    [[ -f "$dir/session.id" && -f "$dir/phys_cores" ]] || continue
-    pmode=$(cat "$dir/mode" 2>/dev/null || echo "accurate")
-    [[ "$pmode" == "accurate" ]] || continue
-    ppid=$(cat "$dir/qemu.pid" 2>/dev/null || echo 0)
-    [[ "$ppid" =~ ^[0-9]+$ ]] && kill -0 "$ppid" 2>/dev/null || continue
-    # Paused VMs (QMP stop / freeze_on_think) consume 0 CPU -> no contention
-    pst=$("$BENCH_DIR/analyze-media.py" qmp_status "$dir/qmp.sock" 2>/dev/null | jq -r 'if .running == false then "paused" else "running" end' || echo "running")
-    [[ "$pst" == "running" ]] || continue
-    pcores=$(cat "$dir/phys_cores" 2>/dev/null || true)
-    overlap=0
-    for c in $pcores; do
-      for mc in $my_cores; do
-        if [[ "$c" == "$mc" ]]; then overlap=1; break 2; fi
-      done
-    done
-    if (( overlap == 1 )); then
-      psid=$(cat "$dir/session.id" 2>/dev/null || basename "$dir")
-      peers+=("$psid")
-    fi
-  done
-  if (( ${#peers[@]} == 0 )); then
-    echo '[]'
-  else
-    printf '%s\n' "${peers[@]}" | jq -R . | jq -s .
-  fi
-}
-
-set_host_gpu_dpm() {
-  local level="${1:-}"
-  [[ -n "$level" ]] || return 0
-  for p in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
-    if [[ -w "$p" ]]; then
-      echo "$level" > "$p" 2>/dev/null || true
-    fi
-  done
-}
-
-restore_host_gpu_dpm_if_unused() {
-  local cur_workdir="${1:-$WORKDIR}"
-  [[ -f "$cur_workdir/gpu_dpm.level" ]] || return 0
-  rm -f "$cur_workdir/gpu_dpm.level"
-  local f dir pid
-  for f in /dev/shm/pm-*-slot-*/gpu_dpm.level; do
-    [[ -f "$f" ]] || continue
-    dir=$(dirname "$f")
-    pid=$(cat "$dir/qemu.pid" 2>/dev/null || echo 0)
-    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-      return 0
-    fi
-  done
-  set_host_gpu_dpm "auto"
-}
-
-cleanup_slot_cgroup() {
-  local cg_cmd=(bash -c)
-  local user_cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
-  if [[ ! -w "$user_cg" ]] && command -v distrobox-host-exec >/dev/null 2>&1; then
-    cg_cmd=(distrobox-host-exec bash -c)
-  fi
-  "${cg_cmd[@]}" '
-    cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/pm-$1-slot-$2.slice"
-    rmdir "$cg"/little-* "$cg"/big-* "$cg/little" "$cg" 2>/dev/null || true
-  ' _ "$PROFILE" "$SLOT" 2>/dev/null || true
-}
-
-read_cal_fidelity_json() {
-  local prof="${1:-$PROFILE}"
-  if [[ -x "$BENCH_DIR/calibrate-slot.py" ]]; then
-    local cf
-    cf=$("$BENCH_DIR/calibrate-slot.py" --profile "$prof" --print-cal-path 2>/dev/null || true)
-    if [[ -n "$cf" && -f "$cf" ]]; then
-      local fid ver preset scoring aot jit ratios
-      fid=$(awk -F'"' '/^PM_CPU_FIDELITY=/{print $2}' "$cf" 2>/dev/null || true)
-      ver=$(awk -F'"' '/^PM_CAL_VERIFIED=/{print $2}' "$cf" 2>/dev/null || echo "0")
-      preset=$(awk -F'"' '/^PM_CAL_PRESET=/{print $2}' "$cf" 2>/dev/null || echo "game_engine")
-      scoring=$(awk -F'"' '/^PM_CAL_SCORING=/{print $2}' "$cf" 2>/dev/null || echo "legacy")
-      aot=$(awk -F'"' '/^PM_HW_FPS_SCALE_AOT=/{print $2}' "$cf" 2>/dev/null || true)
-      jit=$(awk -F'"' '/^PM_HW_FPS_SCALE_JIT=/{print $2}' "$cf" 2>/dev/null || true)
-      ratios=$(awk -F'"' '/^PM_CPU_SUBSYSTEM_RATIOS=/{print $2}' "$cf" 2>/dev/null || true)
-      uma_tax=$(awk -F'"' '/^PM_CAL_UMA_TAX_MB=/{print $2}' "$cf" 2>/dev/null || true)
-      if [[ -n "$fid" ]]; then
-        jq -n \
-          --argjson fid "$fid" \
-          --argjson ver "$([[ "$ver" == "1" ]] && echo true || echo false)" \
-          --arg preset "$preset" \
-          --arg scoring "$scoring" \
-          --arg aot "$aot" \
-          --arg jit "$jit" \
-          --arg ratios "$ratios" \
-          --arg uma "$uma_tax" \
-          '{
-            fidelity_ratio: $fid,
-            verified: $ver,
-            preset: $preset,
-            scoring: $scoring,
-            recommend_hardware_ssh: ($fid < 0.75)
-          }
-          + (if $aot != "" then {hw_fps_scale_aot: ($aot|tonumber)} else {} end)
-          + (if $jit != "" then {hw_fps_scale_jit: ($jit|tonumber)} else {} end)
-          + (if $ratios != "" then {subsystem_ratios: $ratios} else {} end)
-          + (if $uma != "" then {uma_vram_tax_mb: ($uma|tonumber)} else {} end)'
-        return 0
-      fi
-    fi
-  fi
-  echo "null"
-}
-
-qmp_shot() {
-  local workdir="$1" out_png="$2"
-  rm -f "$out_png"
-  if "$BENCH_DIR/analyze-media.py" qmp_shot "${workdir}/qmp.sock" "$out_png" >/dev/null 2>&1 && [[ -s "$out_png" ]]; then
-    return 0
-  fi
-  "${SSH_CMD[@]}" "XDG_RUNTIME_DIR=${GUEST_XDG_RUNTIME_DIR} WAYLAND_DISPLAY=${GUEST_WAYLAND_DISPLAY} grim -" > "$out_png" 2>/dev/null || true
-}
-
-is_vm_paused() {
-  local st
-  st=$("$BENCH_DIR/analyze-media.py" qmp_status "$WORKDIR/qmp.sock" 2>/dev/null | jq -r 'if .running == false then "false" else "true" end' || echo "true")
-  [[ "$st" == "false" ]]
-}
-
-vm_resume() {
-  if is_vm_paused; then
-    "$BENCH_DIR/analyze-media.py" qmp_cont "$WORKDIR/qmp.sock" >/dev/null 2>&1 || true
-  fi
-}
-
-vm_pause() {
-  "$BENCH_DIR/analyze-media.py" qmp_stop "$WORKDIR/qmp.sock" >/dev/null 2>&1 || true
-}
-
-vpad_send_quick() {
-  local line="$1"
-  local b64
-  b64=$(printf '%s\n' "$line" | base64 -w0)
-  if [[ -S "$WORKDIR/vpad.sock" ]]; then
-    local res
-    res=$("$BENCH_DIR/analyze-media.py" vpad_run "$WORKDIR/vpad.sock" "$WORKDIR/qmp.sock" "$WORKDIR" "$b64" 2>/dev/null || echo '{}')
-    if [[ "$(echo "$res" | jq -r '.ok // false')" == "true" ]]; then
-      return 0
-    fi
-  fi
-  "${SSH_CMD[@]}" "VPAD_FIFO=/run/pm-vpad.fifo; [[ -p /run/pm-vpad.fifo ]] || VPAD_FIFO=/run/r36s-vpad.fifo; [[ -p \"\$VPAD_FIFO\" ]] && echo $(printf '%q' "$line") > \"\$VPAD_FIFO\"" || true
-}
-
-record_trace_step() {
-  local actions_str="$1" tel="${2:-full}" frz="${3:-0}" anchor="${4:-}"
-  [[ -n "$actions_str" && -d "${WORKDIR:-}" ]] || return 0
-  jq -cn \
-    --arg actions "$actions_str" \
-    --arg telemetry "$tel" \
-    --arg anchor "$anchor" \
-    --argjson freeze "$([[ "$frz" == "1" ]] && echo true || echo false)" \
-    '{
-      actions: ($actions | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))),
-      telemetry: $telemetry,
-      freeze: $freeze
-    } + (if $anchor != "" then {visual_anchor_dhash: $anchor} else {} end)' >> "$WORKDIR/input.trace.jsonl" 2>/dev/null || true
-}
-
-capture_pre_step_dhash() {
-  local png="$WORKDIR/frame.png"
-  if [[ ! -s "$png" ]]; then
-    png="$WORKDIR/_pre_step.png"
-    qmp_shot "$WORKDIR" "$png" >/dev/null 2>&1 || true
-  fi
-  if [[ -s "$png" ]]; then
-    "$BENCH_DIR/analyze-media.py" dhash "$png" 2>/dev/null | jq -r '.dhash // ""' || true
-  fi
-  rm -f "$WORKDIR/_pre_step.png"
-}
-
-run_step_actions() {
-  local actions_str="$1" allow_strip="${2:-1}"
-  local use_vserial=0 all_lines="" all_b64="" vpad_res="" raw="" st=""
-  local -a pre_steps=() batch_cmds=() all_steps=()
-  INPUT_TRANSPORT="ssh-fifo"
-  INPUT_PING_MS="null"
-  INPUT_ELAPSED_MS="null"
-
-  # Prefer direct <1ms virtio-serial channel (zero SSH!) whenever no wait_log is requested
-  if [[ -S "$WORKDIR/vpad.sock" ]] && [[ "$actions_str" != *"wait_log "* ]]; then
-    IFS=';' read -ra pre_steps <<< "$actions_str"
-    for raw in "${pre_steps[@]}"; do
-      st="${raw#"${raw%%[![:space:]]*}"}"
-      st="${st%"${st##*[![:space:]]}"}"
-      [[ -z "$st" ]] && continue
-      if [[ "$st" == "capture" || "$st" =~ ^@[0-9]+[[:space:]]+capture$ ]]; then
-        if (( allow_strip == 1 )); then
-          HAS_CAPTURE=1
-          all_lines+="${st}"$'\n'
-        fi
-        continue
-      fi
-      all_lines+="${st}"$'\n'
-    done
-    if [[ -z "$all_lines" ]]; then
-      use_vserial=1
-      INPUT_TRANSPORT="virtio-serial"
-      INPUT_ELAPSED_MS="0"
-    else
-      all_b64=$(printf '%s' "$all_lines" | base64 -w0)
-      vpad_res=$("$BENCH_DIR/analyze-media.py" vpad_run "$WORKDIR/vpad.sock" "$WORKDIR/qmp.sock" "$WORKDIR" "$all_b64" 2>/dev/null || echo '{"ok":false}')
-      if [[ "$(echo "$vpad_res" | jq -r '.ok // false')" == "true" ]]; then
-        use_vserial=1
-        INPUT_TRANSPORT="virtio-serial"
-        INPUT_PING_MS=$(echo "$vpad_res" | jq -r '.ping_ms // null')
-        INPUT_ELAPSED_MS=$(echo "$vpad_res" | jq -r '.elapsed_ms // null')
-        if (( allow_strip == 1 )); then
-          STRIP_IDX=$(echo "$vpad_res" | jq -r '.captures // 0')
-        fi
-      fi
-    fi
-  fi
-
-  if (( use_vserial == 0 )); then
-    flush_guest_batch() {
-      (( ${#batch_cmds[@]} == 0 )) && return 0
-      local joined actions_b64 ports_q
-      joined=$(printf '%s\n' "${batch_cmds[@]}")
-      batch_cmds=()
-      actions_b64=$(printf '%s' "$joined" | base64 -w0)
-      ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
-      "${SSH_CMD[@]}" "ACTIONS_B64=${actions_b64} PORTS_DIR=${ports_q} bash -s" <<'EOF'
-while IFS= read -r raw || [[ -n "$raw" ]]; do
-  st="${raw#"${raw%%[![:space:]]*}"}"
-  st="${st%"${st##*[![:space:]]}"}"
-  [[ -z "$st" ]] && continue
-  if [[ "$st" =~ ^sleep[[:space:]]+([0-9.]+)$ ]]; then
-    sleep "${BASH_REMATCH[1]}"
-  elif [[ "$st" =~ ^wait_log[[:space:]]+([^[:space:]]+)([[:space:]]+([0-9]+))?$ ]]; then
-    pat="${BASH_REMATCH[1]}"
-    max_s="${BASH_REMATCH[3]:-60}"
-    for ((i=0; i<max_s; i++)); do
-      ext_log=$(find "$PORTS_DIR" -maxdepth 3 -newer /tmp/port.start_marker -type f \( -name 'log.txt' -o -name '*.log' \) ! -path '*/PortMaster/*' 2>/dev/null | head -n 1 || true)
-      if grep -qE "$pat" /tmp/port.log ${ext_log:+"$ext_log"} 2>/dev/null; then
-        break
-      fi
-      pid=$(cat /tmp/port.pid 2>/dev/null || echo 0)
-      if [[ "$pid" -gt 0 ]] && ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      sleep 1
-    done
-  elif [[ "$st" =~ ^(tap|down|up|chord|stick|dpad|trigger|key|kdown|kup|mouse_move|mouse_click|mouse_rclick|mouse_wheel|reset)([[:space:]][-A-Za-z0-9.]+)*$ ]]; then
-    if [[ -p /run/pm-vpad.fifo ]]; then
-      echo "$st" > /run/pm-vpad.fifo
-    elif [[ -p /run/r36s-vpad.fifo ]]; then
-      echo "$st" > /run/r36s-vpad.fifo
-    fi
-  fi
-done < <(printf '%s' "$ACTIONS_B64" | base64 -d)
-EOF
-    }
-
-    IFS=';' read -ra all_steps <<< "$actions_str"
-    for raw in "${all_steps[@]}"; do
-      st="${raw#"${raw%%[![:space:]]*}"}"
-      st="${st%"${st##*[![:space:]]}"}"
-      [[ -z "$st" ]] && continue
-      if [[ "$st" == "capture" ]]; then
-        if (( allow_strip == 1 )); then
-          HAS_CAPTURE=1
-          flush_guest_batch
-          if (( STRIP_IDX < 4 )); then
-            STRIP_IDX=$((STRIP_IDX + 1))
-            qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
-          fi
-        fi
-      else
-        batch_cmds+=("$st")
-      fi
-    done
-    flush_guest_batch
-  fi
-}
-
-encode_frame_b64() {
-  local workdir="$1" src_png="$2" mode="${3:-compact}"
-  FRAME_MIME="image/png"
-  : > "$workdir/frame.b64"
-  if [[ "$mode" == "none" ]] || [[ ! -s "$src_png" ]]; then
-    return 0
-  fi
-  if [[ "$mode" == "strip" ]] && [[ -s "$workdir/frame_strip.jpg" ]]; then
-    base64 -w0 "$workdir/frame_strip.jpg" > "$workdir/frame.b64"
-    FRAME_MIME="image/jpeg"
-    return 0
-  fi
-  if [[ "$mode" == "compact" ]] && (( DISPLAY_WIDTH > 800 )); then
-    if "$BENCH_DIR/analyze-media.py" encode_frame "$src_png" "$workdir/frame_preview.jpg" 960 82 >/dev/null 2>&1 && [[ -s "$workdir/frame_preview.jpg" ]]; then
-      base64 -w0 "$workdir/frame_preview.jpg" > "$workdir/frame.b64"
-      FRAME_MIME="image/jpeg"
-      return 0
-    fi
-  fi
-  base64 -w0 "$src_png" > "$workdir/frame.b64" 2>/dev/null || : > "$workdir/frame.b64"
-}
-
-verify_session() {
-  local sid="$1"
-  if [[ "$sid" =~ ^([a-z0-9_-]+):s([0-9]+)-[a-f0-9]+$ ]]; then
-    load_profile "${BASH_REMATCH[1]}"
-    SLOT="${BASH_REMATCH[2]}"
-  elif [[ "$sid" =~ ^s([0-9]+)-[a-f0-9]+$ ]]; then
-    load_profile "${PM_PROFILE:-r36s-archr}"
-    SLOT="${BASH_REMATCH[1]}"
-  else
-    echo "Invalid session_id format: $sid" >&2
-    exit 1
-  fi
-  WORKDIR="/dev/shm/pm-${PROFILE}-slot-${SLOT}"
-  if [[ ! -f "$WORKDIR/session.id" ]] || [[ "$(cat "$WORKDIR/session.id")" != "$sid" ]]; then
-    echo "Session $sid expired or does not exist" >&2
-    exit 1
-  fi
-  touch "$WORKDIR/lease.heartbeat"
-  SSH_PORT=$((SSH_PORT_BASE + SLOT))
-  SSH_CMD=(ssh "${SSH_BASE[@]}" -p "${SSH_PORT}" root@127.0.0.1)
-}
+LIB_DIR="$SCRIPT_DIR/lib"
+[[ ! -d "$LIB_DIR" && -d "$BENCH_DIR/lib" ]] && LIB_DIR="$BENCH_DIR/lib"
+# shellcheck source=host/lib/core.sh
+source "$LIB_DIR/core.sh"
+# shellcheck source=host/lib/qmp_vpad.sh
+source "$LIB_DIR/qmp_vpad.sh"
 
 find_or_build_glstats_so() {
   local arch="${1:-aarch64}"
@@ -536,6 +153,8 @@ if [[ "$GUEST_USER" == "root" ]]; then
   fi
   rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats
   export MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders
+  export BOX64_SHOWSEGV=1
+  export BOX64_SHOWBT=1
   export GALLIUM_HUD_VISIBLE=false
   export GALLIUM_HUD_DUMP_DIR=/tmp/port-hud
   export GALLIUM_HUD_PERIOD=0.5
@@ -547,6 +166,9 @@ if [[ "$GUEST_USER" == "root" ]]; then
   if [[ -s /tmp/port.env_override ]]; then
     # shellcheck disable=SC1091
     source /tmp/port.env_override
+  fi
+  if [[ -f /tmp/pm-strict-input.flag ]]; then
+    unset SDL_GAMECONTROLLERCONFIG
   fi
   if [[ "${PM_DISABLE_GLSTATS:-0}" != "1" && ( -f /tmp/pm-glstats/aarch64/pm-glstats.so || -f /tmp/pm-glstats.so ) ]]; then
     export PM_GLSTATS_DIR=/tmp/port-glstats
@@ -574,7 +196,7 @@ if [[ "$GUEST_USER" == "root" ]]; then
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; if [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]; then export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG=output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw; fi; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats /tmp/port-ld.log* /tmp/port-strace.log && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}'; if [ \"\${PM_DIAG_TRACE:-}\" = \"ld\" ]; then export LD_DEBUG=libs,bindings LD_DEBUG_OUTPUT=/tmp/port-ld.log; nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & elif [ \"\${PM_DIAG_TRACE:-}\" = \"syscalls\" ] && command -v strace >/dev/null 2>&1; then nohup strace -f -e trace=file,process,ioctl,mmap -o /tmp/port-strace.log ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & else nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & fi; echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders BOX64_SHOWSEGV=1 BOX64_SHOWBT=1 GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; if [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]; then export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG=output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw; fi; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats /tmp/port-ld.log* /tmp/port-strace.log && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; [ -f /tmp/pm-strict-input.flag ] && unset SDL_GAMECONTROLLERCONFIG; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}'; if [ \"\${PM_DIAG_TRACE:-}\" = \"ld\" ]; then export LD_DEBUG=libs,bindings LD_DEBUG_OUTPUT=/tmp/port-ld.log; nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & elif [ \"\${PM_DIAG_TRACE:-}\" = \"syscalls\" ] && command -v strace >/dev/null 2>&1; then nohup strace -f -e trace=file,process,ioctl,mmap -o /tmp/port-strace.log ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & else nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & fi; echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -919,6 +541,7 @@ case "$CMD" in
     ENV_B64="${8:-}"
     CHECKPOINT_ARG="${9:-}"
     FREEZE_ARG="${10:-0}"
+    STRICT_INPUT_ARG="${11:-0}"
     load_profile "$PROFILE_ARG"
 
     MAX_SLOTS=$([[ "$MODE" == "accurate" ]] && echo "$MAX_SLOTS_ACCURATE" || echo "$MAX_SLOTS_SMOKE")
@@ -1064,6 +687,56 @@ case "$CMD" in
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
 
+    # Optional strict non-Xbox BUS_HOST controller test: restart guest pm-vpad with a non-Xbox persona,
+    # inject its SDL mapping ONLY into PortMaster control.txt / control.extra.txt, and unset global
+    # SDL_GAMECONTROLLERCONFIG so launchers missing $sdl_controllerconfig fail immediately on step 1.
+    STRICT_INPUT_JSON="null"
+    if [[ -n "${STRICT_INPUT_ARG:-}" && "$STRICT_INPUT_ARG" != "0" && "$STRICT_INPUT_ARG" != "false" ]]; then
+      STRICT_PERSONA="$STRICT_INPUT_ARG"
+      if [[ "$STRICT_PERSONA" == "1" || "$STRICT_PERSONA" == "true" ]]; then
+        case "$PROFILE" in
+          h700-muos) STRICT_PERSONA="muos" ;;
+          *)         STRICT_PERSONA="retrogame" ;;
+        esac
+      fi
+      STRICT_RAW=$("${SSH_CMD[@]}" "PERSONA=$(printf '%q' "$STRICT_PERSONA") DW=$(printf '%q' "${DISPLAY_WIDTH:-640}") DH=$(printf '%q' "${DISPLAY_HEIGHT:-480}") bash -s" <<'STEOF'
+VPAD_BIN=""
+for cand in /usr/local/bin/pm-vpad /usr/local/bin/r36s-vpad; do
+  [ -x "$cand" ] && { VPAD_BIN="$cand"; break; }
+done
+if [ -z "$VPAD_BIN" ]; then
+  echo '{"enabled":false,"error":"pm-vpad not found in guest"}'
+  exit 0
+fi
+GUID=$(VPAD_PERSONA="$PERSONA" "$VPAD_BIN" --print-sdl-guid 2>/dev/null | head -n1 || true)
+MAP_LINES=$(VPAD_PERSONA="$PERSONA" "$VPAD_BIN" --print-sdl-mapping 2>/dev/null || true)
+systemctl stop pm-vpad.service 2>/dev/null || true
+pkill -x pm-vpad 2>/dev/null || pkill -x r36s-vpad 2>/dev/null || true
+sleep 0.2
+nohup env VPAD_PERSONA="$PERSONA" VPAD_FIFO=/run/pm-vpad.fifo VPAD_WIDTH="$DW" VPAD_HEIGHT="$DH" "$VPAD_BIN" </dev/null >/dev/null 2>&1 &
+sleep 0.4
+touch /tmp/pm-strict-input.flag
+PATCHED=""
+for cfdir in /opt/system/Tools/PortMaster /opt/tools/PortMaster /mnt/mmc/MUOS/PortMaster /mnt/SDCARD/Persistent/portmaster/PortMaster /storage/.config/PortMaster /root/.local/share/PortMaster /storage/.local/share/PortMaster; do
+  if [ -d "$cfdir" ] && [ -f "$cfdir/control.txt" ]; then
+    {
+      printf '\n# Injected by portmaster-qemu-bench strict_input (%s)\n' "$PERSONA"
+      printf 'export sdl_controllerconfig="${sdl_controllerconfig:+${sdl_controllerconfig}\n}%s"\n' "$MAP_LINES"
+    } > "$cfdir/control.extra.txt" 2>/dev/null || true
+    if ! grep -q 'control.extra.txt' "$cfdir/control.txt" 2>/dev/null; then
+      printf '\n[ -f "%s/control.extra.txt" ] && source "%s/control.extra.txt"\n' "$cfdir" "$cfdir" >> "$cfdir/control.txt" 2>/dev/null || true
+    fi
+    PATCHED="${PATCHED:+${PATCHED},}${cfdir}/control.txt"
+  fi
+done
+printf '{"enabled":true,"persona":"%s","guid":"%s","control_files_patched":"%s"}\n' "$PERSONA" "$GUID" "$PATCHED"
+STEOF
+)
+      STRICT_INPUT_JSON=$(sanitize_json "$STRICT_RAW" '{"enabled":false}')
+    else
+      "${SSH_CMD[@]}" "rm -f /tmp/pm-strict-input.flag" 2>/dev/null || true
+    fi
+
     rm -f "$WORKDIR/jit_gameplay.json"
     "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_start.json" 2>/dev/null || rm -f "$WORKDIR/jit_start.json"
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
@@ -1077,8 +750,8 @@ case "$CMD" in
     fi
     release_core_group_lock
     echo "$STATE_OUT" | jq \
-      --argjson warm "$WARM_HIT" --arg mode "$MODE" --arg ckpt "$CHECKPOINT_LOADED" --argjson paused "$VM_PAUSED" --argjson cal "$CAL_JSON" \
-      '. + {warm_hit: ($warm == 1), mode: $mode, checkpoint_loaded: (if $ckpt == "" then null else $ckpt end), vm_paused: $paused, calibration_fidelity: $cal}'
+      --argjson warm "$WARM_HIT" --arg mode "$MODE" --arg ckpt "$CHECKPOINT_LOADED" --argjson paused "$VM_PAUSED" --argjson cal "$CAL_JSON" --argjson sinput "$STRICT_INPUT_JSON" \
+      '. + {warm_hit: ($warm == 1), mode: $mode, checkpoint_loaded: (if $ckpt == "" then null else $ckpt end), vm_paused: $paused, calibration_fidelity: $cal} + (if $sinput != null then {strict_input: $sinput} else {} end)'
     ;;
 
   calibrate)
@@ -1715,7 +1388,8 @@ EOF
 )
     rm -rf "$WORKDIR/crashes" && mkdir -p "$WORKDIR/crashes"
     "${SSH_CMD[@]}" 'cd /tmp/port-glstats 2>/dev/null && files=$(ls *.crash.json *.crash.maps 2>/dev/null || true) && [ -n "$files" ] && tar -cf - $files' 2>/dev/null | tar -C "$WORKDIR/crashes" -xf - 2>/dev/null || true
-    CRASH_JSON=$("$BENCH_DIR/analyze-media.py" parse_crash_dir "$WORKDIR/crashes" 2>/dev/null || echo 'null')
+    "${SSH_CMD[@]}" 'cat /tmp/port.log 2>/dev/null || true' 2>/dev/null > "$WORKDIR/port.log" || true
+    CRASH_JSON=$("$BENCH_DIR/analyze-media.py" parse_crash_dir "$WORKDIR/crashes" "$WORKDIR/port.log" 2>/dev/null || echo 'null')
     CRASH_JSON=$(sanitize_json "$CRASH_JSON" "null")
     (( WAS_PAUSED == 1 )) && vm_pause
     GDB_SOCK=""
@@ -1756,7 +1430,8 @@ EOF
     GLS_FINAL_B64=$("${SSH_CMD[@]}" 'for f in /tmp/port-glstats/stats.*.json; do case "$f" in *.passes.json|*.crash.json) continue;; esac; [ -s "$f" ] && cat "$f" && printf "\n"; done 2>/dev/null || true' 2>/dev/null | base64 -w0 || true)
     rm -rf "$WORKDIR/crashes" && mkdir -p "$WORKDIR/crashes"
     "${SSH_CMD[@]}" 'cd /tmp/port-glstats 2>/dev/null && files=$(ls *.crash.json *.crash.maps 2>/dev/null || true) && [ -n "$files" ] && tar -cf - $files' 2>/dev/null | tar -C "$WORKDIR/crashes" -xf - 2>/dev/null || true
-    CRASH_FINAL=$("$BENCH_DIR/analyze-media.py" parse_crash_dir "$WORKDIR/crashes" 2>/dev/null || echo 'null')
+    "${SSH_CMD[@]}" 'cat /tmp/port.log 2>/dev/null || true' 2>/dev/null > "$WORKDIR/port.log" || true
+    CRASH_FINAL=$("$BENCH_DIR/analyze-media.py" parse_crash_dir "$WORKDIR/crashes" "$WORKDIR/port.log" 2>/dev/null || echo 'null')
     CRASH_FINAL=$(sanitize_json "$CRASH_FINAL" "null")
     TEARDOWN_JSON=$(audit_teardown_json 2>/dev/null || echo '{}')
     echo "$TEARDOWN_JSON" | jq empty 2>/dev/null || TEARDOWN_JSON='{}'
@@ -1921,6 +1596,142 @@ EOF
     cleanup_slot_cgroup
     rm -rf "$WORKDIR"
     printf '%s\n' "$OUT_JSON"
+    ;;
+
+  profile-tcg)
+    PROFILE_ARG="${1:?profile required}"
+    ARCHIVE="${2:?archive or port_disk:name required}"
+    LAUNCH_SH="${3:?launch_script required}"
+    TCG_PROF="${4:-rk3326-cache}"
+    TRACE_REF="${5:-}"
+    BOOT_WAIT="${6:-5}"
+    RUN_SEC="${7:-4}"
+    load_profile "$PROFILE_ARG"
+
+    if [[ "$TCG_PROF" != "rk3326-cache" && "$TCG_PROF" != "hotblocks" ]]; then
+      echo "Unsupported tcg_profile: $TCG_PROF (use 'rk3326-cache' or 'hotblocks')" >&2
+      exit 1
+    fi
+    SLOT=49
+    exec 9>"$LOCKDIR/slot-${SLOT}.lock"
+    flock 9
+    WORKDIR="/dev/shm/pm-${PROFILE}-slot-${SLOT}"
+    SSH_PORT=$((SSH_PORT_BASE + SLOT))
+    SSH_CMD=(ssh "${SSH_BASE[@]}" -p "${SSH_PORT}" root@127.0.0.1)
+
+    cleanup_tcg_slot() {
+      [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+      sleep 0.2
+      cleanup_slot_cgroup
+      rm -rf "$WORKDIR"
+      exec 9>&- 2>/dev/null || true
+    }
+    trap cleanup_tcg_slot EXIT
+
+    PM_TCG_PROFILE="$TCG_PROF" "$BENCH_DIR/start-slot.sh" "$SLOT" accurate "$PROFILE" 9>&-
+    BOOT_LIMIT=120
+    [[ "$TCG_PROF" == "rk3326-cache" ]] && BOOT_LIMIT=240
+    BOOT_OK=0
+    for _ in $(seq 1 "$BOOT_LIMIT"); do
+      if "${SSH_CMD[@]}" "true" 2>/dev/null; then
+        BOOT_OK=1; break
+      fi
+      sleep 1
+    done
+    if (( BOOT_OK == 0 )); then
+      echo '{"ok":false,"error":"Ephemeral TCG profiling VM failed to boot within timeout"}'
+      exit 0
+    fi
+    if [[ -n "${GUEST_WAYLAND_DISPLAY:-}" ]]; then
+      for _ in $(seq 1 25); do
+        "${SSH_CMD[@]}" "test -S '${GUEST_XDG_RUNTIME_DIR}/${GUEST_WAYLAND_DISPLAY}'" 2>/dev/null && break
+        sleep 1
+      done
+    fi
+    PREP_CMD="${PROFILE_PREPARE_CMD:-}"
+    if [[ -z "$PREP_CMD" && -n "${GUEST_LAUNCHER_SVC:-}" ]]; then
+      PREP_CMD="systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true"
+    fi
+    "${SSH_CMD[@]}" "${PREP_CMD:-true}; mkdir -p '${GUEST_PORTS_DIR}'"
+
+    if [[ "$ARCHIVE" == port_disk:* ]]; then
+      DISK_NAME="${ARCHIVE#port_disk:}"
+      BACKING="$BENCH_DIR/port-disks/${DISK_NAME}.qcow2"
+      if [[ ! -f "$BACKING" ]]; then
+        echo "Cached port disk not found: $BACKING" >&2
+        exit 1
+      fi
+      qemu-img create -q -f qcow2 -b "$BACKING" -F qcow2 "$WORKDIR/game.qcow2"
+      "$BENCH_DIR/analyze-media.py" qmp_hotplug_scsi "$WORKDIR/qmp.sock" "$WORKDIR/game.qcow2" sdcard_io >/dev/null
+      ROMS_ROOT="$(dirname "$GUEST_PORTS_DIR")"
+      ROMS_ROOT_Q="$(printf '%q' "$ROMS_ROOT")"
+      "${SSH_CMD[@]}" "
+        for _ in \$(seq 1 30); do [ -b /dev/sda ] && break; sleep 0.1; done
+        modprobe exfat 2>/dev/null || true
+        for _ in 1 2 3; do umount -l ${ROMS_ROOT_Q} 2>/dev/null || break; done
+        mkdir -p ${ROMS_ROOT_Q}
+        mount -t exfat -o umask=000 /dev/sda ${ROMS_ROOT_Q}
+      "
+    else
+      cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/') && sync"
+    fi
+
+    echo "$LAUNCH_SH" > "$WORKDIR/launch_sh.name"
+    launch_guest_port "$LAUNCH_SH" ""
+    sleep "$BOOT_WAIT"
+
+    if [[ -n "$TRACE_REF" ]]; then
+      TRACE_FILE=$(resolve_trace_path "$TRACE_REF" || true)
+      if [[ -n "$TRACE_FILE" && -f "$TRACE_FILE" ]]; then
+        mapfile -t _tsteps < <(jq -r '.steps[]?.actions // empty' "$TRACE_FILE" 2>/dev/null | head -n 8)
+        for _act in "${_tsteps[@]}"; do
+          run_step_actions "$_act" 0 || true
+        done
+      else
+        sleep "$RUN_SEC"
+      fi
+    else
+      sleep "$RUN_SEC"
+    fi
+
+    # Snapshot active game /proc/<pid>/maps BEFORE cleanly stopping QEMU so TCG plugin flushes summary
+    PORTS_Q=$(printf '%q' "$GUEST_PORTS_DIR")
+    "${SSH_CMD[@]}" "PORTS_DIR=${PORTS_Q} bash -s" <<'MAPEOF' > "$WORKDIR/game.maps" 2>/dev/null || true
+target_pid=""
+for gf in /tmp/port-glstats/stats.*.json; do
+  case "$gf" in *.passes.json|*.crash.json) continue ;; esac
+  [ -s "$gf" ] || continue
+  base=$(basename "$gf"); p="${base#stats.}"; p="${p%.json}"
+  [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && { target_pid="$p"; break; }
+done
+if [ -z "$target_pid" ]; then
+  for exe in /proc/[0-9]*/exe; do
+    t=$(readlink "$exe" 2>/dev/null || true)
+    if [[ "$t" == "${PORTS_DIR}/"* ]]; then
+      p="${exe#/proc/}"; target_pid="${p%/exe}"; break
+    fi
+  done
+fi
+[ -z "$target_pid" ] && target_pid=$(cat /tmp/port.pid 2>/dev/null || true)
+[ -n "$target_pid" ] && [ -r "/proc/${target_pid}/maps" ] && cat "/proc/${target_pid}/maps"
+MAPEOF
+
+    # Graceful SIGTERM lets QEMU invoke TCG plugin atexit() callbacks and flush tcg-*.log
+    if [[ -f "$WORKDIR/qemu.pid" ]]; then
+      QPID=$(cat "$WORKDIR/qemu.pid")
+      kill -TERM "$QPID" 2>/dev/null || true
+      for _ in $(seq 1 40); do
+        kill -0 "$QPID" 2>/dev/null || break
+        sleep 0.2
+      done
+    fi
+
+    TCG_LOG="$WORKDIR/tcg-cache.log"
+    [[ "$TCG_PROF" == "hotblocks" ]] && TCG_LOG="$WORKDIR/tcg-hotblocks.log"
+    TCG_RES=$("$BENCH_DIR/analyze-media.py" parse_tcg_plugin "$TCG_LOG" "$WORKDIR/game.maps" 15 2>/dev/null || echo '{"ok":false,"error":"TCG plugin log missing (rebuild QEMU with --enable-plugins?)"}')
+    TCG_RES=$(sanitize_json "$TCG_RES" '{"ok":false,"error":"parse_tcg_plugin failed"}')
+    jq -n --arg prof "$PROFILE" --arg tp "$TCG_PROF" --arg ls "$LAUNCH_SH" --argjson res "$TCG_RES" \
+      '{profile: $prof, tcg_profile: $tp, launch_script: $ls} + $res'
     ;;
 
   *)

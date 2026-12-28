@@ -229,11 +229,256 @@ def _decompile_managed_dll(dll_path: Path, selector: str, max_lines: int) -> dic
     return {"backend": "ilspycmd", "error": last_err}
 
 
+def _find_default_binary(port_dir: Path, prefer_dll: bool = False) -> Path | None:
+    if port_dir.is_file():
+        return port_dir
+    if prefer_dll:
+        for cand_name in ("Assembly-CSharp.dll",):
+            hit = _find_file(port_dir, cand_name)
+            if hit:
+                return hit
+        dlls = sorted(port_dir.rglob("*.dll"), key=lambda p: p.stat().st_size if p.is_file() else 0, reverse=True)
+        return dlls[0] if dlls else None
+    best: tuple[int, Path] | None = None
+    for p in port_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        try:
+            with p.open("rb") as f:
+                if f.read(4) != b"\x7fELF":
+                    continue
+            sz = p.stat().st_size
+            if best is None or sz > best[0]:
+                best = (sz, p)
+        except OSError:
+            continue
+    return best[1] if best else None
+
+
+def _search_elf_strings(bin_path: Path, pattern: str, max_hits: int = 12) -> dict:
+    """Search string occurrences in a native ELF and resolve function xrefs via r2/rizin (with Python fallback)."""
+    mod_name = bin_path.name
+    rz = _find_tool("rizin") or _find_tool("r2")
+    matches: list[dict] = []
+    backend = "python-scan"
+    if rz and pattern:
+        safe_pat = pattern.replace(";", "").replace("\n", "").replace("\r", "")
+        try:
+            proc = subprocess.run(
+                [rz, "-e", "scr.interactive=false", "-2", "-q", "-c", f"e scr.color=0; /j {safe_pat}", str(bin_path)],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+            raw = (proc.stdout or "").strip()
+            idx = raw.find("[")
+            hits = json.loads(raw[idx:]) if idx >= 0 else []
+            if isinstance(hits, list) and hits:
+                backend = f"{os.path.basename(rz)}+search"
+                # Batch xref lookups for the first N hits in a single r2 invocation
+                top_hits = hits[:max_hits]
+                xref_cmds = ["e scr.color=0", "aa", "aar"]
+                for h in top_hits:
+                    off = int(h.get("offset", 0))
+                    xref_cmds.append(f"?e ===HIT:{hex(off)}===")
+                    xref_cmds.append(f"axtj @ {hex(off)}")
+                xp = subprocess.run(
+                    [rz, "-e", "scr.interactive=false", "-2", "-q", "-c", "; ".join(xref_cmds), str(bin_path)],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                xref_map: dict[str, list[str]] = {}
+                cur_key = ""
+                for line in (xp.stdout or "").splitlines():
+                    s = line.strip()
+                    if s.startswith("===HIT:") and s.endswith("==="):
+                        cur_key = s[7:-3]
+                        xref_map[cur_key] = []
+                    elif cur_key and s.startswith("["):
+                        try:
+                            arr = json.loads(s)
+                            for xr in arr[:6]:
+                                frm = xr.get("from")
+                                fn = xr.get("fcn_name") or ""
+                                if isinstance(frm, int):
+                                    entry = f"{mod_name}+0x{frm:x}" + (f" ({fn})" if fn else "")
+                                    if entry not in xref_map[cur_key]:
+                                        xref_map[cur_key].append(entry)
+                        except Exception:
+                            pass
+                for h in top_hits:
+                    off = int(h.get("offset", 0))
+                    k = hex(off)
+                    matches.append({
+                        "vma": k,
+                        "data": str(h.get("data", ""))[:160],
+                        "xrefs": xref_map.get(k, []),
+                    })
+        except Exception:
+            matches = []
+
+    if not matches and pattern:
+        try:
+            blob = bin_path.read_bytes()
+            needle = pattern.encode("utf-8", errors="ignore")
+            pos = 0
+            while len(matches) < max_hits:
+                idx = blob.find(needle, pos)
+                if idx < 0:
+                    break
+                start = max(0, idx - 16)
+                end = min(len(blob), idx + len(needle) + 48)
+                snip = blob[start:end].decode("ascii", errors="replace")
+                snip = re.sub(r"[^\x20-\x7e]+", " ", snip).strip()
+                matches.append({"file_offset": hex(idx), "data": snip[:160], "xrefs": []})
+                pos = idx + max(1, len(needle))
+        except OSError:
+            pass
+
+    return {"backend": backend, "pattern": pattern, "match_count": len(matches), "matches": matches}
+
+
+def _search_elf_xrefs(bin_path: Path, query: str, max_hits: int = 20) -> dict:
+    """Resolve callers (xrefs) to a symbol name (e.g. glReadPixels) or hex RVA inside a native ELF."""
+    mod_name = bin_path.name
+    rz = _find_tool("rizin") or _find_tool("r2")
+    if not rz:
+        return {"backend": "none", "error": "r2/rizin required for xref search"}
+
+    target_addrs: list[tuple[int, str]] = []
+    if re.match(r"^0x[0-9a-fA-F]+$", query):
+        target_addrs.append((_adjust_elf_vma(bin_path, int(query, 16)), query))
+    else:
+        try:
+            proc = subprocess.run(
+                [rz, "-e", "scr.interactive=false", "-2", "-q", "-c", "e scr.color=0; isj; ?e ===IMP===; iij", str(bin_path)],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+            parts = (proc.stdout or "").split("===IMP===")
+            q_low = query.lower()
+            for part in parts:
+                idx = part.find("[")
+                if idx < 0:
+                    continue
+                try:
+                    items = json.loads(part[idx:])
+                except Exception:
+                    continue
+                for it in items:
+                    nm = str(it.get("name") or it.get("realname") or "")
+                    vaddr = it.get("vaddr") or it.get("plt") or 0
+                    if vaddr and (nm == query or nm.endswith(f".{query}") or q_low in nm.lower()):
+                        target_addrs.append((int(vaddr), nm))
+                        if len(target_addrs) >= 6:
+                            break
+        except Exception:
+            pass
+
+    if not target_addrs:
+        return {"backend": f"{os.path.basename(rz)}+xref", "query": query, "match_count": 0, "xrefs": []}
+
+    cmds = ["e scr.color=0", "aa", "aar"]
+    for addr, _ in target_addrs[:4]:
+        cmds.append(f"?e ===SYM:{hex(addr)}===")
+        cmds.append(f"axtj @ {hex(addr)}")
+    proc = subprocess.run(
+        [rz, "-e", "scr.interactive=false", "-2", "-q", "-c", "; ".join(cmds), str(bin_path)],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    sym_labels = {hex(a): nm for a, nm in target_addrs[:4]}
+    xrefs: list[dict] = []
+    cur_sym = ""
+    for line in (proc.stdout or "").splitlines():
+        s = line.strip()
+        if s.startswith("===SYM:") and s.endswith("==="):
+            cur_sym = s[7:-3]
+        elif cur_sym and s.startswith("["):
+            try:
+                arr = json.loads(s)
+                for xr in arr:
+                    frm = xr.get("from")
+                    if not isinstance(frm, int):
+                        continue
+                    fcn_addr = xr.get("fcn_addr")
+                    caller_rva = int(fcn_addr) if isinstance(fcn_addr, int) and fcn_addr > 0 else frm
+                    xrefs.append({
+                        "symbol": sym_labels.get(cur_sym, cur_sym),
+                        "callsite": f"{mod_name}+0x{frm:x}",
+                        "function_target": f"{mod_name}+0x{caller_rva:x}",
+                        "function_name": xr.get("fcn_name") or "",
+                        "type": xr.get("type") or "",
+                    })
+                    if len(xrefs) >= max_hits:
+                        break
+            except Exception:
+                pass
+    return {"backend": f"{os.path.basename(rz)}+xref", "query": query, "match_count": len(xrefs), "xrefs": xrefs}
+
+
+def _search_managed_dll(dll_path: Path, query: str, max_lines: int) -> dict:
+    """Search for matching type/string/symbol references inside a .NET/Mono DLL via ilspycmd."""
+    ilspy = _find_tool("ilspycmd")
+    if not ilspy:
+        return {"backend": "none", "error": "ilspycmd not found in PATH or ~/.dotnet/tools"}
+    q_low = query.lower()
+    # First check type names cheaply (`ilspycmd -l c,s,i`)
+    try:
+        lp = subprocess.run([ilspy, "-l", "c,s,i", str(dll_path)], capture_output=True, text=True, timeout=20, check=False)
+        type_hits = [ln.strip() for ln in (lp.stdout or "").splitlines() if q_low in ln.lower()][:25]
+    except subprocess.TimeoutExpired:
+        type_hits = []
+
+    # Then search full decompiled source (bounded) for string/method call occurrences
+    code_hits: list[str] = []
+    try:
+        dp = subprocess.run([ilspy, str(dll_path)], capture_output=True, text=True, timeout=45, check=False)
+        cur_type = ""
+        for lineno, line in enumerate((dp.stdout or "").splitlines(), 1):
+            m_t = re.match(r"^\s*(?:public|internal|private)?\s*(?:static\s+|sealed\s+|abstract\s+)?(?:class|struct|interface)\s+([A-Za-z0-9_]+)", line)
+            if m_t:
+                cur_type = m_t.group(1)
+            if q_low in line.lower():
+                prefix = f"{dll_path.name}::{cur_type}" if cur_type else dll_path.name
+                code_hits.append(f"[{prefix}:L{lineno}] {line.strip()[:160]}")
+                if len(code_hits) >= max_lines:
+                    break
+    except subprocess.TimeoutExpired:
+        pass
+    return {
+        "backend": "ilspycmd+search",
+        "query": query,
+        "matching_types": type_hits,
+        "match_count": len(code_hits),
+        "matches": code_hits,
+    }
+
+
 def decompile_target(port_dir_str: str, target: str, max_lines: int = 90) -> dict:
     port_dir = Path(port_dir_str).expanduser().resolve()
     if not port_dir.exists():
         return {"ok": False, "error": f"Port directory not found: {port_dir}"}
     max_lines = max(10, min(int(max_lines), 400))
+
+    # Search selectors: "[file::]str:<pattern>" or "[file::]xref:<symbol_or_hex>"
+    m_search = re.match(r"^(?:([^:]+)::)?(str|xref):(.+)$", target.strip())
+    if m_search:
+        file_hint, mode, query = (m_search.group(1) or "").strip(), m_search.group(2), m_search.group(3).strip()
+        if not query:
+            return {"ok": False, "error": f"Empty search pattern for {mode}:"}
+        if file_hint:
+            bin_path = port_dir if port_dir.is_file() else _find_file(port_dir, file_hint)
+            if not bin_path or not bin_path.is_file():
+                return {"ok": False, "error": f"Binary '{file_hint}' not found under {port_dir}"}
+        else:
+            bin_path = _find_default_binary(port_dir, prefer_dll=False)
+            if not bin_path:
+                bin_path = _find_default_binary(port_dir, prefer_dll=True)
+            if not bin_path:
+                return {"ok": False, "error": f"No ELF or DLL binary found under {port_dir}"}
+        if bin_path.suffix.lower() == ".dll":
+            res = _search_managed_dll(bin_path, query, max_lines)
+        elif mode == "str":
+            res = _search_elf_strings(bin_path, query, max_hits=min(20, max_lines))
+        else:
+            res = _search_elf_xrefs(bin_path, query, max_hits=min(30, max_lines))
+        return {"ok": "error" not in res, "mode": mode, "target": target, "file": str(bin_path), **res}
 
     if "::" in target and ".dll" in target.lower():
         dll_name, _, selector = target.partition("::")
@@ -249,7 +494,10 @@ def decompile_target(port_dir_str: str, target: str, max_lines: int = 90) -> dic
     if not m:
         return {
             "ok": False,
-            "error": "Expected target format 'module.so+0xRVA' or 'Assembly-CSharp.dll::Namespace.Type.Method'",
+            "error": (
+                "Expected target format 'module.so+0xRVA', 'Assembly-CSharp.dll::Namespace.Type.Method', "
+                "'[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'"
+            ),
         }
 
     mod_name, rva_raw = m.group(1), m.group(2)

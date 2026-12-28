@@ -45,7 +45,9 @@ typedef unsigned int GLuint;
 typedef int GLint;
 typedef int GLsizei;
 typedef ptrdiff_t GLsizeiptr;
+typedef char GLchar;
 typedef void *EGLDisplay;
+#include "pm-glstats-shaders.h"
 typedef void *EGLSurface;
 typedef unsigned int EGLBoolean;
 typedef unsigned int EGLenum;
@@ -1281,6 +1283,8 @@ static void flush_stats_locked(void) {
     uint64_t gf_tot    = __atomic_load_n(&g_glfinish_total, __ATOMIC_RELAXED);
     uint64_t sh_tot    = __atomic_load_n(&g_shaders_compiled_total, __ATOMIC_RELAXED);
     uint64_t pr_tot    = __atomic_load_n(&g_programs_linked_total, __ATOMIC_RELAXED);
+    uint64_t sh_err    = __atomic_load_n(&g_shader_compile_errors, __ATOMIC_RELAXED);
+    uint64_t pr_err    = __atomic_load_n(&g_shader_link_errors, __ATOMIC_RELAXED);
     uint64_t sh_late   = __atomic_load_n(&g_late_shader_compiles, __ATOMIC_RELAXED);
     uint64_t pr_late   = __atomic_load_n(&g_late_program_links, __ATOMIC_RELAXED);
     uint64_t vk_pso    = __atomic_load_n(&g_vk_pipelines_total, __ATOMIC_RELAXED);
@@ -1317,6 +1321,7 @@ static void flush_stats_locked(void) {
         "\"max_tex_dim\":%u,\"desktop_tex_s3tc\":%llu,\"desktop_tex_bptc\":%llu,\"desktop_tex_rgtc\":%llu,"
         "\"desktop_gl_context\":%s,\"desktop_gl_api_calls\":%llu,\"desktop_gl_rejected\":%llu,"
         "\"shaders_compiled_total\":%llu,\"programs_linked_total\":%llu,"
+        "\"shader_compile_errors\":%llu,\"shader_link_errors\":%llu,"
         "\"late_shader_compiles\":%llu,\"late_program_links\":%llu,"
         "\"vk_pipelines_total\":%llu,\"vk_late_pipelines\":%llu,"
         "\"exfat_symlinks\":%llu,\"exfat_bad_names\":%llu,"
@@ -1337,6 +1342,7 @@ static void flush_stats_locked(void) {
         max_dim, (unsigned long long)d_s3tc, (unsigned long long)d_bptc, (unsigned long long)d_rgtc,
         d_gl_ctx ? "true" : "false", (unsigned long long)d_gl_api, (unsigned long long)d_gl_rej,
         (unsigned long long)sh_tot, (unsigned long long)pr_tot,
+        (unsigned long long)sh_err, (unsigned long long)pr_err,
         (unsigned long long)sh_late, (unsigned long long)pr_late,
         (unsigned long long)vk_pso, (unsigned long long)vk_pso_lt,
         (unsigned long long)ex_sym, (unsigned long long)ex_bad,
@@ -1800,26 +1806,69 @@ void glFinish(void) {
     if (real_glFinish) real_glFinish();
 }
 
+GLuint glCreateShader(GLenum type) {
+    RESOLVE_GLES(glCreateShader);
+    GLuint id = real_glCreateShader ? real_glCreateShader(type) : 0U;
+    if (id != 0U && stats_enabled()) pm_sh_on_create(type, id);
+    return id;
+}
+
+void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length) {
+    RESOLVE_GLES(glShaderSource);
+    if (stats_enabled()) pm_sh_on_source(shader, count, string, length);
+    if (real_glShaderSource) real_glShaderSource(shader, count, string, length);
+}
+
+void glDeleteShader(GLuint shader) {
+    RESOLVE_GLES(glDeleteShader);
+    if (stats_enabled()) pm_sh_on_delete(shader);
+    if (real_glDeleteShader) real_glDeleteShader(shader);
+}
+
+void glAttachShader(GLuint program, GLuint shader) {
+    RESOLVE_GLES(glAttachShader);
+    if (stats_enabled()) pm_sh_on_attach(program, shader);
+    if (real_glAttachShader) real_glAttachShader(program, shader);
+}
+
 void glCompileShader(GLuint shader) {
     RESOLVE_GLES(glCompileShader);
-    if (stats_enabled()) {
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    uint32_t fno = 0;
+    int enabled = stats_enabled();
+    if (enabled) {
         __atomic_fetch_add(&g_shaders_compiled_total, 1, __ATOMIC_RELAXED);
-        if (__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED) >= LATE_SHADER_FRAME) {
+        fno = (uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED);
+        if (fno >= LATE_SHADER_FRAME) {
             __atomic_fetch_add(&g_late_shader_compiles, 1, __ATOMIC_RELAXED);
         }
     }
     if (real_glCompileShader) real_glCompileShader(shader);
+    if (enabled) {
+        if (!real_glGetShaderiv) real_glGetShaderiv = (void (*)(GLuint, GLenum, GLint *))resolve_gles_sym("glGetShaderiv", NULL);
+        if (!real_glGetShaderInfoLog) real_glGetShaderInfoLog = (void (*)(GLuint, GLsizei, GLsizei *, GLchar *))resolve_gles_sym("glGetShaderInfoLog", NULL);
+        pm_sh_check_compile(shader, caller, fno);
+    }
 }
 
 void glLinkProgram(GLuint program) {
     RESOLVE_GLES(glLinkProgram);
-    if (stats_enabled()) {
+    const void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
+    uint32_t fno = 0;
+    int enabled = stats_enabled();
+    if (enabled) {
         __atomic_fetch_add(&g_programs_linked_total, 1, __ATOMIC_RELAXED);
-        if (__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED) >= LATE_SHADER_FRAME) {
+        fno = (uint32_t)__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED);
+        if (fno >= LATE_SHADER_FRAME) {
             __atomic_fetch_add(&g_late_program_links, 1, __ATOMIC_RELAXED);
         }
     }
     if (real_glLinkProgram) real_glLinkProgram(program);
+    if (enabled) {
+        if (!real_glGetProgramiv) real_glGetProgramiv = (void (*)(GLuint, GLenum, GLint *))resolve_gles_sym("glGetProgramiv", NULL);
+        if (!real_glGetProgramInfoLog) real_glGetProgramInfoLog = (void (*)(GLuint, GLsizei, GLsizei *, GLchar *))resolve_gles_sym("glGetProgramInfoLog", NULL);
+        pm_sh_check_link(program, caller, fno);
+    }
 }
 
 const unsigned char *glGetStringi(GLenum name, GLuint index);
@@ -2679,6 +2728,10 @@ static void *intercept_symbol(const char *procname, void *real_p) {
     HOOK_PROC(glDrawElementsIndirect);
     HOOK_PROC(glReadPixels);
     HOOK_PROC(glFinish);
+    HOOK_PROC(glCreateShader);
+    HOOK_PROC(glShaderSource);
+    HOOK_PROC(glDeleteShader);
+    HOOK_PROC(glAttachShader);
     HOOK_PROC(glCompileShader);
     HOOK_PROC(glLinkProgram);
     HOOK_PROC(glGetString);

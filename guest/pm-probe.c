@@ -10,12 +10,14 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fb.h>
 #include <math.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -554,6 +556,7 @@ static void detect_ports_dir(char *out, size_t sz, const char *override_dir) {
         "/mnt/SDCARD/Roms/PORTS",
         "/roms/ports",
         "/roms2/ports",
+        "/mnt/sdcard/ROMS/Ports",
         "/mnt/mmc/ROMS/Ports",
         "/mnt/SDCARD/Data/ports",
         "/userdata/roms/ports",
@@ -673,6 +676,32 @@ static void detect_display(int *w_out, int *h_out, int *hz_out, char *backend, s
             }
         }
         closedir(d);
+    }
+
+    if (*w_out == 0) {
+        int fb_fd = open("/dev/fb0", O_RDONLY);
+        if (fb_fd >= 0) {
+            struct fb_var_screeninfo vinfo;
+            memset(&vinfo, 0, sizeof(vinfo));
+            if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo) == 0 && vinfo.xres > 0 && vinfo.yres > 0) {
+                *w_out = (int)vinfo.xres;
+                *h_out = (int)vinfo.yres;
+            }
+            close(fb_fd);
+        }
+    }
+
+    if (*w_out == 0) {
+        char mbuf[64];
+        if (read_first_line("/sys/class/graphics/fb0/mode", mbuf, sizeof(mbuf)) == 0) {
+            const char *p = strchr(mbuf, ':');
+            p = p ? (p + 1) : mbuf;
+            int w = 0, h = 0;
+            if (sscanf(p, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                *w_out = w;
+                *h_out = h;
+            }
+        }
     }
 
     if (*w_out == 0) {
@@ -891,7 +920,7 @@ int main(int argc, char **argv) {
 
     fprintf(out, "{\n");
     fprintf(out, "  \"schema_version\": 1,\n");
-    fprintf(out, "  \"probe_version\": \"pm-probe-2.0\",\n");
+    fprintf(out, "  \"probe_version\": \"pm-probe-2.1\",\n");
     fprintf(out, "  \"device_tree_model\": "); json_escape(out, dtb_model); fprintf(out, ",\n");
     fprintf(out, "  \"abi\": {\n");
     fprintf(out, "    \"arch\": "); json_escape(out, uts.machine); fprintf(out, ",\n");

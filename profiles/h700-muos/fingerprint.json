@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "probe_version": "pm-probe-2.0",
+  "device_tree_model": "sun50iw9",
+  "display_note": "Corrected from fb0 virtual_size 640x960 (double-buffered 480*2 on Allwinner 4.9.170 BSP) to native 640x480.",
+  "abi": {
+    "arch": "aarch64",
+    "kernel_release": "4.9.170",
+    "pagesize": 4096,
+    "max_glibc": "2.44",
+    "compat_armhf": true,
+    "neon_enabled": true,
+    "display_backend": "kmsdrm"
+  },
+  "cpu_clusters": [
+    {
+      "index": 0,
+      "cpus": [0, 1, 2, 3],
+      "count": 4,
+      "capacity": 1024,
+      "max_khz": 1800000,
+      "int_mops": 772.23,
+      "neon_mops": 1835.93,
+      "mem_mbps": 576.76,
+      "ptr_chase_mops": 4.43,
+      "indirect_mops": 74.63,
+      "fp_phys_mops": 490.72,
+      "composite_score": 1052.25,
+      "game_score": 293.34
+    }
+  ],
+  "memory": {
+    "mem_total_mb": 973,
+    "mem_avail_idle_mb": 847,
+    "zram_mb": 0,
+    "cma_total_mb": 64,
+    "cma_free_mb": 59
+  },
+  "storage_ports": {
+    "ok": true,
+    "dir": "/mnt/sdcard/ROMS/Ports",
+    "seq_read_bps": 23337046,
+    "seq_write_bps": 11866669,
+    "rand_4k_iops": 3178.6
+  },
+  "display": {
+    "width": 640,
+    "height": 480,
+    "refresh_hz": 60
+  },
+  "gamepad": {
+    "name": "muOS-Input-Source",
+    "vendor": "0x0001",
+    "product": "0x0001"
+  }
+}
