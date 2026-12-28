@@ -12,6 +12,8 @@ import sys
 import threading
 from pathlib import Path
 
+MCP_SERVER_VERSION = "4.21.0"
+
 SSH_TARGET = os.environ.get("PM_SSH_TARGET", "aoostar")
 DISTROBOX = os.environ.get("PM_DISTROBOX", "pm-lab")
 DEFAULT_PROFILE = os.environ.get("PM_DEFAULT_PROFILE", "rgvitapro-rocknix")

@@ -403,7 +403,8 @@ class TestV419Features(unittest.TestCase):
             # Verify MCP version bump & invariant 16 tools
             self.assertEqual(len(mcp.TOOLS), 16)
             mcp_src = (REPO_ROOT / "mcp/portmaster_bench_mcp.py").read_text(encoding="utf-8")
-            self.assertRegex(mcp_src, r'"version":\s*"4\.(?:19|20)\.\d+"')
+            self.assertRegex(mcp.MCP_SERVER_VERSION, r"^\d+\.\d+\.\d+$")
+            self.assertGreaterEqual(tuple(int(x) for x in mcp.MCP_SERVER_VERSION.split(".")), (4, 19, 0))
 
 
 if __name__ == "__main__":

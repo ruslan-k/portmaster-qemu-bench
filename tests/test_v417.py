@@ -175,7 +175,8 @@ class TestV417Features(unittest.TestCase):
         mat_props = by_name["pm_bench_matrix"]["inputSchema"]["properties"]
         for k in ("hw_ssh_target", "hw_cmd", "hw_compare_profile", "hw_duration_sec"):
             self.assertIn(k, mat_props)
-        self.assertRegex((REPO_ROOT / "mcp/portmaster_bench_mcp.py").read_text(encoding="utf-8"), r'"version":\s*"4\.(?:1[7-9]|[2-9]\d)\.\d+"')
+        self.assertRegex(mcp.MCP_SERVER_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertGreaterEqual(tuple(int(x) for x in mcp.MCP_SERVER_VERSION.split(".")), (4, 17, 0))
 
         corpus = REPO_ROOT / "host/run-golden-corpus.sh"
         self.assertTrue(corpus.is_file())

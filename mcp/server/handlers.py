@@ -83,11 +83,39 @@ def call_lint_port(args: dict) -> dict:
     af_res = None
     if autofix:
         af_res = autofix_port_dir(args["source_path"], dry_run=dry_run, case_mismatches=case_mismatches)
+
+    opt_cfg = args.get("optimize")
+    opt_res = None
+    if isinstance(opt_cfg, dict) and opt_cfg:
+        opt_mod = _load_host_module("pm_host_optimize_assets", "optimize-port-assets.py")
+        if bool(opt_cfg.get("revert", False)):
+            opt_res = opt_mod.revert_optimizations(args["source_path"], dry_run=bool(opt_cfg.get("dry_run", False)))
+        else:
+            mw, mh = 1280, 720
+            max_win = str(opt_cfg.get("max_win") or "")
+            if "x" in max_win.lower():
+                p_w, p_h = max_win.lower().split("x", 1)
+                mw, mh = int(p_w), int(p_h)
+            opt_res = opt_mod.optimize_port_assets(
+                args["source_path"],
+                fix_love=bool(opt_cfg.get("fix_love", False)),
+                max_win_w=mw,
+                max_win_h=mh,
+                downscale_tex=int(opt_cfg.get("downscale_tex") or 0),
+                wav_to_adpcm=bool(opt_cfg.get("wav_to_adpcm", False)),
+                wav_to_ogg=bool(opt_cfg.get("wav_to_ogg", False)),
+                min_wav_mb=float(opt_cfg.get("min_wav_mb") if opt_cfg.get("min_wav_mb") is not None else 2.0),
+                ogg_quality=int(opt_cfg.get("ogg_quality") if opt_cfg.get("ogg_quality") is not None else 4),
+                dry_run=bool(opt_cfg.get("dry_run", False)),
+            )
+
     report = lint_port_dir(args["source_path"], max_glibc=str(max_glibc) if max_glibc else None, profile=profile)
     if af_res is not None:
         report["autofix"] = af_res
+    if opt_res is not None:
+        report["optimize"] = opt_res
 
-    package_zip = bool(args.get("package_zip", False)) or bool(args.get("output_zip"))
+    package_zip = bool(args.get("package_zip", False)) or bool(args.get("output_zip")) or bool(args.get("build_patcher", False))
     if package_zip:
         pkg_mod = _load_host_module("pm_host_package_port", "package-port.py")
         allow_assets = args.get("allow_assets") or []
@@ -101,6 +129,8 @@ def call_lint_port(args: dict) -> dict:
             dry_run=bool(args.get("package_dry_run", False)),
             matrix_report=args.get("matrix_report"),
             update_readme=bool(args.get("update_readme", False)),
+            build_patcher=bool(args.get("build_patcher", False)),
+            exclude_commercial=bool(args.get("exclude_commercial", False)),
         )
         if not report.get("ok") and pkg_res.get("ok"):
             # Do not ship a broken zip if static lint had blocking errors

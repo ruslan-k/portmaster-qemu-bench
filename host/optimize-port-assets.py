@@ -9,11 +9,14 @@ Automates the most frequent resource fixes flagged by pm_lint_port / pm_session_
   2. `--downscale-tex <max_dim>`: downscales oversized external `.png`/`.jpg`/`.jpeg` textures/atlases
      exceeding `<max_dim>` (e.g. 4096 for Mali Utgard/Bifrost or 2048 for strict 1 GB zram=0) preserving
      aspect ratio via Pillow LANCZOS.
-  3. `--wav-to-ogg`: transcodes large external uncompressed `.wav` files (>= `--min-wav-mb`) into `.ogg`
+  3. `--wav-to-adpcm`: transcodes uncompressed PCM16 `.wav` files (`>= --min-wav-mb`) in-place into
+     4-bit IMA ADPCM inside the same `.wav` container (`ffmpeg -c:a adpcm_ima_wav`), shrinking size & RAM
+     ~3.5-4x while preserving exact `.wav` filenames for closed-source binaries & SDL_mixer/OpenAL/FMOD.
+  4. `--wav-to-ogg`: transcodes large external uncompressed `.wav` files (`>= --min-wav-mb`) into `.ogg`
      via `ffmpeg` or `oggenc`, backing up the original `.wav` as `.wav.orig`.
 
 Usage:
-  ./host/optimize-port-assets.py <port_dir> --fix-love --downscale-tex 4096 [--wav-to-ogg] [--dry-run]
+  ./host/optimize-port-assets.py <port_dir> --fix-love --downscale-tex 4096 [--wav-to-adpcm] [--dry-run]
   ./host/optimize-port-assets.py <port_dir> --revert [--dry-run]
 """
 from __future__ import annotations
@@ -23,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -193,6 +197,85 @@ def downscale_texture_file(img_path: Path, max_dim: int, *, dry_run: bool = Fals
         return {"kind": "downscale_tex", "file": str(img_path), "modified": False, "error": str(exc)}
 
 
+def _read_wav_format_tag(wav_path: Path) -> int | None:
+    """Return RIFF WAVE wFormatTag (1=PCM, 17/0x11=IMA ADPCM) or None if not a valid WAV."""
+    try:
+        with wav_path.open("rb") as f:
+            hdr = f.read(12)
+            if len(hdr) < 12 or hdr[:4] != b"RIFF" or hdr[8:12] != b"WAVE":
+                return None
+            for _ in range(32):
+                ch = f.read(8)
+                if len(ch) < 8:
+                    return None
+                cid, clen = struct.unpack("<4sI", ch)
+                if cid == b"fmt " and clen >= 2:
+                    (tag,) = struct.unpack("<H", f.read(2))
+                    return tag
+                f.seek(clen + (clen & 1), os.SEEK_CUR)
+    except OSError:
+        return None
+    return None
+
+
+def transcode_wav_to_adpcm(
+    wav_path: Path,
+    *,
+    min_wav_mb: float = 2.0,
+    dry_run: bool = False,
+) -> dict | None:
+    """Compress uncompressed PCM .wav in-place to 4-bit IMA ADPCM (.wav) preserving filename & .orig backup."""
+    sz_mb = wav_path.stat().st_size / 1048576.0
+    if sz_mb < min_wav_mb:
+        return None
+    fmt_tag = _read_wav_format_tag(wav_path)
+    if fmt_tag == 0x0011:  # Already IMA ADPCM
+        return None
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return {
+            "kind": "wav_to_adpcm",
+            "file": str(wav_path),
+            "modified": False,
+            "error": "ffmpeg not found in PATH (required for --wav-to-adpcm)",
+        }
+    out_mb: float | None = None
+    if not dry_run:
+        backup = Path(str(wav_path) + ".orig")
+        if not backup.exists():
+            shutil.copy2(wav_path, backup)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{wav_path.name}.adpcm_", suffix=".wav", dir=str(wav_path.parent))
+        os.close(fd)
+        try:
+            cmd = [ffmpeg, "-y", "-v", "error", "-i", str(wav_path), "-c:a", "adpcm_ima_wav", tmp_name]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+            if proc.returncode != 0 or not Path(tmp_name).is_file():
+                return {
+                    "kind": "wav_to_adpcm",
+                    "file": str(wav_path),
+                    "modified": False,
+                    "error": (proc.stderr or proc.stdout or f"ffmpeg rc={proc.returncode}").strip(),
+                }
+            os.replace(tmp_name, wav_path)
+            out_mb = round(wav_path.stat().st_size / 1048576.0, 2)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    return {
+        "kind": "wav_to_adpcm",
+        "file": str(wav_path),
+        "modified": True,
+        "codec": "adpcm_ima_wav",
+        "orig_mb": round(sz_mb, 2),
+        "new_mb": out_mb,
+        "backup": str(wav_path) + ".orig",
+    }
+
+
 def transcode_wav_to_ogg(
     wav_path: Path,
     *,
@@ -281,6 +364,7 @@ def optimize_port_assets(
     max_win_w: int = 1280,
     max_win_h: int = 720,
     downscale_tex: int = 0,
+    wav_to_adpcm: bool = False,
     wav_to_ogg: bool = False,
     min_wav_mb: float = 2.0,
     ogg_quality: int = 4,
@@ -315,6 +399,10 @@ def optimize_port_assets(
                 res = downscale_texture_file(full, downscale_tex, dry_run=dry_run)
                 if res:
                     actions.append(res)
+            elif wav_to_adpcm and low.endswith(".wav"):
+                res = transcode_wav_to_adpcm(full, min_wav_mb=min_wav_mb, dry_run=dry_run)
+                if res:
+                    actions.append(res)
             elif wav_to_ogg and low.endswith(".wav"):
                 res = transcode_wav_to_ogg(full, min_wav_mb=min_wav_mb, ogg_quality=ogg_quality, dry_run=dry_run)
                 if res:
@@ -347,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fix-love", action="store_true", help="Patch .love conf.lua desktop window dimensions & resizable=true")
     ap.add_argument("--max-win", default="1280x720", help="Maximum window dimensions for --fix-love (default: 1280x720)")
     ap.add_argument("--downscale-tex", type=int, default=0, help="Downscale external PNG/JPG exceeding N pixels (e.g. 4096 or 2048)")
+    ap.add_argument("--wav-to-adpcm", action="store_true", help="Compress large PCM .wav in-place to 4-bit IMA ADPCM (.wav) keeping exact filename")
     ap.add_argument("--wav-to-ogg", action="store_true", help="Transcode large external .wav files to .ogg")
     ap.add_argument("--min-wav-mb", type=float, default=2.0, help="Minimum WAV size in MB for --wav-to-ogg (default: 2.0)")
     ap.add_argument("--ogg-quality", type=int, default=4, help="Ogg Vorbis quality level 0..10 (default: 4)")
@@ -370,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         max_win_w=mw,
         max_win_h=mh,
         downscale_tex=args.downscale_tex,
+        wav_to_adpcm=args.wav_to_adpcm,
         wav_to_ogg=args.wav_to_ogg,
         min_wav_mb=args.min_wav_mb,
         ogg_quality=args.ogg_quality,

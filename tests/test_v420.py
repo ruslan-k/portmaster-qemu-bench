@@ -146,7 +146,8 @@ class TestV420Features(unittest.TestCase):
     def test_v420_mcp_package_and_transactional_patch_routing(self):
         self.assertEqual(len(mcp.TOOLS), 16)
         mcp_src = (REPO_ROOT / "mcp/portmaster_bench_mcp.py").read_text(encoding="utf-8")
-        self.assertRegex(mcp_src, r'"version":\s*"4\.20\.0"')
+        self.assertRegex(mcp.MCP_SERVER_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertGreaterEqual(tuple(int(x) for x in mcp.MCP_SERVER_VERSION.split(".")), (4, 20, 0))
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

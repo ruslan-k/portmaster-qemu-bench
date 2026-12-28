@@ -344,7 +344,8 @@ class TestV415Features(unittest.TestCase):
         self.assertTrue(oom_row.get("guest_oom_killed"))
 
         mcp_src = (REPO_ROOT / "mcp/portmaster_bench_mcp.py").read_text(encoding="utf-8")
-        self.assertRegex(mcp_src, r'"version":\s*"4\.(?:1[5-9]|[2-9]\d)\.\d+"')
+        self.assertRegex(mcp.MCP_SERVER_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertGreaterEqual(tuple(int(x) for x in mcp.MCP_SERVER_VERSION.split(".")), (4, 15, 0))
 
     def test_v415_hugepages_and_runtimes_cache_scripts(self):
         tune_txt = (REPO_ROOT / "host/tune-host-zen4.sh").read_text(encoding="utf-8")

@@ -141,7 +141,7 @@ read_cal_fidelity_json() {
     local cf
     cf=$("$BENCH_DIR/calibrate-slot.py" --profile "$prof" --print-cal-path 2>/dev/null || true)
     if [[ -n "$cf" && -f "$cf" ]]; then
-      local fid fid1t fidmt ver preset scoring aot jit ratios uma_tax zram_mb cma_mb
+      local fid fid1t fidmt ver preset scoring aot jit ratios uma_tax zram_mb cma_mb smc_pen
       fid=$(awk -F'"' '/^PM_CPU_FIDELITY=/{print $2}' "$cf" 2>/dev/null || true)
       fid1t=$(awk -F'"' '/^PM_CPU_FIDELITY_1T=/{print $2}' "$cf" 2>/dev/null || true)
       fidmt=$(awk -F'"' '/^PM_CPU_FIDELITY_MT=/{print $2}' "$cf" 2>/dev/null || true)
@@ -154,6 +154,7 @@ read_cal_fidelity_json() {
       uma_tax=$(awk -F'"' '/^PM_CAL_UMA_TAX_MB=/{print $2}' "$cf" 2>/dev/null || true)
       zram_mb=$(awk -F'"' '/^PM_CAL_ZRAM_MB=/{print $2}' "$cf" 2>/dev/null || true)
       cma_mb=$(awk -F'"' '/^PM_CAL_CMA_MB=/{print $2}' "$cf" 2>/dev/null || true)
+      smc_pen=$(awk -F'"' '/^PM_SMC_PENALTY_RATIO=/{print $2}' "$cf" 2>/dev/null || true)
       if [[ -n "$fid" ]]; then
         jq -n \
           --argjson fid "$fid" \
@@ -168,6 +169,7 @@ read_cal_fidelity_json() {
           --arg uma "$uma_tax" \
           --arg zram "$zram_mb" \
           --arg cma "$cma_mb" \
+          --arg smc "$smc_pen" \
           '{
             fidelity_ratio: $fid,
             verified: $ver,
@@ -182,7 +184,8 @@ read_cal_fidelity_json() {
           + (if $ratios != "" then {subsystem_ratios: $ratios} else {} end)
           + (if $uma != "" then {uma_vram_tax_mb: ($uma|tonumber)} else {} end)
           + (if $zram != "" then {zram_mb: ($zram|tonumber)} else {} end)
-          + (if $cma != "" then {cma_total_mb: ($cma|tonumber)} else {} end)'
+          + (if $cma != "" then {cma_total_mb: ($cma|tonumber)} else {} end)
+          + (if $smc != "" then {smc_penalty_ratio: ($smc|tonumber)} else {} end)'
         return 0
       fi
     fi

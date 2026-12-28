@@ -266,6 +266,14 @@ if [[ -n "$ports_procs" ]]; then
   if [[ -n "$orphans" ]]; then orphans="${orphans},${ports_procs}"; else orphans="$ports_procs"; fi
 fi
 squash_mounts=$(awk '$3 == "squashfs" && $2 !~ /^\/(usr|lib|var|sysroot|flash)/ {print $2}' /proc/mounts 2>/dev/null | join_csv || true)
+bind_mounts=$(awk -v pd="$PORTS_DIR" -v gh="$GUEST_HOME" '
+  $4 != "/" && $5 != pd && $5 != "/mnt/pm-runtimes" {
+    if ((pd != "" && (index($4, pd) == 1 || index($5, pd) == 1)) ||
+        (gh != "" && index($5, gh "/") == 1) ||
+        $5 ~ /^\/tmp\/(pm-|weston|crusty)/) {
+      print $5
+    }
+  }' /proc/self/mountinfo 2>/dev/null | sort -u | join_csv || true)
 snd_holders=$(ls -l /proc/[0-9]*/fd/ 2>/dev/null | awk '/^\/proc\/[0-9]+\/fd\/:/ { split($0,a,"/"); p=a[3]; next } /-> \/dev\/snd\// { print p }' | sort -u | join_csv || true)
 home_leaks=""
 if [[ -d "$GUEST_HOME" && -f /tmp/port.start_marker ]]; then
@@ -275,8 +283,8 @@ if [[ -d "$GUEST_HOME" && -f /tmp/port.start_marker ]]; then
     ! -name 'device_info_*.txt' ! -name '.boot_last_step' ! -path '*/.config/profile.d/*' \
     2>/dev/null | head -n 20 | join_csv || true)
 fi
-printf '{"orphan_processes":"%s","leftover_squashfs":"%s","audio_dev_holders":"%s","unbound_home_files":"%s"}' \
-  "$orphans" "$squash_mounts" "$snd_holders" "$home_leaks"
+printf '{"orphan_processes":"%s","leftover_squashfs":"%s","leftover_bind_mounts":"%s","audio_dev_holders":"%s","unbound_home_files":"%s"}' \
+  "$orphans" "$squash_mounts" "$bind_mounts" "$snd_holders" "$home_leaks"
 EOF
 }
 

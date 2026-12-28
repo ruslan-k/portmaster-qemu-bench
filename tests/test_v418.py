@@ -260,7 +260,8 @@ class TestV418Features(unittest.TestCase):
     def test_v418_ldconfig_multiarch_ci_warmpoold_and_corpus_scripts(self):
         self.assertEqual(len(mcp.TOOLS), 16)
         mcp_src = (REPO_ROOT / "mcp/portmaster_bench_mcp.py").read_text(encoding="utf-8")
-        self.assertRegex(mcp_src, r'"version":\s*"4\.(?:18|19|20)\.\d+"')
+        self.assertRegex(mcp.MCP_SERVER_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertGreaterEqual(tuple(int(x) for x in mcp.MCP_SERVER_VERSION.split(".")), (4, 18, 0))
 
         gr = (REPO_ROOT / "host/lib/guest_runtime.sh").read_text(encoding="utf-8")
         for tok in ("-Wl,-soname,libpm_glstats.so", "zz-pm-glstats.conf", "ldconfig", 'PM_GLSTATS_LD_SPEC="libpm_glstats.so"'):

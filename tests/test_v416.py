@@ -309,7 +309,8 @@ class TestV416Features(unittest.TestCase):
         test_port_props = next(t for t in mcp.TOOLS if t["name"] == "pm_test_port")["inputSchema"]["properties"]
         self.assertIn("override_res", test_port_props)
         mcp_src = (REPO_ROOT / "mcp/portmaster_bench_mcp.py").read_text(encoding="utf-8")
-        self.assertRegex(mcp_src, r'"version":\s*"4\.(?:1[6-9]|[2-9]\d)\.\d+"')
+        self.assertRegex(mcp.MCP_SERVER_VERSION, r"^\d+\.\d+\.\d+$")
+        self.assertGreaterEqual(tuple(int(x) for x in mcp.MCP_SERVER_VERSION.split(".")), (4, 16, 0))
 
         # Modular mcp/ package layout & sizes
         for rel in (

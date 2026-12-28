@@ -976,11 +976,32 @@ def estimate_hw_fps(
         note += f" {gs.get('uma_oom_warning', 'UMA_OOM_RISK detected')}."
     jit = tcg_jit if isinstance(tcg_jit, dict) else {}
     smc_bias = bool(jit.get("tcg_smc_jit_bias")) or (float(jit.get("tb_invalidate_per_sec_gameplay") or 0.0) >= 40.0)
+    smc_adj: dict | None = None
     if smc_bias:
         inv_r = float(jit.get("tb_invalidate_per_sec_gameplay") or 0.0)
+        smc_pen = float(cal.get("smc_penalty_ratio") or 0.0)
+        intensity = min(2.0, max(0.5, inv_r / 50.0))
+        if smc_pen > 1.0:
+            # Quantified SoftMMU SMC overhead band from pm-probe-2.2 hw_smc_kops / vm_smc_kops
+            boost_lo = min(2.0, 1.0 + 0.14 * math.log1p(smc_pen) * intensity)
+            boost_hi = min(2.6, 1.0 + 0.24 * math.log1p(smc_pen) * intensity)
+            basis = f"pm-probe-2.2 PM_SMC_PENALTY_RATIO={smc_pen:.2f}x"
+        else:
+            boost_lo = min(1.8, 1.0 + 0.18 * intensity)
+            boost_hi = min(2.3, 1.0 + 0.32 * intensity)
+            basis = "heuristic (re-capture fingerprint with pm-probe-2.2 for measured ratio)"
+        smc_lo = round(min(float(cap), est_jit * boost_lo), 1)
+        smc_hi = round(min(float(cap), est_jit * boost_hi), 1)
+        smc_adj = {
+            "low": smc_lo,
+            "high": smc_hi,
+            "estimated": True,
+            "smc_penalty_ratio": round(smc_pen, 2) if smc_pen > 1.0 else None,
+            "basis": basis,
+        }
         note += (
             f" TCG_SMC_JIT_BIAS ({inv_r:.1f} TB inv/s): QEMU 4KB PAGE_WRITE_INV penalizes dynamic JIT/Mono code "
-            "more than real ARM64 silicon — physical handheld FPS is likely higher than projected."
+            f"more than real ARM64 silicon — SMC-adjusted estimate: ~{smc_lo:.1f}-{smc_hi:.1f} FPS ({basis})."
         )
     out = {
         "vm_avg_fps": round(avg, 1),
@@ -995,6 +1016,8 @@ def estimate_hw_fps(
     if smc_bias:
         out["tcg_smc_jit_bias"] = True
         out["tb_invalidate_per_sec_gameplay"] = round(float(jit.get("tb_invalidate_per_sec_gameplay") or 0.0), 1)
+        if smc_adj is not None:
+            out["est_hw_fps_smc_adjusted"] = smc_adj
     if eff_threads is not None:
         out["effective_threads"] = eff_threads
     if dc_avg > 0.0:

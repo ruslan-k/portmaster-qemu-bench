@@ -335,6 +335,15 @@ def parse_profile_env(path: Path) -> dict[str, str]:
     return env
 
 
+def compute_smc_penalty_ratio(target_cluster: dict, guest_cluster: dict) -> float | None:
+    """Return hw_smc_kops / vm_smc_kops when both pm-probe-2.2 fingerprints recorded SMC throughput."""
+    hw_s = float(target_cluster.get("smc_kops") or 0.0)
+    vm_s = float(guest_cluster.get("smc_kops") or 0.0)
+    if hw_s > 0.0 and vm_s > 0.0:
+        return round(max(1.0, hw_s / vm_s), 2)
+    return None
+
+
 def build_cal_env_text(
     *,
     profile: str,
@@ -358,6 +367,7 @@ def build_cal_env_text(
     cma_total_mb: int | None = None,
     fidelity_1t: float | None = None,
     fidelity_mt: float | None = None,
+    smc_penalty_ratio: float | None = None,
 ) -> str:
     aot_scale, jit_scale = derive_hw_fps_scales(fidelity_ratio, subsystem_ratios)
     f_1t = round(max(0.15, min(1.0, float(fidelity_1t if fidelity_1t is not None else fidelity_ratio))), 3)
@@ -383,6 +393,8 @@ def build_cal_env_text(
         lines.append(f'PM_CAL_ZRAM_MB="{int(zram_mb)}"')
     if cma_total_mb is not None and cma_total_mb >= 0:
         lines.append(f'PM_CAL_CMA_MB="{int(cma_total_mb)}"')
+    if smc_penalty_ratio is not None and smc_penalty_ratio >= 1.0:
+        lines.append(f'PM_SMC_PENALTY_RATIO="{smc_penalty_ratio:.2f}"')
     if subsystem_ratios:
         r_str = ",".join(f"{k}={v:.2f}" for k, v in subsystem_ratios.items())
         lines.append(f'PM_CPU_SUBSYSTEM_RATIOS="{r_str}"')
@@ -717,6 +729,7 @@ def _calibrate_profile_impl(
             fidelities = [f_u]
         fidelity = round(min(fidelities), 3)
         aot_scale, jit_scale = derive_hw_fps_scales(fidelity)
+        smc_pen = compute_smc_penalty_ratio(target_clusters[-1], guest_clusters[-1])
         cal_txt = build_cal_env_text(
             profile=profile, host_id=host_id, preset=preset, qemu_ram_mb=qemu_ram_mb,
             little_cpu_max=little_max, big_cpu_max=big_max, uniform_cpu_max=uniform_max,
@@ -725,12 +738,14 @@ def _calibrate_profile_impl(
             subsystem_ratios=top_ratios, profile_hash=prof_hash, uma_vram_tax_mb=uma_tax,
             zram_mb=target_zram if target_zram >= 0 else None,
             cma_total_mb=target_cma if target_cma > 0 else None,
+            smc_penalty_ratio=smc_pen,
         )
         out_cal.write_text(cal_txt, encoding="utf-8")
         return {
             "ok": True, "profile": profile, "host_id": host_id, "profile_hash": prof_hash, "preset": preset,
             "scoring": "amdahl_harmonic", "subsystem_ratios": top_ratios,
             "hw_fps_scale_aot": aot_scale, "hw_fps_scale_jit": jit_scale,
+            "smc_penalty_ratio": smc_pen,
             "cal_env_path": str(out_cal), "qemu_ram_mb": qemu_ram_mb,
             "little_cpu_max": little_max, "big_cpu_max": big_max, "uniform_cpu_max": uniform_max,
             "sd_bps_read": sd_read, "sd_bps_write": sd_write, "sd_iops": sd_iops,
@@ -747,6 +762,7 @@ def _calibrate_profile_impl(
     try:
         base_fp = _run_probe_in_vm(ssh_port, probe_bin, ports_dir, duration_ms=duration_ms, skip_io=True)
         base_clusters = sorted(base_fp.get("cpu_clusters", []), key=lambda c: int(c.get("capacity", 1024)))
+        smc_pen = compute_smc_penalty_ratio(target_clusters[-1], base_clusters[-1]) if base_clusters else None
         guest_avail_idle = int(base_fp.get("memory", {}).get("mem_avail_idle_mb", probe_ram - 256))
         qemu_ram_mb = compute_qemu_ram_mb(probe_ram, guest_avail_idle, target_avail, uma_tax)
 
@@ -833,6 +849,7 @@ def _calibrate_profile_impl(
             zram_mb=target_zram if target_zram >= 0 else None,
             cma_total_mb=target_cma if target_cma > 0 else None,
             fidelity_1t=fid_1t, fidelity_mt=fid_mt,
+            smc_penalty_ratio=smc_pen,
         ),
         encoding="utf-8",
     )
@@ -846,6 +863,9 @@ def _calibrate_profile_impl(
         try:
             v_fp = _run_probe_in_vm(ssh_port_v, probe_bin, ports_dir, duration_ms=duration_ms, skip_io=False)
             v_clusters = sorted(v_fp.get("cpu_clusters", []), key=lambda c: int(c.get("capacity", 1024)))
+            v_smc = compute_smc_penalty_ratio(target_clusters[-1], v_clusters[-1]) if v_clusters else None
+            if v_smc is not None:
+                smc_pen = v_smc
             v_ratio, v_ratios = compute_amdahl_ratio(target_clusters[-1], v_clusters[-1], preset)
             top_ratios = v_ratios or top_ratios
             cpu_err_final = round(abs(v_ratio - 1.0) * 100.0, 2)
@@ -882,6 +902,7 @@ def _calibrate_profile_impl(
                     zram_mb=target_zram if target_zram >= 0 else None,
                     cma_total_mb=target_cma if target_cma > 0 else None,
                     fidelity_1t=fid_1t, fidelity_mt=fid_mt,
+                    smc_penalty_ratio=smc_pen,
                 ),
                 encoding="utf-8",
             )
@@ -898,6 +919,7 @@ def _calibrate_profile_impl(
         "subsystem_ratios": top_ratios,
         "hw_fps_scale_aot": aot_scale,
         "hw_fps_scale_jit": jit_scale,
+        "smc_penalty_ratio": smc_pen,
         "cal_env_path": str(out_cal),
         "qemu_ram_mb": qemu_ram_mb,
         "little_cpu_max": little_max,

@@ -20,9 +20,12 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -155,6 +158,142 @@ def update_readme_compat(readme_path: Path, md_block: str) -> None:
     readme_path.write_text(new_txt, encoding="utf-8")
 
 
+def _sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _build_first_run_patcher(
+    root: Path,
+    port_subdir: Path,
+    port_name: str,
+    dry_run: bool = False,
+) -> dict:
+    """Convert all modified <file>.orig -> <file> pairs into xdelta3 deltas + PortMaster first-run patcher."""
+    pairs: list[tuple[Path, Path]] = []
+    for dp, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _EXCLUDED_DIR_NAMES)
+        for fn in sorted(filenames):
+            if not fn.endswith(".orig"):
+                continue
+            orig_p = Path(dp) / fn
+            mod_p = Path(dp) / fn[:-5]
+            if orig_p.is_file() and mod_p.is_file() and not orig_p.is_symlink() and not mod_p.is_symlink():
+                pairs.append((orig_p, mod_p))
+
+    if not pairs:
+        return {"ok": True, "generated": False, "deltas": [], "patched_targets_rel": set()}
+
+    xdelta_bin = shutil.which("xdelta3")
+    if not xdelta_bin and not dry_run:
+        return {"ok": False, "error": "xdelta3 not found in PATH (required for --build-patcher)"}
+
+    patches_dir = port_subdir / "patches"
+    deltas: list[dict] = []
+    checksum_lines: list[str] = []
+    patched_targets_rel: set[str] = set()
+    generated_files: list[Path] = []
+
+    for orig_p, mod_p in pairs:
+        orig_sha = _sha256_file(orig_p)
+        mod_sha = _sha256_file(mod_p)
+        if orig_sha == mod_sha:
+            continue
+        rel_from_root = mod_p.relative_to(root).as_posix()
+        try:
+            rel_from_sub = mod_p.relative_to(port_subdir).as_posix()
+        except ValueError:
+            rel_from_sub = rel_from_root
+        delta_rel = f"{rel_from_sub}.xdelta"
+        delta_path = patches_dir / delta_rel
+
+        delta_bytes = 0
+        if not dry_run:
+            delta_path.parent.mkdir(parents=True, exist_ok=True)
+            assert xdelta_bin is not None
+            proc = subprocess.run(
+                [xdelta_bin, "-f", "-e", "-s", str(orig_p), str(mod_p), str(delta_path)],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            if proc.returncode != 0 or not delta_path.is_file():
+                return {
+                    "ok": False,
+                    "error": f"xdelta3 failed for {rel_from_sub}: {(proc.stderr or proc.stdout).strip()}",
+                }
+            delta_bytes = delta_path.stat().st_size
+            generated_files.append(delta_path)
+
+        patched_targets_rel.add(rel_from_root)
+        checksum_lines.append(f"{orig_sha} {mod_sha} {rel_from_sub}")
+        deltas.append({
+            "target": rel_from_sub,
+            "delta": f"patches/{delta_rel}",
+            "orig_sha256": orig_sha,
+            "patched_sha256": mod_sha,
+            "delta_bytes": delta_bytes,
+        })
+
+    if not deltas:
+        return {"ok": True, "generated": False, "deltas": [], "patched_targets_rel": set()}
+
+    apply_script_path = patches_dir / "apply-patches.sh"
+    checksums_path = patches_dir / "checksums.sha256"
+    patcher_txt_path = port_subdir / "patcher.txt"
+
+    apply_sh = (
+        "#!/bin/sh\n"
+        "# Auto-generated PortMaster first-run xdelta3 patcher (by host/package-port.py --build-patcher)\n"
+        "set -eu\n"
+        'GAMEDIR="${GAMEDIR:-$(cd "$(dirname "$0")/.." && pwd)}"\n'
+        'XDELTA="${XDELTA:-$(command -v xdelta3 2>/dev/null || echo "${controlfolder:-/roms/ports/PortMaster}/xdelta3")}"\n'
+        'if [ ! -x "$XDELTA" ]; then echo "ERROR: xdelta3 binary not found: $XDELTA" >&2; exit 1; fi\n'
+        'while IFS=" " read -r ORIG_SHA NEW_SHA REL_TARGET; do\n'
+        '  [ -n "$REL_TARGET" ] || continue\n'
+        '  TGT="$GAMEDIR/$REL_TARGET"\n'
+        '  DLT="$GAMEDIR/patches/${REL_TARGET}.xdelta"\n'
+        '  if [ ! -f "$TGT" ]; then echo "ERROR: missing target file $TGT" >&2; exit 1; fi\n'
+        '  CUR_SHA="$(sha256sum "$TGT" | awk \'{print $1}\')"\n'
+        '  if [ "$CUR_SHA" = "$NEW_SHA" ]; then\n'
+        '    echo "[patcher] Already patched: $REL_TARGET"\n'
+        '    continue\n'
+        '  fi\n'
+        '  if [ "$CUR_SHA" != "$ORIG_SHA" ]; then\n'
+        '    echo "[patcher] WARNING: SHA256 mismatch on $REL_TARGET (got $CUR_SHA, expected $ORIG_SHA); attempting patch..." >&2\n'
+        '  fi\n'
+        '  "$XDELTA" -f -d -s "$TGT" "$DLT" "${TGT}.patched"\n'
+        '  mv -f "${TGT}.patched" "$TGT"\n'
+        '  echo "[patcher] Patched: $REL_TARGET"\n'
+        'done < "$GAMEDIR/patches/checksums.sha256"\n'
+        'touch "$GAMEDIR/.patched"\n'
+    )
+    patcher_txt = (
+        f'PATCHER_FILE="$GAMEDIR/patches/apply-patches.sh"\n'
+        f'PATCHER_GAME="{port_name}"\n'
+        f'PATCHER_TIME="1-2 minutes"\n'
+    )
+
+    if not dry_run:
+        patches_dir.mkdir(parents=True, exist_ok=True)
+        checksums_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+        apply_script_path.write_text(apply_sh, encoding="utf-8")
+        os.chmod(apply_script_path, 0o755)
+        patcher_txt_path.write_text(patcher_txt, encoding="utf-8")
+        generated_files.extend([checksums_path, apply_script_path, patcher_txt_path])
+
+    return {
+        "ok": True,
+        "generated": True,
+        "deltas": deltas,
+        "patched_targets_rel": patched_targets_rel,
+        "generated_files": [str(p.relative_to(root).as_posix()) for p in generated_files],
+        "apply_script": str(apply_script_path.relative_to(root).as_posix()),
+        "patcher_txt": str(patcher_txt_path.relative_to(root).as_posix()),
+    }
+
+
 def package_port(
     port_dir: str | Path,
     out_zip: str | Path | None = None,
@@ -164,6 +303,8 @@ def package_port(
     dry_run: bool = False,
     matrix_report: str | Path | None = None,
     update_readme: bool = False,
+    build_patcher: bool = False,
+    exclude_commercial: bool = False,
 ) -> dict:
     root = Path(port_dir).expanduser().resolve()
     if not root.is_dir():
@@ -172,6 +313,7 @@ def package_port(
     pj_path = _find_port_json(root)
     rtr_flag: bool | None = None
     port_name = root.name
+    port_subdir = pj_path.parent if pj_path else root
     if pj_path:
         try:
             pdata = json.loads(pj_path.read_text(encoding="utf-8"))
@@ -183,10 +325,19 @@ def package_port(
         except Exception as exc:
             return {"ok": False, "error": f"Invalid port.json ({pj_path}): {exc}"}
 
+    patcher_res: dict | None = None
+    patched_excluded_rels: set[str] = set()
+    if build_patcher:
+        patcher_res = _build_first_run_patcher(root, port_subdir, port_name, dry_run=dry_run)
+        if not patcher_res.get("ok"):
+            return {"ok": False, "error_code": "PATCHER_BUILD_FAILED", "error": patcher_res.get("error", "patcher build failed")}
+        patched_excluded_rels = set(patcher_res.pop("patched_targets_rel", set()))
+
     allow_list = list(allow_assets or [])
     excluded_files: list[str] = []
     included_files: list[tuple[Path, str]] = []
     leaked_assets: list[str] = []
+    stripped_commercial: list[str] = []
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
@@ -200,13 +351,19 @@ def package_port(
             if _matches_any(fname, rel, _EXCLUDED_FILE_GLOBS):
                 excluded_files.append(rel)
                 continue
+            if rel in patched_excluded_rels:
+                stripped_commercial.append(f"{rel} (replaced by xdelta3 patch)")
+                continue
             if rtr_flag is False and not _matches_any(fname, rel, allow_list):
                 sz = full.stat().st_size
-                if _matches_any(fname, rel, _NON_RTR_FORBIDDEN_GLOBS):
-                    leaked_assets.append(f"{rel} ({round(sz / 1048576.0, 2)} MB)")
-                    continue
-                if full.suffix.lower() in _NON_RTR_BLOB_EXTS and sz >= _NON_RTR_BLOB_MAX_BYTES:
-                    leaked_assets.append(f"{rel} ({round(sz / 1048576.0, 2)} MB large media/data blob)")
+                is_forbidden = _matches_any(fname, rel, _NON_RTR_FORBIDDEN_GLOBS) or (
+                    full.suffix.lower() in _NON_RTR_BLOB_EXTS and sz >= _NON_RTR_BLOB_MAX_BYTES
+                )
+                if is_forbidden:
+                    if exclude_commercial:
+                        stripped_commercial.append(f"{rel} ({round(sz / 1048576.0, 2)} MB commercial asset excluded)")
+                    else:
+                        leaked_assets.append(f"{rel} ({round(sz / 1048576.0, 2)} MB)")
                     continue
             included_files.append((full, rel))
 
@@ -277,6 +434,8 @@ def package_port(
         "included_count": len(included_files),
         "included_uncompressed_mb": round(total_bytes / 1048576.0, 2),
         "excluded_scratch_files": excluded_files,
+        "stripped_commercial_files": stripped_commercial,
+        "patcher": patcher_res,
         "readme_updated": readme_updated,
         "compat_markdown": compat_md,
         "lint_warnings": len((lint_result or {}).get("warnings") or []) if lint_result else None,
@@ -290,6 +449,8 @@ def main() -> int:
     ap.add_argument("--allow-asset", action="append", default=[], help="Allowlist glob for free/original files in rtr=false ports (repeatable)")
     ap.add_argument("--matrix-report", default=None, help="Optional pm_bench_matrix JSON report to generate README compatibility table")
     ap.add_argument("--update-readme", action="store_true", help="Write/update compatibility table in port README.md")
+    ap.add_argument("--build-patcher", action="store_true", help="Generate xdelta3 deltas + PortMaster first-run patcher.txt from all modified .orig pairs")
+    ap.add_argument("--exclude-commercial", action="store_true", help="Exclude unmodified commercial non-RTR assets instead of failing (for packaging directly from test staging dir)")
     ap.add_argument("--skip-lint", action="store_true", help="Skip pre-packaging lint_port_dir() gate")
     ap.add_argument("--dry-run", action="store_true", help="Validate & list included/excluded files without writing .zip")
     args = ap.parse_args()
@@ -302,6 +463,8 @@ def main() -> int:
         dry_run=args.dry_run,
         matrix_report=args.matrix_report,
         update_readme=args.update_readme,
+        build_patcher=args.build_patcher,
+        exclude_commercial=args.exclude_commercial,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if res.get("ok"):
