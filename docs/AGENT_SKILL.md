@@ -15,30 +15,31 @@ description: >-
   port (native, SDL2, Unity, Godot, GameMaker, Mono, or Box64).
 ---
 
-# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.10)
+# PortMaster Headless Virtual Bench QA Workflow (`pm_*`, v4.11)
 
 ## 1. Static Pre-Flight First (`pm_lint_port`)
 Always run `pm_lint_port(source_path=..., profile="<target_profile>")` before booting a VM. Fix all static errors and warnings first:
-- CRLF endings, symlinks, `.gitkeep` files, exFAT↔ext4 case collisions, `shellcheck -S error`.
-- Mandatory `control.txt` / `get_controls` / `pm_finish`, `port.json` `attr.runtime` and `attr.arch` ELF `e_machine` alignment.
+- CRLF endings, symlinks, `.gitkeep` files, **exFAT/FAT32 illegal filename chars** (`:*?"<>|\` or trailing `.`/` `), exFAT↔ext4 case collisions, `shellcheck -S error`.
+- Mandatory `control.txt` / `get_controls` / `pm_finish`, **`SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"`** export check, `port.json` `attr.runtime` and `attr.arch` ELF `e_machine` alignment.
 - **`gptokeyb` / `gptokeyb2` static audit**: catches missing background `&`, broken or case-mismatched `-c <file.gptk>` paths on ext4, `.sh` wrapper targets, and process names exceeding Linux's 15-byte `/proc/<pid>/comm` limit (`TASK_COMM_LEN - 1`).
 - **Dual-SD & `DT_NEEDED` audit**: flags hardcoded `/roms/ports` / `/storage/roms/ports` paths (use `$GAMEDIR` / `$directory`) and unresolved `DT_NEEDED` shared libraries missing from port `libs/` that may not exist on minimal CFWs (muOS/CrossMix).
-- **Forbidden system GPU/display driver libs** (`libEGL.so*`, `libGLESv2.so*`, `libgbm.so*`, `libdrm.so*`, `libwayland-client.so*`, `libmali.so*`) accidentally bundled in `libs/` — breaks real handheld `libmali`/Wayland even when Mesa in QEMU tolerates them.
+- **Forbidden system GPU/display driver libs & bundled `libSDL2`**: blocks `libEGL`/`libGLESv2`/`libgbm`/`libdrm`/`libwayland-client`/`libmali` in `libs/` (breaks real handheld `libmali`/Wayland), and warns (`BUNDLED_SDL2_ROTATION_RISK`) if `libSDL2-2.0.so*` is bundled (overrides CFW portrait MIPI-DSI rotation & gamepad mappings).
 - Hardcoded build-host `RPATH`/`RUNPATH` (`/home/...`, `/tmp/...`), `MAX_GLIBC_VER` ceiling, and `$HOME/.config` save leaks missing `bind_directories`.
 
 ## 2. Smart Session Start & Default Mali-Strict Mode (GLES + Vulkan Venus)
 - Small ports (< 300 MB): pass `source_path` directly (guest `drop_caches` runs automatically after tar unpack).
 - Large ports (>= 500 MB): stage once via `make-port-disk.sh` and launch in ~0.1s with `port_disk="<name>"`.
-- **`PM_MALI_STRICT=1` is enabled by default on all Mali profiles** (disabled on Adreno `sm8250-rocknix`, overridable via `env={"PM_MALI_STRICT": "0"}`): hides VirGL `S3TC`/`DXT`/`BPTC`/`RGTC`/`LATC` extensions + `GL_COMPRESSED_TEXTURE_FORMATS`, masks Vulkan `textureCompressionBC` + BC1..BC7 format properties, clamps `GL_MAX_TEXTURE_SIZE`/`maxImageDimension2D` (`8192` Bifrost / `4096` Utgard), and rejects `eglBindAPI(EGL_OPENGL_API)` unless `PM_ALLOW_DESKTOP_GL=1` is set. Also tracks Vulkan render passes (`fbo_switches_avg`), splits mapped vs unmapped `vk_vram` in `UMA_OOM_RISK`, and auto-scrubs `LD_PRELOAD` for `box64`/`box86` internal loaders.
+- **`PM_MALI_STRICT=1` is enabled by default on all Mali profiles** (disabled on Adreno `sm8250-rocknix`, overridable via `env={"PM_MALI_STRICT": "0"}`): hides VirGL `S3TC`/`DXT`/`BPTC`/`RGTC`/`LATC` extensions + `GL_COMPRESSED_TEXTURE_FORMATS`, masks Vulkan `textureCompressionBC` + **`dualSrcBlend = VK_FALSE`** + `vkGetPhysicalDeviceFormatProperties*` / `vkGetPhysicalDeviceImageFormatProperties*` (`VK_ERROR_FORMAT_NOT_SUPPORTED` for BC1..BC7), clamps `GL_MAX_TEXTURE_SIZE`/`maxImageDimension2D` (`8192` Bifrost / `4096` Utgard), and rejects `eglBindAPI(EGL_OPENGL_API)` unless `PM_ALLOW_DESKTOP_GL=1` is set. Also tracks Vulkan render passes (`fbo_switches_avg`), late Vulkan PSO compiles (`vk_late_pipelines`), runtime `EXFAT_COMPAT_RISK` (`symlink`/illegal write paths inside ports dir), splits mapped vs unmapped `vk_vram` in `UMA_OOM_RISK`, and auto-scrubs `LD_PRELOAD` for `box64`/`box86` internal loaders.
 - **Parallel cross-profile sessions:** `rgvitapro-rocknix` and `tsps-spruce` share host physical cores `4..7`; `session-ctl.sh` serializes active steps via a cross-profile `flock` and flags `CPU_CORE_CONTENTION` if two unpaused `accurate` sessions overlap — always use `freeze_on_think: true` when keeping both open.
 - Iterate via `pm_session_patch` + `pm_session_relaunch`; save warm shader/progress checkpoints with `pm_session_checkpoint`.
 
-## 3. Fast Interactive Playtesting (`telemetry: "fast"`)
+## 3. Fast Interactive Playtesting & Deterministic Trace Replay (`pm_session_replay`)
 - Navigate menus and gameplay in `telemetry: "fast"` (100% Zero-SSH via `virtio-serial` + `vnc.sock` + `audio.wav`).
 - Use `freeze_on_think: true` + `@<ms>` timelines + `frame_mode: "strip"` for action/combat; use `frame_mode: "full"` for text/font/shader inspection.
+- Every `pm_session_step` is automatically recorded and persisted to `*.trace.json` (+ `*.latest.trace.json`) on `pm_session_close`. After applying an optimization or porting to another device profile, run **`pm_session_replay(session_id=sid, trace="latest")`** (or `trace="rgvitapro-rocknix:latest"` for cross-profile parity) followed by `pm_session_close(baseline_report="latest")` for repeatable apples-to-apples A/B benchmarks!
 - Per-profile button layout: `r36s-archr` (Nintendo: `B`=Confirm, `A`=Cancel) vs `rgvitapro-rocknix` / `tsps-spruce` (Xbox: `A`=Confirm, `B`=Cancel).
 
-## 4. Targeted Diagnostics & v4.9 Risk Telemetry (GLES + Vulkan Venus)
+## 4. Targeted Diagnostics & v4.11 Risk Telemetry (GLES + Vulkan Venus)
 Inspect `gl_stats`, `io_streaming`, `estimated_hw_fps`, `tcg_jit_summary`, and `remediation_hints` on `step(telemetry="full")`, `inspect`, and `close`:
 - `video`: `resolution_ok`, `viewport_warning`, motion, headless `fps_hud` (Mesa `GALLIUM_HUD` → `VK_LAYER_MESA_overlay` CSV → `pm-glstats.so` Vulkan `vkQueuePresentKHR` fallback), and `gl_stats` (GLES + Vulkan VRAM/draws + FBO 0 `glViewport` vs EGL surface geometry).
 - `audio`: ALSA `RUNNING`, `has_audible_signal`, and `dropout_events == 0` (`audio_underrun_warning: false`).
@@ -56,7 +57,8 @@ Inspect `gl_stats`, `io_streaming`, `estimated_hw_fps`, `tcg_jit_summary`, and `
 | `VIEWPORT_UNSCALED_RISK` | FBO 0 `glViewport` covers `< 85%` on both axes (unscaled corner render, distinct from centered letterbox/pillarbox) | Scale viewport to fit surface preserving aspect ratio |
 | `UMA_OOM_RISK` | CPU RAM + peak `estimated_uma_vram_peak_mb` (GLES + Vulkan) leaves `< 96 MB` on UMA device | Halve texture resolution / mipmaps (`masterTextureLimit=1`) & shrink render targets |
 | `MALI_TBDR_FBO_OR_STALL` | `fbo_switches_avg > 12` or `glReadPixels`/`glFinish` mid-frame stalls flush Mali TBDR tiles | Disable fullscreen post-FX (bloom/CRT/MSAA/heavy shadows) & remove mid-frame readbacks |
-| `LATE_SHADER_STUTTER_RISK` | `>= 5` shaders/programs compiled during gameplay (`frames >= 120`) | Pre-warm shaders at load or persist GLES program cache (`ua_progcache` / `MESA_SHADER_CACHE_DIR`) |
+| `LATE_SHADER_STUTTER_RISK` | `>= 5` GLES shaders/programs or Vulkan PSOs compiled during gameplay (`frames >= 120`) | Pre-warm shaders/PSOs at load or persist GLES/Vulkan pipeline cache (`ua_progcache` / `MESA_SHADER_CACHE_DIR`) |
+| `EXFAT_COMPAT_RISK` | Runtime called `symlink()`/`symlinkat()` or tried creating exFAT-illegal filenames (`:*?"<>|\`, trailing `.`/` `) inside ports dir | Replace runtime symlinks with `bind_directories`/`bind_files` and sanitize save/cache filenames |
 | `CASE_MISMATCH_ENOENT` | Windows→Linux ext4 case mismatch (`Audio/Hit.wav` vs `audio/hit.wav`) | Rename files/dirs to exact requested case from `gl_stats.enoent_case_mismatches` (no symlinks!) |
 | `SDCARD_STREAMING_RISK` | Block-layer `read_mb_s` or `read_iops` exceeds 75% of real microSD budget | Repackage large streaming audio/asset bundles into smaller chunks or preload hot banks |
 | `TCG_TB_PRESSURE` | QEMU `code_gen_buffer >= 85%` or `tb_flush_count_delta > 0` | Raise `QEMU_TB_SIZE_MB` (1024/2048) in `profile.env` (host-only RAM) |

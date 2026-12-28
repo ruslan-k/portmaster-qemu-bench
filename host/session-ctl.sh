@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller v4.9 (runs inside distrobox pm-lab or Linux host)
+# Multi-profile interactive session controller v4.11 (runs inside distrobox pm-lab or Linux host)
 # Usage:
 #   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
 #   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
+#   session-ctl.sh replay <session_id> [trace_ref="latest"] [frame_mode=compact] [freeze_after=0] [telemetry=full]
 #   session-ctl.sh checkpoint <session_id> <save|load|list|delete> [name=""] [relaunch=1] [boot_wait=5] [frame_mode=compact]
 #   session-ctl.sh inspect <session_id> <kind>
 #   session-ctl.sh patch <session_id> <tar_gz_path>
@@ -233,6 +234,125 @@ vpad_send_quick() {
     fi
   fi
   "${SSH_CMD[@]}" "VPAD_FIFO=/run/pm-vpad.fifo; [[ -p /run/pm-vpad.fifo ]] || VPAD_FIFO=/run/r36s-vpad.fifo; [[ -p \"\$VPAD_FIFO\" ]] && echo $(printf '%q' "$line") > \"\$VPAD_FIFO\"" || true
+}
+
+record_trace_step() {
+  local actions_str="$1" tel="${2:-full}" frz="${3:-0}"
+  [[ -n "$actions_str" && -d "${WORKDIR:-}" ]] || return 0
+  jq -cn \
+    --arg actions "$actions_str" \
+    --arg telemetry "$tel" \
+    --argjson freeze "$([[ "$frz" == "1" ]] && echo true || echo false)" \
+    '{
+      actions: ($actions | split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))),
+      telemetry: $telemetry,
+      freeze: $freeze
+    }' >> "$WORKDIR/input.trace.jsonl" 2>/dev/null || true
+}
+
+run_step_actions() {
+  local actions_str="$1" allow_strip="${2:-1}"
+  local use_vserial=0 all_lines="" all_b64="" vpad_res="" raw="" st=""
+  local -a pre_steps=() batch_cmds=() all_steps=()
+  INPUT_TRANSPORT="ssh-fifo"
+  INPUT_PING_MS="null"
+  INPUT_ELAPSED_MS="null"
+
+  # Prefer direct <1ms virtio-serial channel (zero SSH!) whenever no wait_log is requested
+  if [[ -S "$WORKDIR/vpad.sock" ]] && [[ "$actions_str" != *"wait_log "* ]]; then
+    IFS=';' read -ra pre_steps <<< "$actions_str"
+    for raw in "${pre_steps[@]}"; do
+      st="${raw#"${raw%%[![:space:]]*}"}"
+      st="${st%"${st##*[![:space:]]}"}"
+      [[ -z "$st" ]] && continue
+      if [[ "$st" == "capture" || "$st" =~ ^@[0-9]+[[:space:]]+capture$ ]]; then
+        if (( allow_strip == 1 )); then
+          HAS_CAPTURE=1
+          all_lines+="${st}"$'\n'
+        fi
+        continue
+      fi
+      all_lines+="${st}"$'\n'
+    done
+    if [[ -z "$all_lines" ]]; then
+      use_vserial=1
+      INPUT_TRANSPORT="virtio-serial"
+      INPUT_ELAPSED_MS="0"
+    else
+      all_b64=$(printf '%s' "$all_lines" | base64 -w0)
+      vpad_res=$("$BENCH_DIR/analyze-media.py" vpad_run "$WORKDIR/vpad.sock" "$WORKDIR/qmp.sock" "$WORKDIR" "$all_b64" 2>/dev/null || echo '{"ok":false}')
+      if [[ "$(echo "$vpad_res" | jq -r '.ok // false')" == "true" ]]; then
+        use_vserial=1
+        INPUT_TRANSPORT="virtio-serial"
+        INPUT_PING_MS=$(echo "$vpad_res" | jq -r '.ping_ms // null')
+        INPUT_ELAPSED_MS=$(echo "$vpad_res" | jq -r '.elapsed_ms // null')
+        if (( allow_strip == 1 )); then
+          STRIP_IDX=$(echo "$vpad_res" | jq -r '.captures // 0')
+        fi
+      fi
+    fi
+  fi
+
+  if (( use_vserial == 0 )); then
+    flush_guest_batch() {
+      (( ${#batch_cmds[@]} == 0 )) && return 0
+      local joined actions_b64 ports_q
+      joined=$(printf '%s\n' "${batch_cmds[@]}")
+      batch_cmds=()
+      actions_b64=$(printf '%s' "$joined" | base64 -w0)
+      ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
+      "${SSH_CMD[@]}" "ACTIONS_B64=${actions_b64} PORTS_DIR=${ports_q} bash -s" <<'EOF'
+while IFS= read -r raw || [[ -n "$raw" ]]; do
+  st="${raw#"${raw%%[![:space:]]*}"}"
+  st="${st%"${st##*[![:space:]]}"}"
+  [[ -z "$st" ]] && continue
+  if [[ "$st" =~ ^sleep[[:space:]]+([0-9.]+)$ ]]; then
+    sleep "${BASH_REMATCH[1]}"
+  elif [[ "$st" =~ ^wait_log[[:space:]]+([^[:space:]]+)([[:space:]]+([0-9]+))?$ ]]; then
+    pat="${BASH_REMATCH[1]}"
+    max_s="${BASH_REMATCH[3]:-60}"
+    for ((i=0; i<max_s; i++)); do
+      ext_log=$(find "$PORTS_DIR" -maxdepth 3 -newer /tmp/port.start_marker -type f \( -name 'log.txt' -o -name '*.log' \) ! -path '*/PortMaster/*' 2>/dev/null | head -n 1 || true)
+      if grep -qE "$pat" /tmp/port.log ${ext_log:+"$ext_log"} 2>/dev/null; then
+        break
+      fi
+      pid=$(cat /tmp/port.pid 2>/dev/null || echo 0)
+      if [[ "$pid" -gt 0 ]] && ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      sleep 1
+    done
+  elif [[ "$st" =~ ^(tap|down|up|chord|stick|dpad|trigger|key|kdown|kup|mouse_move|mouse_click|mouse_rclick|mouse_wheel|reset)([[:space:]][-A-Za-z0-9.]+)*$ ]]; then
+    if [[ -p /run/pm-vpad.fifo ]]; then
+      echo "$st" > /run/pm-vpad.fifo
+    elif [[ -p /run/r36s-vpad.fifo ]]; then
+      echo "$st" > /run/r36s-vpad.fifo
+    fi
+  fi
+done < <(printf '%s' "$ACTIONS_B64" | base64 -d)
+EOF
+    }
+
+    IFS=';' read -ra all_steps <<< "$actions_str"
+    for raw in "${all_steps[@]}"; do
+      st="${raw#"${raw%%[![:space:]]*}"}"
+      st="${st%"${st##*[![:space:]]}"}"
+      [[ -z "$st" ]] && continue
+      if [[ "$st" == "capture" ]]; then
+        if (( allow_strip == 1 )); then
+          HAS_CAPTURE=1
+          flush_guest_batch
+          if (( STRIP_IDX < 4 )); then
+            STRIP_IDX=$((STRIP_IDX + 1))
+            qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
+          fi
+        fi
+      else
+        batch_cmds+=("$st")
+      fi
+    done
+    flush_guest_batch
+  fi
 }
 
 encode_frame_b64() {
@@ -811,7 +931,9 @@ case "$CMD" in
     PHYS_CORES=$(profile_phys_cores "$MODE" "$SLOT")
     echo "$PHYS_CORES" > "$WORKDIR/phys_cores"
     echo "$LAUNCH_SH" > "$WORKDIR/launch_sh.name"
+    echo "$BOOT_WAIT" > "$WORKDIR/boot_wait.sec"
     printf '%s' "$ENV_B64" > "$WORKDIR/env.b64"
+    rm -f "$WORKDIR/input.trace.jsonl"
     touch "$WORKDIR/lease.heartbeat"
     rm -f "$WORKDIR"/shaders/*
 
@@ -925,95 +1047,9 @@ case "$CMD" in
 
     rm -f "$WORKDIR"/strip_*.png "$WORKDIR/frame_strip.jpg"
     STRIP_IDX=0
-    BATCH_CMDS=()
     HAS_CAPTURE=0
-    INPUT_TRANSPORT="ssh-fifo"
-    INPUT_PING_MS="null"
-    INPUT_ELAPSED_MS="null"
-
-    # Prefer direct <1ms virtio-serial channel (zero SSH!) whenever no wait_log is requested
-    USE_VSERIAL=0
-    if [[ -S "$WORKDIR/vpad.sock" ]] && [[ "$ACTIONS" != *"wait_log "* ]]; then
-      ALL_LINES=""
-      IFS=';' read -ra PRE_STEPS <<< "$ACTIONS"
-      for raw in "${PRE_STEPS[@]}"; do
-        st="${raw#"${raw%%[![:space:]]*}"}"
-        st="${st%"${st##*[![:space:]]}"}"
-        [[ -z "$st" ]] && continue
-        [[ "$st" == "capture" || "$st" =~ ^@[0-9]+[[:space:]]+capture$ ]] && HAS_CAPTURE=1
-        ALL_LINES+="${st}"$'\n'
-      done
-      ALL_B64=$(printf '%s' "$ALL_LINES" | base64 -w0)
-      VPAD_RES=$("$BENCH_DIR/analyze-media.py" vpad_run "$WORKDIR/vpad.sock" "$WORKDIR/qmp.sock" "$WORKDIR" "$ALL_B64" 2>/dev/null || echo '{"ok":false}')
-      if [[ "$(echo "$VPAD_RES" | jq -r '.ok // false')" == "true" ]]; then
-        USE_VSERIAL=1
-        INPUT_TRANSPORT="virtio-serial"
-        INPUT_PING_MS=$(echo "$VPAD_RES" | jq -r '.ping_ms // null')
-        INPUT_ELAPSED_MS=$(echo "$VPAD_RES" | jq -r '.elapsed_ms // null')
-        STRIP_IDX=$(echo "$VPAD_RES" | jq -r '.captures // 0')
-      fi
-    fi
-
-    if (( USE_VSERIAL == 0 )); then
-      HAS_CAPTURE=0
-      STRIP_IDX=0
-      flush_guest_batch() {
-        (( ${#BATCH_CMDS[@]} == 0 )) && return 0
-        local joined actions_b64 ports_q
-        joined=$(printf '%s\n' "${BATCH_CMDS[@]}")
-        BATCH_CMDS=()
-        actions_b64=$(printf '%s' "$joined" | base64 -w0)
-        ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
-        "${SSH_CMD[@]}" "ACTIONS_B64=${actions_b64} PORTS_DIR=${ports_q} bash -s" <<'EOF'
-while IFS= read -r raw || [[ -n "$raw" ]]; do
-  st="${raw#"${raw%%[![:space:]]*}"}"
-  st="${st%"${st##*[![:space:]]}"}"
-  [[ -z "$st" ]] && continue
-  if [[ "$st" =~ ^sleep[[:space:]]+([0-9.]+)$ ]]; then
-    sleep "${BASH_REMATCH[1]}"
-  elif [[ "$st" =~ ^wait_log[[:space:]]+([^[:space:]]+)([[:space:]]+([0-9]+))?$ ]]; then
-    pat="${BASH_REMATCH[1]}"
-    max_s="${BASH_REMATCH[3]:-60}"
-    for ((i=0; i<max_s; i++)); do
-      ext_log=$(find "$PORTS_DIR" -maxdepth 3 -newer /tmp/port.start_marker -type f \( -name 'log.txt' -o -name '*.log' \) ! -path '*/PortMaster/*' 2>/dev/null | head -n 1 || true)
-      if grep -qE "$pat" /tmp/port.log ${ext_log:+"$ext_log"} 2>/dev/null; then
-        break
-      fi
-      pid=$(cat /tmp/port.pid 2>/dev/null || echo 0)
-      if [[ "$pid" -gt 0 ]] && ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      sleep 1
-    done
-  elif [[ "$st" =~ ^(tap|down|up|chord|stick|dpad|trigger|key|kdown|kup|mouse_move|mouse_click|mouse_rclick|mouse_wheel|reset)([[:space:]][-A-Za-z0-9.]+)*$ ]]; then
-    if [[ -p /run/pm-vpad.fifo ]]; then
-      echo "$st" > /run/pm-vpad.fifo
-    elif [[ -p /run/r36s-vpad.fifo ]]; then
-      echo "$st" > /run/r36s-vpad.fifo
-    fi
-  fi
-done < <(printf '%s' "$ACTIONS_B64" | base64 -d)
-EOF
-      }
-
-      IFS=';' read -ra ALL_STEPS <<< "$ACTIONS"
-      for raw in "${ALL_STEPS[@]}"; do
-        st="${raw#"${raw%%[![:space:]]*}"}"
-        st="${st%"${st##*[![:space:]]}"}"
-        [[ -z "$st" ]] && continue
-        if [[ "$st" == "capture" ]]; then
-          HAS_CAPTURE=1
-          flush_guest_batch
-          if (( STRIP_IDX < 4 )); then
-            STRIP_IDX=$((STRIP_IDX + 1))
-            qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
-          fi
-        else
-          BATCH_CMDS+=("$st")
-        fi
-      done
-      flush_guest_batch
-    fi
+    run_step_actions "$ACTIONS" 1
+    record_trace_step "$ACTIONS" "$TELEMETRY" "$FREEZE_AFTER"
 
     OUT_FMODE="$FRAME_MODE"
     if (( HAS_CAPTURE == 1 )) || [[ "$FRAME_MODE" == "strip" ]]; then
@@ -1061,6 +1097,140 @@ EOF
         --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$INPUT_ELAPSED_MS" \
         --argjson paused "$VM_PAUSED" \
         '. + {telemetry: "full", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed, vm_paused: $paused}'
+    fi
+    ;;
+
+  replay)
+    SID="$1"
+    TRACE_REF="${2:-latest}"
+    FRAME_MODE="${3:-compact}"
+    FREEZE_AFTER="${4:-0}"
+    TELEMETRY="${5:-full}"
+    verify_session "$SID"
+
+    REPORT_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/reports"
+    LAUNCH_SLUG=$(cat "$WORKDIR/launch_sh.name" 2>/dev/null | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//; s/_$//')
+    [[ -n "$LAUNCH_SLUG" ]] || LAUNCH_SLUG="session"
+    TRACE_PATH=""
+    if [[ "$TRACE_REF" == "latest" ]]; then
+      TRACE_PATH="${REPORT_BASE}/${PROFILE}/${LAUNCH_SLUG}.latest.trace.json"
+    elif [[ "$TRACE_REF" == *:latest ]]; then
+      OTHER_PROF="${TRACE_REF%:latest}"
+      TRACE_PATH="${REPORT_BASE}/${OTHER_PROF}/${LAUNCH_SLUG}.latest.trace.json"
+    elif [[ -f "$TRACE_REF" ]]; then
+      TRACE_PATH="$TRACE_REF"
+    elif [[ -f "${REPORT_BASE}/${PROFILE}/${TRACE_REF//:/_}.trace.json" ]]; then
+      TRACE_PATH="${REPORT_BASE}/${PROFILE}/${TRACE_REF//:/_}.trace.json"
+    elif [[ "$TRACE_REF" == *:* ]]; then
+      OTHER_PROF="${TRACE_REF%%:*}"
+      TRACE_PATH="${REPORT_BASE}/${OTHER_PROF}/${TRACE_REF//:/_}.trace.json"
+    fi
+    if [[ -z "$TRACE_PATH" || ! -f "$TRACE_PATH" ]]; then
+      echo "Trace not found for '$TRACE_REF' (checked ${TRACE_PATH:-none})" >&2
+      exit 1
+    fi
+
+    mapfile -t REPLAY_STEPS < <(jq -r '
+      if type == "array" then
+        [(map(tostring) | join("; "))]
+      elif (.steps | type) == "array" and (.steps | length) > 0 then
+        [.steps[] | (.actions // []) | map(tostring) | select(length > 0) | join("; ")]
+      elif (.flat_actions | type) == "array" and (.flat_actions | length) > 0 then
+        [(.flat_actions | map(tostring) | join("; "))]
+      else
+        []
+      end | .[]
+    ' "$TRACE_PATH" 2>/dev/null)
+    if (( ${#REPLAY_STEPS[@]} == 0 )); then
+      echo "Trace contains no executable actions: $TRACE_PATH" >&2
+      exit 1
+    fi
+    TRACE_SRC_PROF=$(jq -r 'if type == "object" then (.profile // "") else "" end' "$TRACE_PATH" 2>/dev/null || true)
+
+    acquire_core_group_lock "$(cat "$WORKDIR/mode" 2>/dev/null || echo accurate)" "$(cat "$WORKDIR/phys_cores" 2>/dev/null || true)"
+    vm_resume
+    rm -f "$WORKDIR"/strip_*.png "$WORKDIR/frame_strip.jpg"
+    STRIP_IDX=0
+    HAS_CAPTURE=0
+    INPUT_TRANSPORT="virtio-serial"
+    INPUT_PING_MS="null"
+    INPUT_ELAPSED_MS="null"
+    TOTAL_ELAPSED_MS="0"
+    STEPS_REPLAYED=0
+    ACTIONS_REPLAYED=0
+    ALLOW_STRIP=0
+    [[ "$FRAME_MODE" == "strip" ]] && ALLOW_STRIP=1
+
+    for STEP_LINE in "${REPLAY_STEPS[@]}"; do
+      [[ -n "$STEP_LINE" ]] || continue
+      run_step_actions "$STEP_LINE" "$ALLOW_STRIP"
+      record_trace_step "$STEP_LINE" "$TELEMETRY" "$FREEZE_AFTER"
+      STEPS_REPLAYED=$((STEPS_REPLAYED + 1))
+      STEP_ACT_CNT=$(printf '%s' "$STEP_LINE" | awk -F';' '{c=0; for(i=1;i<=NF;i++){gsub(/^[ \t]+|[ \t]+$/,"",$i); if(length($i)>0) c++} print c}')
+      ACTIONS_REPLAYED=$((ACTIONS_REPLAYED + STEP_ACT_CNT))
+      if [[ "$INPUT_ELAPSED_MS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        TOTAL_ELAPSED_MS=$(awk -v a="$TOTAL_ELAPSED_MS" -v b="$INPUT_ELAPSED_MS" 'BEGIN {printf "%.1f", a + b}')
+      fi
+    done
+
+    OUT_FMODE="$FRAME_MODE"
+    if [[ "$FRAME_MODE" == "strip" ]]; then
+      if (( STRIP_IDX < 4 )); then
+        STRIP_IDX=$((STRIP_IDX + 1))
+        qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
+      fi
+      cp -f "$WORKDIR/strip_${STRIP_IDX}.png" "$WORKDIR/frame.png" 2>/dev/null || true
+      "$BENCH_DIR/analyze-media.py" make_strip "$WORKDIR/frame_strip.jpg" "$WORKDIR"/strip_*.png >/dev/null 2>&1 || true
+      OUT_FMODE="strip"
+    fi
+
+    if [[ "$TELEMETRY" == "fast" ]]; then
+      if [[ "$OUT_FMODE" != "none" && "$OUT_FMODE" != "strip" ]]; then
+        qmp_shot "$WORKDIR" "$WORKDIR/frame.png"
+      fi
+      VM_PAUSED=false
+      if [[ "$FREEZE_AFTER" == "1" ]]; then
+        vm_pause
+        VM_PAUSED=true
+      fi
+      release_core_group_lock
+      encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$OUT_FMODE"
+      AUDIO_JSON=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
+      jq -n \
+        --arg sid "$SID" --arg prof "$PROFILE" --arg dev "$DEVICE_NAME" --arg cfw "$CFW_NAME" --arg slot "$SLOT" \
+        --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$TOTAL_ELAPSED_MS" \
+        --argjson paused "$VM_PAUSED" --argjson audio "$AUDIO_JSON" \
+        --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
+        --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
+        --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+        '{
+          session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber),
+          replayed: true, trace_path: $tpath,
+          trace_source_profile: (if $tprof == "" then null else $tprof end),
+          steps_replayed: $srep, actions_replayed: $arep,
+          telemetry: "fast", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
+          vm_paused: $paused, audio_live: $audio, frame_mime: $fmime, frame_b64: $frame
+        }'
+    else
+      STATE_OUT=$(collect_state_json "$SID" "$OUT_FMODE")
+      VM_PAUSED=false
+      if [[ "$FREEZE_AFTER" == "1" ]]; then
+        vm_pause
+        VM_PAUSED=true
+      fi
+      release_core_group_lock
+      echo "$STATE_OUT" | jq \
+        --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$TOTAL_ELAPSED_MS" \
+        --argjson paused "$VM_PAUSED" \
+        --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
+        --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
+        '. + {
+          replayed: true, trace_path: $tpath,
+          trace_source_profile: (if $tprof == "" then null else $tprof end),
+          steps_replayed: $srep, actions_replayed: $arep,
+          telemetry: "full", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
+          vm_paused: $paused
+        }'
     fi
     ;;
 
@@ -1223,7 +1393,7 @@ EOF
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
 
-    rm -f "$WORKDIR/jit_gameplay.json"
+    rm -f "$WORKDIR/jit_gameplay.json" "$WORKDIR/input.trace.jsonl"
     "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_start.json" 2>/dev/null || rm -f "$WORKDIR/jit_start.json"
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
@@ -1441,6 +1611,29 @@ EOF
     [[ -n "$LAUNCH_SLUG" ]] || LAUNCH_SLUG="session"
     CUR_REPORT_PATH="${REPORT_DIR}/${SID//:/_}.json"
     LATEST_REPORT_PATH="${REPORT_DIR}/${LAUNCH_SLUG}.latest.json"
+    CUR_TRACE_PATH="${REPORT_DIR}/${SID//:/_}.trace.json"
+    LATEST_TRACE_PATH="${REPORT_DIR}/${LAUNCH_SLUG}.latest.trace.json"
+    TRACE_PATH_OUT=""
+    if [[ -s "$WORKDIR/input.trace.jsonl" ]]; then
+      jq -s \
+        --arg sid "$SID" \
+        --arg prof "$PROFILE" \
+        --arg launch "$(cat "$WORKDIR/launch_sh.name" 2>/dev/null || echo '')" \
+        --arg bw "$(cat "$WORKDIR/boot_wait.sec" 2>/dev/null || echo '5')" \
+        '{
+          schema_version: 1,
+          session_id: $sid,
+          profile: $prof,
+          launch_script: $launch,
+          boot_wait_sec: ($bw | tonumber? // 5),
+          steps: .,
+          flat_actions: ([.[].actions[]] | map(select(length > 0)))
+        }' "$WORKDIR/input.trace.jsonl" > "$CUR_TRACE_PATH" 2>/dev/null || rm -f "$CUR_TRACE_PATH"
+      if [[ -s "$CUR_TRACE_PATH" ]]; then
+        cp -f "$CUR_TRACE_PATH" "$LATEST_TRACE_PATH" 2>/dev/null || true
+        TRACE_PATH_OUT="$CUR_TRACE_PATH"
+      fi
+    fi
 
     COMPACT_JSON=$(jq -n \
       --arg sid "$SID" \
@@ -1488,21 +1681,28 @@ EOF
       fi
     fi
     cp -f "$CUR_REPORT_PATH" "$LATEST_REPORT_PATH" 2>/dev/null || true
-    # Ring-buffer retention: keep latest N per-session reports (+ *.latest.json) to prevent disk growth
+    # Ring-buffer retention: keep latest N per-session reports (+ *.latest.json) and traces (+ *.latest.trace.json)
     REPORT_KEEP="${PM_REPORT_KEEP:-10}"
     if [[ "$REPORT_KEEP" =~ ^[0-9]+$ ]] && (( REPORT_KEEP > 0 )); then
-      mapfile -t _old_reps < <(find "$REPORT_DIR" -maxdepth 1 -type f -name '*.json' ! -name '*.latest.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk -v k="$REPORT_KEEP" 'NR > k {print $2}')
+      mapfile -t _old_reps < <(find "$REPORT_DIR" -maxdepth 1 -type f -name '*.json' ! -name '*.latest.json' ! -name '*.trace.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk -v k="$REPORT_KEEP" 'NR > k {print $2}')
       if (( ${#_old_reps[@]} > 0 )); then
         rm -f "${_old_reps[@]}" 2>/dev/null || true
+      fi
+      mapfile -t _old_traces < <(find "$REPORT_DIR" -maxdepth 1 -type f -name '*.trace.json' ! -name '*.latest.trace.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk -v k="$REPORT_KEEP" 'NR > k {print $2}')
+      if (( ${#_old_traces[@]} > 0 )); then
+        rm -f "${_old_traces[@]}" 2>/dev/null || true
       fi
     fi
 
     OUT_JSON=$(printf '%s\n' "$COMPACT_JSON" | jq \
       --arg rpath "$CUR_REPORT_PATH" \
+      --arg tpath "$TRACE_PATH_OUT" \
       --argjson rdiff "$DIFF_JSON" \
       --arg fmime "$FRAME_MIME" \
       --rawfile frame "$WORKDIR/frame.b64" \
-      '. + {report_path: $rpath, frame_mime: $fmime, frame_b64: $frame} + (if $rdiff != null then {regression_diff: $rdiff} else {} end)')
+      '. + {report_path: $rpath, frame_mime: $fmime, frame_b64: $frame}
+       + (if $tpath != "" then {trace_path: $tpath} else {} end)
+       + (if $rdiff != null then {regression_diff: $rdiff} else {} end)')
 
     restore_host_gpu_dpm_if_unused "$WORKDIR"
     rm -f "$WORKDIR/lease.heartbeat"

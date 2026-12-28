@@ -371,6 +371,8 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         errors.append(f"Invalid port folder name '{pdir.name}' (must be lowercase a-z0-9._-)")
 
     text_exts = {".sh", ".gptk", ".ini", ".json", ".xml", ".txt", ".cfg"}
+    exfat_bad_chars_re = re.compile(r'[\x00-\x1f:*?"<>|\\]')
+    bundled_sdl2_re = re.compile(r"^libSDL2-2\.0\.so(\.\d+)*$")
     forbidden_sys_drv_re = re.compile(
         r"^(libEGL|libGLESv2|libGLESv1_CM|libGLdispatch|libgbm|libdrm|libdrm_[a-z0-9_]+|libwayland-client|libwayland-egl|libmali)\.so(\.\d+)*$"
     )
@@ -401,6 +403,10 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
             if full.is_symlink():
                 errors.append(f"Symlink forbidden (breaks on exFAT/Batocera): {rel}")
                 continue
+            if exfat_bad_chars_re.search(name) or name.endswith(".") or name.endswith(" "):
+                errors.append(
+                    f"Filename invalid on exFAT/FAT32 microSD (illegal char or trailing dot/space): {rel}"
+                )
             if not full.is_file():
                 continue
             if name == ".gitkeep":
@@ -416,6 +422,11 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
             if forbidden_sys_drv_re.match(name):
                 errors.append(
                     f"Forbidden system GPU/display library bundled in port (breaks real handheld libmali/Wayland): {rel}"
+                )
+            elif bundled_sdl2_re.match(name):
+                warnings.append(
+                    f"BUNDLED_SDL2_ROTATION_RISK: bundled '{rel}' overrides CFW system libSDL2 "
+                    "(breaks portrait MIPI-DSI rotation and handheld controller mappings on kmsdrm CFWs)"
                 )
 
             with full.open("rb") as f:
@@ -465,6 +476,15 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
     for req in ("control.txt", "get_controls", "pm_finish"):
         if req not in combined_sh_text:
             errors.append(f"Launch scripts missing mandatory '{req}' call")
+    if (
+        "get_controls" in combined_sh_text
+        and "SDL_GAMECONTROLLERCONFIG" not in combined_sh_text
+        and "sdl_controllerconfig" not in combined_sh_text
+    ):
+        warnings.append(
+            "SDL_GAMECONTROLLERCONFIG_MISSING: launch scripts call get_controls without exporting "
+            'SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig" (SDL2/native ports may ignore handheld gamepads)'
+        )
 
     for sh in scripts_to_check:
         txt = sh.read_text(encoding="utf-8", errors="replace")

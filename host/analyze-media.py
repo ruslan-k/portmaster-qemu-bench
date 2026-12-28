@@ -296,6 +296,8 @@ def parse_glstats(
                 int(obj.get("frames") or 0) > 0
                 or int(obj.get("desktop_gl_rejected") or 0) > 0
                 or bool(obj.get("desktop_gl_context"))
+                or int(obj.get("exfat_symlinks") or 0) > 0
+                or int(obj.get("exfat_bad_names") or 0) > 0
             ):
                 entries.append(obj)
         except Exception:
@@ -336,6 +338,11 @@ def parse_glstats(
     gl_version = str(primary.get("gl_version") or "")
     late_sh = int(primary.get("late_shader_compiles") or 0)
     late_pr = int(primary.get("late_program_links") or 0)
+    vk_pso_tot = int(primary.get("vk_pipelines_total") or 0)
+    vk_pso_late = int(primary.get("vk_late_pipelines") or 0)
+    exfat_sym = int(primary.get("exfat_symlinks") or 0)
+    exfat_bad = int(primary.get("exfat_bad_names") or 0)
+    exfat_sample = str(primary.get("exfat_sample") or "")
     # Merge critical risk flags across all non-compositor child PIDs (e.g. splash -> crashed main binary)
     case_mm_seen: set[tuple[str, str]] = set()
     case_mm: list[dict] = []
@@ -347,6 +354,10 @@ def parse_glstats(
             if int(entry.get("desktop_gl_rejected") or 0) > 0 and int(entry.get("frames") or 0) == 0:
                 any_child_dgl_abort = True
                 desktop_gl_rejected += int(entry.get("desktop_gl_rejected") or 0)
+            exfat_sym += int(entry.get("exfat_symlinks") or 0)
+            exfat_bad += int(entry.get("exfat_bad_names") or 0)
+            if not exfat_sample and entry.get("exfat_sample"):
+                exfat_sample = str(entry.get("exfat_sample"))
         for mm in entry.get("enoent_case_mismatches") or []:
             if not isinstance(mm, dict):
                 continue
@@ -368,7 +379,8 @@ def parse_glstats(
     desktop_gl_risk = bool(desktop_gl_ctx or any_child_dgl_abort or (desktop_gl_rejected > 0 and frames == 0))
     tex_size_risk = bool(tex_limit > 0 and max_tex_dim > tex_limit)
     stall_risk = (stalls_avg >= 0.5) or (stalls_max >= 2.0)
-    late_shader_risk = (late_sh >= 5) or (late_pr >= 5)
+    late_shader_risk = (late_sh >= 5) or (late_pr >= 5) or (vk_pso_late >= 5)
+    exfat_compat_risk = (exfat_sym > 0) or (exfat_bad > 0)
 
     vp_clip_risk = False
     vp_unscaled_risk = False
@@ -421,8 +433,22 @@ def parse_glstats(
             f"glReadPixels={int(primary.get('readpixels_total') or 0)}, glFinish={int(primary.get('glfinish_total') or 0)})"
         )
     if late_shader_risk:
+        if vk_pso_late >= 5 and late_sh < 5 and late_pr < 5:
+            warnings.append(
+                f"LATE_SHADER_STUTTER_RISK: {vk_pso_late} Vulkan PSOs compiled during active gameplay (frame >= 120)"
+            )
+        elif vk_pso_late >= 5:
+            warnings.append(
+                f"LATE_SHADER_STUTTER_RISK: {late_sh} shaders / {late_pr} programs / {vk_pso_late} Vulkan PSOs compiled during active gameplay (frame >= 120)"
+            )
+        else:
+            warnings.append(
+                f"LATE_SHADER_STUTTER_RISK: {late_sh} shaders / {late_pr} programs compiled during active gameplay (frame >= 120)"
+            )
+    if exfat_compat_risk:
+        sample_note = f" (e.g. '{exfat_sample}')" if exfat_sample else ""
         warnings.append(
-            f"LATE_SHADER_STUTTER_RISK: {late_sh} shaders / {late_pr} programs compiled during active gameplay (frame >= 120)"
+            f"EXFAT_COMPAT_RISK: runtime attempted {exfat_sym} symlink(s) and {exfat_bad} exFAT-illegal write path(s) inside ports dir{sample_note}"
         )
     if case_mm:
         warnings.append(
@@ -473,19 +499,26 @@ def parse_glstats(
         "viewport_unscaled_risk": vp_unscaled_risk,
         "pipeline_stall_risk": stall_risk,
         "late_shader_stutter_risk": late_shader_risk,
+        "exfat_symlinks": exfat_sym,
+        "exfat_bad_names": exfat_bad,
+        "exfat_compat_risk": exfat_compat_risk,
         "enoent_ports_total": int(primary.get("enoent_ports_total") or 0),
         "enoent_case_mismatches": case_mm,
         "enoent_spam": enoent_spam,
     }
+    if exfat_sample:
+        out["exfat_sample"] = exfat_sample
     if gl_version:
         out["gl_version"] = gl_version
     if surf_w > 0 and surf_h > 0:
         out["surface_size"] = f"{surf_w}x{surf_h}"
     if vp_w > 0 and vp_h > 0:
         out["fbo0_viewport"] = f"{vp_x},{vp_y},{vp_w}x{vp_h}"
-    if bool(primary.get("vk_active")) or int(primary.get("vk_frames") or 0) > 0:
+    if bool(primary.get("vk_active")) or int(primary.get("vk_frames") or 0) > 0 or vk_pso_tot > 0:
         out["vk_active"] = True
         out["vk_frames"] = int(primary.get("vk_frames") or 0)
+        out["vk_pipelines_total"] = vk_pso_tot
+        out["vk_late_pipelines"] = vk_pso_late
         out["vk_vram_mb"] = round(float(primary.get("vk_vram_mb") or 0.0), 1)
         out["vk_vram_peak_mb"] = round(float(primary.get("vk_vram_peak_mb") or 0.0), 1)
         if primary.get("vk_vram_mapped_mb") is not None:
@@ -670,7 +703,13 @@ def build_remediation_hints(
     if gs.get("late_shader_stutter_risk"):
         hints.append({
             "code": "LATE_SHADER_STUTTER_RISK",
-            "action": "Pre-warm shaders during load screen or ship a persistent GLES program cache (e.g. ua_progcache / MESA_SHADER_CACHE_DIR) to avoid mid-gameplay hitches.",
+            "action": "Pre-warm shaders/PSOs during load screen or ship a persistent GLES/Vulkan pipeline cache (e.g. ua_progcache / MESA_SHADER_CACHE_DIR) to avoid mid-gameplay hitches.",
+        })
+    if gs.get("exfat_compat_risk"):
+        sample_note = f" (e.g. '{gs.get('exfat_sample')}')" if gs.get("exfat_sample") else ""
+        hints.append({
+            "code": "EXFAT_COMPAT_RISK",
+            "action": f"Eliminate runtime symlink()/symlinkat() calls or exFAT-illegal write paths (:*?\"<>|\\ or trailing dot/space){sample_note} inside the ports directory; use bind_directories/bind_files or sanitize save filenames.",
         })
     if gs.get("enoent_case_mismatches"):
         hints.append({
@@ -732,6 +771,7 @@ def _extract_report_risks(rep: dict) -> set[str]:
         ("uma_oom_risk", "UMA_OOM_RISK"),
         ("pipeline_stall_risk", "MALI_TBDR_FBO_OR_STALL"),
         ("late_shader_stutter_risk", "LATE_SHADER_STUTTER_RISK"),
+        ("exfat_compat_risk", "EXFAT_COMPAT_RISK"),
     )
     for k, code in flag_map:
         if gs.get(k):

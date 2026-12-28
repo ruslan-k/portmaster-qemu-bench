@@ -8,6 +8,7 @@
 //   VPAD_VERSION (default: "0x0114" for xbox, "0x0100" for nintendo)
 //   VPAD_BUS     ("usb" or "host")
 //   VPAD_LAYOUT  ("nintendo" [default] or "xbox" [1:1 Linux xpad 11-btn + analog triggers + hat])
+//   VPAD_STICKS  ("2" [default], "1" [left stick only], or "0" [d-pad only handhelds like RG35XX/Brick])
 //   VPAD_WIDTH   (default: "640")
 //   VPAD_HEIGHT  (default: "480")
 //   VPAD_PORT    (default: "org.portmaster.vpad")
@@ -178,11 +179,21 @@ static int create_gamepad(void) {
     }
 
     ioctl(fd, UI_SET_EVBIT, EV_ABS);
-    setup_abs(fd, ABS_X, -32768, 32767);
-    setup_abs(fd, ABS_Y, -32768, 32767);
+    int sticks = 2;
+    const char *st_env = getenv("VPAD_STICKS");
+    if (st_env && *st_env) {
+        int sv = atoi(st_env);
+        if (sv >= 0 && sv <= 2) sticks = sv;
+    }
+    if (sticks >= 1) {
+        setup_abs(fd, ABS_X, -32768, 32767);
+        setup_abs(fd, ABS_Y, -32768, 32767);
+    }
     if (g_xbox_layout) setup_abs(fd, ABS_Z, 0, 255);
-    setup_abs(fd, ABS_RX, -32768, 32767);
-    setup_abs(fd, ABS_RY, -32768, 32767);
+    if (sticks >= 2) {
+        setup_abs(fd, ABS_RX, -32768, 32767);
+        setup_abs(fd, ABS_RY, -32768, 32767);
+    }
     if (g_xbox_layout) setup_abs(fd, ABS_RZ, 0, 255);
     setup_abs(fd, ABS_HAT0X, -1, 1);
     setup_abs(fd, ABS_HAT0Y, -1, 1);

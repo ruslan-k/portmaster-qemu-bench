@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.0.0).
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.11.0).
 
 Device-agnostic `pm_*` tool suite optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
 - Instant 0.1s CoW QMP SCSI hot-plug for cached multi-GB exFAT port disks (`port_disk`)
@@ -272,6 +272,26 @@ def call_session_step(args: dict) -> dict:
     return format_frame_response(data)
 
 
+def call_session_replay(args: dict) -> dict:
+    sid = args["session_id"]
+    if not SID_RE.match(sid):
+        raise ValueError("Invalid session_id")
+    trace = str(args.get("trace") or "latest").strip()
+    if not trace or not re.match(r"^[a-zA-Z0-9_.:/~-]+$", trace):
+        raise ValueError(f"Invalid trace reference: {trace}")
+    frame_mode = validate_frame_mode(args.get("frame_mode", "compact"))
+    freeze_after = "1" if args.get("freeze_on_think", False) else "0"
+    telemetry = (args.get("telemetry") or "full").strip()
+    if telemetry not in ("full", "fast"):
+        raise ValueError("telemetry must be 'full' or 'fast'")
+    data = run_remote_bench(
+        f"{BENCH_DIR}/session-ctl.sh replay {shlex.quote(sid)} {shlex.quote(trace)} "
+        f"{shlex.quote(frame_mode)} {shlex.quote(freeze_after)} {shlex.quote(telemetry)}",
+        timeout=240,
+    )
+    return format_frame_response(data)
+
+
 def call_session_checkpoint(args: dict) -> dict:
     sid = args["session_id"]
     if not SID_RE.match(sid):
@@ -468,9 +488,11 @@ TOOLS = [
         "name": "pm_lint_port",
         "description": (
             "Fast local pre-flight PortMaster packaging check before VM boot: CRLF line endings, symlinks, "
-            "exFAT/ext4 case collisions, shellcheck -S error, control.txt/get_controls/pm_finish, gptokeyb/gptokeyb2 "
-            "background '&' / -c .gptk path / 15-byte comm audit, ELF architecture/SONAMEs/RPATH/forbidden GPU libs/"
-            "GLIBC ceiling, port.json attr.runtime/arch cross-check, gameinfo.xml, screenshot, and 90MB limit."
+            "exFAT/FAT32 illegal filename chars and case collisions, shellcheck -S error, control.txt/get_controls/"
+            "SDL_GAMECONTROLLERCONFIG/pm_finish, gptokeyb/gptokeyb2 background '&' / -c .gptk path / 15-byte comm audit, "
+            "hardcoded dual-SD paths, ELF architecture/SONAMEs/unresolved DT_NEEDED/RPATH/forbidden GPU libs/"
+            "bundled libSDL2 rotation risk/GLIBC ceiling, port.json attr.runtime/arch cross-check, gameinfo.xml, "
+            "screenshot, and 90MB limit."
         ),
         "inputSchema": {
             "type": "object",
@@ -556,6 +578,37 @@ TOOLS = [
                 },
             },
             "required": ["session_id", "actions"],
+        },
+    },
+    {
+        "name": "pm_session_replay",
+        "description": (
+            "Deterministically replay a previously recorded session input trace (*.trace.json automatically saved on "
+            "pm_session_close) over direct <1ms virtio-serial for repeatable A/B optimization diffs (pair with "
+            "pm_session_close(baseline_report='latest')) or cross-profile QA (e.g. trace='rgvitapro-rocknix:latest')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "trace": {
+                    "type": "string",
+                    "default": "latest",
+                    "description": "Trace to replay: 'latest' (previous run of same launcher/profile), '<other_profile>:latest' (cross-profile replay), a prior session_id, or an explicit .trace.json path on the worker host.",
+                },
+                "frame_mode": FRAME_MODE_PROP,
+                "freeze_on_think": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, freeze VM (QMP stop) immediately after replay finishes.",
+                },
+                "telemetry": {
+                    "type": "string",
+                    "enum": ["full", "fast"],
+                    "default": "full",
+                },
+            },
+            "required": ["session_id"],
         },
     },
     {
@@ -697,6 +750,7 @@ def handle_tool_call(req_id, params: dict) -> None:
         "pm_pool_status": lambda: call_pool_status(args),
         "pm_session_start": lambda: call_session_start(args),
         "pm_session_step": lambda: call_session_step(args),
+        "pm_session_replay": lambda: call_session_replay(args),
         "pm_session_checkpoint": lambda: call_session_checkpoint(args),
         "pm_session_patch": lambda: call_session_patch(args),
         "pm_session_exec": lambda: call_session_exec(args),
@@ -737,7 +791,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.10.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.11.0"},
                 },
             })
         elif method == "notifications/initialized":

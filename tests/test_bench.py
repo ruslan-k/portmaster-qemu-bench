@@ -46,8 +46,9 @@ calibrate_slot = _load_calibrate_slot()
 class TestMcpSchemaAndValidation(unittest.TestCase):
     def test_all_tools_use_device_agnostic_pm_prefix(self):
         names = [t["name"] for t in mcp.TOOLS]
-        self.assertEqual(len(names), 13)
+        self.assertEqual(len(names), 14)
         self.assertIn("pm_calibrate_profile", names)
+        self.assertIn("pm_session_replay", names)
         for name in names:
             self.assertTrue(name.startswith("pm_"), f"Tool must use pm_ prefix: {name}")
             self.assertNotIn("r36s", name.lower(), f"Tool name leaks r36s: {name}")
@@ -525,6 +526,10 @@ class TestCalibrationAndProbe(unittest.TestCase):
             self.assertGreater(c0["fp_phys_mops"], 0.0)
             self.assertGreater(c0["game_score"], 0.0)
             self.assertGreater(data["memory"]["mem_total_mb"], 0)
+            self.assertIn("cma_total_mb", data["memory"])
+            self.assertIn("cma_free_mb", data["memory"])
+            self.assertGreaterEqual(data["memory"]["cma_total_mb"], 0)
+            self.assertGreaterEqual(data["memory"]["cma_free_mb"], 0)
             self.assertTrue(data["storage_ports"]["ok"])
             self.assertGreater(data["storage_ports"]["seq_read_bps"], 0.0)
 
@@ -1370,6 +1375,153 @@ class TestCalibrationAndProbe(unittest.TestCase):
             self.assertNotIn("/roms/ports/PortMaster", warns)
             if shutil.which("gcc") and shutil.which("readelf"):
                 self.assertIn("unresolved DT_NEEDED 'libmissing_niche.so.9'", warns)
+
+    def test_v411_vulkan_dual_src_image_format_pso_and_runtime_exfat(self):
+        import os
+        import subprocess
+
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            so_path = t / "pm-glstats.so"
+            mock_vk = t / "libvulkan.so.1"
+            driver = t / "vkdriver411"
+            out_dir = t / "out"
+            ports_dir = t / "ports"
+            (ports_dir / "mygame").mkdir(parents=True)
+            out_dir.mkdir()
+
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(REPO_ROOT / "guest" / "pm-glstats.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+                check=True,
+            )
+            (t / "mockvk411.c").write_text(
+                "#include <stdint.h>\n"
+                "#include <string.h>\n"
+                "typedef struct { uint32_t f[55]; } Feats;\n"
+                "typedef struct { uint32_t sType; void *pNext; Feats features; } Feats2;\n"
+                "typedef struct { uint32_t sType; const void *pNext; uint32_t fmt, ty, til, usg, flg; } ImgFmtInfo2;\n"
+                "void vkGetPhysicalDeviceFeatures(void *pd, Feats *f) { (void)pd; memset(f, 0, sizeof(*f)); f->f[7]=1; f->f[21]=1; f->f[22]=1; }\n"
+                "void vkGetPhysicalDeviceFeatures2(void *pd, Feats2 *f) { vkGetPhysicalDeviceFeatures(pd, &f->features); }\n"
+                "int32_t vkGetPhysicalDeviceImageFormatProperties(void *pd, uint32_t fmt, uint32_t ty, uint32_t til, uint32_t u, uint32_t fl, void *p) { (void)pd;(void)fmt;(void)ty;(void)til;(void)u;(void)fl;(void)p; return 0; }\n"
+                "int32_t vkGetPhysicalDeviceImageFormatProperties2(void *pd, const ImgFmtInfo2 *i, void *p) { (void)pd;(void)i;(void)p; return 0; }\n"
+                "int32_t vkCreateGraphicsPipelines(void *d, uint64_t c, uint32_t n, const void *ci, const void *a, uint64_t *p) { (void)d;(void)c;(void)n;(void)ci;(void)a;(void)p; return 0; }\n"
+                "int32_t vkCreateComputePipelines(void *d, uint64_t c, uint32_t n, const void *ci, const void *a, uint64_t *p) { (void)d;(void)c;(void)n;(void)ci;(void)a;(void)p; return 0; }\n"
+                "int32_t vkQueuePresentKHR(void *q, const void *pi) { (void)q;(void)pi; return 0; }\n"
+            )
+            (t / "vkdriver411.c").write_text(
+                "#include <fcntl.h>\n"
+                "#include <stdio.h>\n"
+                "#include <stdint.h>\n"
+                "#include <unistd.h>\n"
+                "typedef struct { uint32_t f[55]; } Feats;\n"
+                "typedef struct { uint32_t sType; void *pNext; Feats features; } Feats2;\n"
+                "typedef struct { uint32_t sType; const void *pNext; uint32_t fmt, ty, til, usg, flg; } ImgFmtInfo2;\n"
+                "extern void vkGetPhysicalDeviceFeatures(void*, Feats*);\n"
+                "extern void vkGetPhysicalDeviceFeatures2(void*, Feats2*);\n"
+                "extern int32_t vkGetPhysicalDeviceImageFormatProperties(void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);\n"
+                "extern int32_t vkGetPhysicalDeviceImageFormatProperties2(void*, const ImgFmtInfo2*, void*);\n"
+                "extern int32_t vkCreateGraphicsPipelines(void*, uint64_t, uint32_t, const void*, const void*, uint64_t*);\n"
+                "extern int32_t vkCreateComputePipelines(void*, uint64_t, uint32_t, const void*, const void*, uint64_t*);\n"
+                "extern int32_t vkQueuePresentKHR(void*, const void*);\n"
+                "int main(int argc, char **argv) {\n"
+                "  (void)argc;\n"
+                "  Feats f; Feats2 f2 = {0};\n"
+                "  vkGetPhysicalDeviceFeatures(NULL, &f);\n"
+                "  vkGetPhysicalDeviceFeatures2(NULL, &f2);\n"
+                "  int32_t r_bc1 = vkGetPhysicalDeviceImageFormatProperties(NULL, 137, 1, 0, 1, 0, NULL);\n"
+                "  int32_t r_astc1 = vkGetPhysicalDeviceImageFormatProperties(NULL, 157, 1, 0, 1, 0, NULL);\n"
+                "  ImgFmtInfo2 i_bc = {0, NULL, 145, 1, 0, 1, 0}, i_astc = {0, NULL, 157, 1, 0, 1, 0};\n"
+                "  int32_t r_bc2 = vkGetPhysicalDeviceImageFormatProperties2(NULL, &i_bc, NULL);\n"
+                "  int32_t r_astc2 = vkGetPhysicalDeviceImageFormatProperties2(NULL, &i_astc, NULL);\n"
+                "  printf(\"DUAL=%u DUAL2=%u BC=%u R_BC1=%d R_ASTC1=%d R_BC2=%d R_ASTC2=%d\\n\",\n"
+                "         f.f[7], f2.features.f[7], f.f[22], r_bc1, r_astc1, r_bc2, r_astc2);\n"
+                "  for (int k = 0; k < 122; k++) vkQueuePresentKHR(NULL, NULL);\n"
+                "  uint64_t psos[4] = {0};\n"
+                "  vkCreateGraphicsPipelines(NULL, 0, 4, NULL, NULL, psos);\n"
+                "  vkCreateComputePipelines(NULL, 0, 2, NULL, NULL, psos);\n"
+                "  char symp[512], badp[512];\n"
+                "  snprintf(symp, sizeof(symp), \"%s/mygame/link_bad\", argv[1]);\n"
+                "  snprintf(badp, sizeof(badp), \"%s/mygame/save_12:30.dat\", argv[1]);\n"
+                "  if (symlink(\"target\", symp) == 0) unlink(symp);\n"
+                "  int fd = open(badp, O_CREAT | O_WRONLY, 0644); if (fd >= 0) { close(fd); unlink(badp); }\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libvulkan.so.1", str(t / "mockvk411.c"), "-o", str(mock_vk)], check=True)
+            subprocess.run(["gcc", str(t / "vkdriver411.c"), str(mock_vk), f"-Wl,-rpath,{t}", "-o", str(driver)], check=True)
+            env = {
+                **os.environ,
+                "LD_PRELOAD": str(so_path),
+                "PM_GLSTATS_DIR": str(out_dir),
+                "PM_GLSTATS_PORTS_DIR": str(ports_dir),
+                "PM_MALI_STRICT": "1",
+            }
+            out = subprocess.run([str(driver), str(ports_dir)], env=env, check=True, capture_output=True, text=True, timeout=10).stdout
+            self.assertIn("DUAL=0 DUAL2=0 BC=0 R_BC1=-11 R_ASTC1=0 R_BC2=-11 R_ASTC2=0\n", out)
+            raw_json = next(out_dir.glob("stats.*.json")).read_text()
+            stats = json.loads(raw_json)
+            self.assertEqual(stats["vk_pipelines_total"], 6)
+            self.assertEqual(stats["vk_late_pipelines"], 6)
+            self.assertEqual(stats["exfat_symlinks"], 1)
+            self.assertEqual(stats["exfat_bad_names"], 1)
+            self.assertIn("mygame/", stats.get("exfat_sample", ""))
+
+            parsed = analyze_media.parse_glstats(raw_json, mali_core="Mali-G52")
+            self.assertTrue(parsed["late_shader_stutter_risk"])
+            self.assertTrue(parsed["exfat_compat_risk"])
+            self.assertTrue(any("Vulkan PSOs" in w for w in parsed["warnings"]))
+            self.assertTrue(any("EXFAT_COMPAT_RISK" in w for w in parsed["warnings"]))
+            hints = analyze_media.build_remediation_hints(gl_stats=parsed)
+            codes = {h["code"] for h in hints}
+            self.assertIn("EXFAT_COMPAT_RISK", codes)
+            self.assertIn("LATE_SHADER_STUTTER_RISK", codes)
+            self.assertIn("EXFAT_COMPAT_RISK", analyze_media._extract_report_risks({"gl_stats": parsed}))
+
+    def test_v411_lint_exfat_bundled_sdl2_and_controller_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "mygame"
+            (pdir / "libs").mkdir(parents=True)
+            (pdir / "licenses").mkdir(parents=True)
+            (pdir / "licenses" / "LICENSE.txt").write_text("MIT\n")
+            (pdir / "port.json").write_text(json.dumps({
+                "version": 3, "items": ["My Game.sh", "mygame"],
+                "attr": {"title": "My Game", "arch": ["aarch64"]},
+            }))
+            (pdir / "libs" / "libSDL2-2.0.so.0").write_bytes(b"fake-sdl2")
+            (pdir / "save_12:30.dat").write_text("save\n")
+            (pdir / "bad_dot.").write_text("dot\n")
+            (root / "My Game.sh").write_text(
+                "#!/bin/bash\n"
+                "source /opt/inttools/control.txt\n"
+                "get_controls\n"
+                "pm_finish\n"
+            )
+            res = lint_port.lint_port_dir(str(root))
+            self.assertFalse(res["ok"])
+            errs = "\n".join(res["errors"])
+            warns = "\n".join(res["warnings"])
+            self.assertIn("save_12:30.dat", errs)
+            self.assertIn("bad_dot.", errs)
+            self.assertIn("BUNDLED_SDL2_ROTATION_RISK", warns)
+            self.assertIn("SDL_GAMECONTROLLERCONFIG_MISSING", warns)
+
+            # Removing illegal filenames + exporting SDL_GAMECONTROLLERCONFIG clears those checks
+            (pdir / "save_12:30.dat").unlink()
+            (pdir / "bad_dot.").unlink()
+            (root / "My Game.sh").write_text(
+                "#!/bin/bash\n"
+                "source /opt/inttools/control.txt\n"
+                "get_controls\n"
+                "export SDL_GAMECONTROLLERCONFIG=\"$sdl_controllerconfig\"\n"
+                "pm_finish\n"
+            )
+            res2 = lint_port.lint_port_dir(str(root))
+            self.assertTrue(res2["ok"], f"Unexpected errors: {res2['errors']}")
+            self.assertNotIn("SDL_GAMECONTROLLERCONFIG_MISSING", "\n".join(res2["warnings"]))
 
 
 if __name__ == "__main__":

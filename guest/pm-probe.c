@@ -512,10 +512,12 @@ typedef struct {
     long mem_total_mb;
     long mem_avail_idle_mb;
     long zram_total_mb;
+    long cma_total_mb;
+    long cma_free_mb;
 } MemStats;
 
 static MemStats collect_mem_stats(void) {
-    MemStats st = {0, 0, 0};
+    MemStats st = {0, 0, 0, 0, 0};
     FILE *f = fopen("/proc/meminfo", "r");
     if (f) {
         char line[256];
@@ -523,6 +525,8 @@ static MemStats collect_mem_stats(void) {
             long val = 0;
             if (sscanf(line, "MemTotal: %ld kB", &val) == 1) st.mem_total_mb = val / 1024;
             else if (sscanf(line, "MemAvailable: %ld kB", &val) == 1) st.mem_avail_idle_mb = val / 1024;
+            else if (sscanf(line, "CmaTotal: %ld kB", &val) == 1) st.cma_total_mb = val / 1024;
+            else if (sscanf(line, "CmaFree: %ld kB", &val) == 1) st.cma_free_mb = val / 1024;
         }
         fclose(f);
     }
@@ -926,7 +930,9 @@ int main(int argc, char **argv) {
     fprintf(out, "  \"memory\": {\n");
     fprintf(out, "    \"mem_total_mb\": %ld,\n", mem.mem_total_mb);
     fprintf(out, "    \"mem_avail_idle_mb\": %ld,\n", mem.mem_avail_idle_mb);
-    fprintf(out, "    \"zram_mb\": %ld\n", mem.zram_total_mb);
+    fprintf(out, "    \"zram_mb\": %ld,\n", mem.zram_total_mb);
+    fprintf(out, "    \"cma_total_mb\": %ld,\n", mem.cma_total_mb);
+    fprintf(out, "    \"cma_free_mb\": %ld\n", mem.cma_free_mb);
     fprintf(out, "  },\n");
 
     fprintf(out, "  \"storage_ports\": {\n");

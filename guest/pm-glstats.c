@@ -131,9 +131,21 @@ typedef struct {
     uint32_t    extent_d;
 } pm_VkImageCreateInfoPrefix;
 
-#define PM_VK_FEAT_IDX_TEX_COMP_BC 22u
-#define PM_VK_FMT_BC1_FIRST        131u
-#define PM_VK_FMT_BC7_LAST         146u
+typedef struct {
+    uint32_t    sType;
+    const void *pNext;
+    uint32_t    format;
+    uint32_t    type;
+    uint32_t    tiling;
+    uint32_t    usage;
+    uint32_t    flags;
+} pm_VkPhysicalDeviceImageFormatInfo2;
+
+#define PM_VK_FEAT_IDX_DUAL_SRC_BLEND   7u
+#define PM_VK_FEAT_IDX_TEX_COMP_BC      22u
+#define PM_VK_FMT_BC1_FIRST             131u
+#define PM_VK_FMT_BC7_LAST              146u
+#define PM_VK_ERROR_FORMAT_NOT_SUPPORTED (-11)
 
 /* EGL constants */
 #define EGL_FALSE                       0u
@@ -277,6 +289,11 @@ static uint64_t g_shaders_compiled_total = 0;
 static uint64_t g_programs_linked_total  = 0;
 static uint64_t g_late_shader_compiles   = 0;
 static uint64_t g_late_program_links     = 0;
+static uint64_t g_vk_pipelines_total     = 0;
+static uint64_t g_vk_late_pipelines      = 0;
+static uint64_t g_exfat_symlinks         = 0;
+static uint64_t g_exfat_bad_names        = 0;
+static char     g_exfat_sample[ENOENT_PATH_MAX] = "";
 
 static uint32_t g_max_tex_dim      = 0;
 static uint64_t g_desktop_tex_s3tc = 0;
@@ -372,6 +389,8 @@ static void *(*real_dlsym_fn)(void *, const char *) = NULL;
 static int (*real_open)(const char *, int, ...) = NULL;
 static int (*real_openat)(int, const char *, int, ...) = NULL;
 static FILE *(*real_fopen)(const char *, const char *) = NULL;
+static int (*real_symlink)(const char *, const char *) = NULL;
+static int (*real_symlinkat)(const char *, int, const char *) = NULL;
 #if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
 static int (*real_open64)(const char *, int, ...) = NULL;
 static int (*real_openat64)(int, const char *, int, ...) = NULL;
@@ -432,6 +451,11 @@ static void (*real_vkGetPhysicalDeviceProperties2KHR)(pm_VkPhysicalDevice, pm_Vk
 static void (*real_vkGetPhysicalDeviceFormatProperties)(pm_VkPhysicalDevice, uint32_t, pm_VkFormatProperties *) = NULL;
 static void (*real_vkGetPhysicalDeviceFormatProperties2)(pm_VkPhysicalDevice, uint32_t, pm_VkFormatProperties2 *) = NULL;
 static void (*real_vkGetPhysicalDeviceFormatProperties2KHR)(pm_VkPhysicalDevice, uint32_t, pm_VkFormatProperties2 *) = NULL;
+static pm_VkResult (*real_vkGetPhysicalDeviceImageFormatProperties)(pm_VkPhysicalDevice, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void *) = NULL;
+static pm_VkResult (*real_vkGetPhysicalDeviceImageFormatProperties2)(pm_VkPhysicalDevice, const pm_VkPhysicalDeviceImageFormatInfo2 *, void *) = NULL;
+static pm_VkResult (*real_vkGetPhysicalDeviceImageFormatProperties2KHR)(pm_VkPhysicalDevice, const pm_VkPhysicalDeviceImageFormatInfo2 *, void *) = NULL;
+static pm_VkResult (*real_vkCreateGraphicsPipelines)(pm_VkDevice, uint64_t, uint32_t, const void *, const void *, uint64_t *) = NULL;
+static pm_VkResult (*real_vkCreateComputePipelines)(pm_VkDevice, uint64_t, uint32_t, const void *, const void *, uint64_t *) = NULL;
 static pm_VkResult (*real_vkCreateImage)(pm_VkDevice, const pm_VkImageCreateInfoPrefix *, const void *, pm_VkImage *) = NULL;
 static pm_VkResult (*real_vkAllocateMemory)(pm_VkDevice, const pm_VkMemoryAllocateInfo *, const void *, pm_VkDeviceMemory *) = NULL;
 static void (*real_vkFreeMemory)(pm_VkDevice, pm_VkDeviceMemory, const void *) = NULL;
@@ -1013,6 +1037,71 @@ static int detect_case_mismatch_path(const char *full_path, char *out_actual, si
     return 0;
 }
 
+static void check_exfat_path_compat(int dirfd, const char *path, int is_symlink) {
+    if (!path || path[0] == '\0' || tl_in_fs_hook) return;
+    if (!stats_enabled() || !g_ports_dir || g_ports_dir_len == 0) return;
+
+    int saved_errno = errno;
+    tl_in_fs_hook = 1;
+
+    char full[ENOENT_PATH_MAX];
+    const char *target = NULL;
+    if (path[0] == '/') {
+        if (strncmp(path, g_ports_dir, g_ports_dir_len) == 0 &&
+            (path[g_ports_dir_len] == '/' || path[g_ports_dir_len] == '\0')) {
+            safe_copy(full, sizeof(full), path);
+            target = full;
+        }
+    } else if (dirfd == AT_FDCWD) {
+        char cwd[ENOENT_PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) &&
+            strncmp(cwd, g_ports_dir, g_ports_dir_len) == 0 &&
+            (cwd[g_ports_dir_len] == '/' || cwd[g_ports_dir_len] == '\0')) {
+            if (join_path(full, sizeof(full), cwd, path)) target = full;
+        }
+    }
+
+    if (target && strstr(target, "/PortMaster/") == NULL) {
+        const char *rel = target + g_ports_dir_len;
+        if (*rel == '/') rel++;
+        if (is_symlink) {
+            __atomic_fetch_add(&g_exfat_symlinks, 1, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&g_enoent_lock);
+            if (g_exfat_sample[0] == '\0') safe_copy(g_exfat_sample, sizeof(g_exfat_sample), rel);
+            pthread_mutex_unlock(&g_enoent_lock);
+        } else {
+            int bad = 0;
+            const char *p = rel;
+            while (*p && !bad) {
+                const char *seg = p;
+                while (*p && *p != '/') {
+                    char c = *p;
+                    if (c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == '\\') {
+                        bad = 1;
+                        break;
+                    }
+                    p++;
+                }
+                size_t slen = (size_t)(p - seg);
+                if (!bad && slen > 0 && !(slen == 1 && seg[0] == '.') && !(slen == 2 && seg[0] == '.' && seg[1] == '.')) {
+                    char last_c = seg[slen - 1];
+                    if (last_c == '.' || last_c == ' ') bad = 1;
+                }
+                if (*p == '/') p++;
+            }
+            if (bad) {
+                __atomic_fetch_add(&g_exfat_bad_names, 1, __ATOMIC_RELAXED);
+                pthread_mutex_lock(&g_enoent_lock);
+                if (g_exfat_sample[0] == '\0') safe_copy(g_exfat_sample, sizeof(g_exfat_sample), rel);
+                pthread_mutex_unlock(&g_enoent_lock);
+            }
+        }
+    }
+
+    tl_in_fs_hook = 0;
+    errno = saved_errno;
+}
+
 static void record_enoent(int dirfd, const char *path) {
     if (!path || path[0] == '\0' || tl_in_fs_hook) return;
     if (!stats_enabled() || !g_ports_dir || g_ports_dir_len == 0) return;
@@ -1102,7 +1191,8 @@ static void check_gl_version_str(const char *ver) {
 static void flush_stats_locked(void) {
     uint64_t d_gl_rej_chk = __atomic_load_n(&g_desktop_gl_rejected, __ATOMIC_RELAXED);
     int d_gl_ctx_chk = __atomic_load_n(&g_desktop_gl_context, __ATOMIC_RELAXED);
-    if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk)) return;
+    uint64_t exfat_chk = __atomic_load_n(&g_exfat_symlinks, __ATOMIC_RELAXED) + __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
+    if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk && exfat_chk == 0)) return;
     load_comm_once();
 
     uint64_t tex_b, buf_b, rb_b, vk_tot_b, vk_map_b, vk_peak_b, peak_b;
@@ -1150,6 +1240,10 @@ static void flush_stats_locked(void) {
     uint64_t pr_tot    = __atomic_load_n(&g_programs_linked_total, __ATOMIC_RELAXED);
     uint64_t sh_late   = __atomic_load_n(&g_late_shader_compiles, __ATOMIC_RELAXED);
     uint64_t pr_late   = __atomic_load_n(&g_late_program_links, __ATOMIC_RELAXED);
+    uint64_t vk_pso    = __atomic_load_n(&g_vk_pipelines_total, __ATOMIC_RELAXED);
+    uint64_t vk_pso_lt = __atomic_load_n(&g_vk_late_pipelines, __ATOMIC_RELAXED);
+    uint64_t ex_sym    = __atomic_load_n(&g_exfat_symlinks, __ATOMIC_RELAXED);
+    uint64_t ex_bad    = __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
 
     char gl_ver_copy[64];
     pthread_mutex_lock(&g_ext_lock);
@@ -1181,6 +1275,8 @@ static void flush_stats_locked(void) {
         "\"desktop_gl_context\":%s,\"desktop_gl_api_calls\":%llu,\"desktop_gl_rejected\":%llu,"
         "\"shaders_compiled_total\":%llu,\"programs_linked_total\":%llu,"
         "\"late_shader_compiles\":%llu,\"late_program_links\":%llu,"
+        "\"vk_pipelines_total\":%llu,\"vk_late_pipelines\":%llu,"
+        "\"exfat_symlinks\":%llu,\"exfat_bad_names\":%llu,"
         "\"mali_strict\":%s,\"mali_masked_exts\":%u,\"mali_masked_comp_fmts\":%u,\"mali_vk_bc_masked\":%u,"
         "\"surface_w\":%d,\"surface_h\":%d,\"fbo0_vp\":[%d,%d,%d,%d],"
         "\"uma_vram_mb\":%.1f,\"uma_vram_peak_mb\":%.1f,"
@@ -1199,6 +1295,8 @@ static void flush_stats_locked(void) {
         d_gl_ctx ? "true" : "false", (unsigned long long)d_gl_api, (unsigned long long)d_gl_rej,
         (unsigned long long)sh_tot, (unsigned long long)pr_tot,
         (unsigned long long)sh_late, (unsigned long long)pr_late,
+        (unsigned long long)vk_pso, (unsigned long long)vk_pso_lt,
+        (unsigned long long)ex_sym, (unsigned long long)ex_bad,
         g_mali_strict ? "true" : "false", masked_exts, masked_cfmt,
         __atomic_load_n(&g_vk_bc_masked, __ATOMIC_RELAXED),
         (int)g_surf_w, (int)g_surf_h,
@@ -1217,6 +1315,12 @@ static void flush_stats_locked(void) {
         fputs(",\"gl_version\":", fp);
         write_json_str(fp, gl_ver_copy);
     }
+    pthread_mutex_lock(&g_enoent_lock);
+    if (g_exfat_sample[0] != '\0') {
+        fputs(",\"exfat_sample\":", fp);
+        write_json_str(fp, g_exfat_sample);
+    }
+    pthread_mutex_unlock(&g_enoent_lock);
 
     if (g_vk_ft_count > 0) {
         double sorted[VK_FT_WIN];
@@ -1376,7 +1480,8 @@ __attribute__((destructor))
 static void pm_glstats_fini(void) {
     uint64_t d_gl_rej = __atomic_load_n(&g_desktop_gl_rejected, __ATOMIC_RELAXED);
     int d_gl_ctx = __atomic_load_n(&g_desktop_gl_context, __ATOMIC_RELAXED);
-    if (g_out_dir && (g_frames > 0 || d_gl_rej > 0 || d_gl_ctx)) {
+    uint64_t exfat_cnt = __atomic_load_n(&g_exfat_symlinks, __ATOMIC_RELAXED) + __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
+    if (g_out_dir && (g_frames > 0 || d_gl_rej > 0 || d_gl_ctx || exfat_cnt > 0)) {
         pthread_mutex_lock(&g_stat_lock);
         flush_stats_locked();
         pthread_mutex_unlock(&g_stat_lock);
@@ -1384,6 +1489,20 @@ static void pm_glstats_fini(void) {
 }
 
 /* ---- Exported filesystem hooks (fast zero-overhead passthrough on hits) ---- */
+
+int symlink(const char *target, const char *linkpath) {
+    RESOLVE_LIBC(symlink);
+    check_exfat_path_compat(AT_FDCWD, linkpath, 1);
+    if (!real_symlink) { errno = ENOSYS; return -1; }
+    return real_symlink(target, linkpath);
+}
+
+int symlinkat(const char *target, int newdirfd, const char *linkpath) {
+    RESOLVE_LIBC(symlinkat);
+    check_exfat_path_compat(newdirfd, linkpath, 1);
+    if (!real_symlinkat) { errno = ENOSYS; return -1; }
+    return real_symlinkat(target, newdirfd, linkpath);
+}
 
 int open(const char *pathname, int flags, ...) {
     RESOLVE_LIBC(open);
@@ -1394,6 +1513,7 @@ int open(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, unsigned int);
         va_end(ap);
     }
+    if (flags & (O_CREAT | O_WRONLY | O_RDWR)) check_exfat_path_compat(AT_FDCWD, pathname, 0);
     if (!real_open) { errno = ENOSYS; return -1; }
     int fd = (flags & (O_CREAT | O_TMPFILE)) ? real_open(pathname, flags, mode) : real_open(pathname, flags);
     if (fd < 0 && errno == ENOENT && !(flags & O_CREAT)) record_enoent(AT_FDCWD, pathname);
@@ -1410,6 +1530,7 @@ int open64(const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, unsigned int);
         va_end(ap);
     }
+    if (flags & (O_CREAT | O_WRONLY | O_RDWR)) check_exfat_path_compat(AT_FDCWD, pathname, 0);
     if (!real_open64) { errno = ENOSYS; return -1; }
     int fd = (flags & (O_CREAT | O_TMPFILE)) ? real_open64(pathname, flags, mode) : real_open64(pathname, flags);
     if (fd < 0 && errno == ENOENT && !(flags & O_CREAT)) record_enoent(AT_FDCWD, pathname);
@@ -1426,6 +1547,7 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, unsigned int);
         va_end(ap);
     }
+    if (flags & (O_CREAT | O_WRONLY | O_RDWR)) check_exfat_path_compat(dirfd, pathname, 0);
     if (!real_openat) { errno = ENOSYS; return -1; }
     int fd = (flags & (O_CREAT | O_TMPFILE)) ? real_openat(dirfd, pathname, flags, mode) : real_openat(dirfd, pathname, flags);
     if (fd < 0 && errno == ENOENT && !(flags & O_CREAT)) record_enoent(dirfd, pathname);
@@ -1442,6 +1564,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
         mode = (mode_t)va_arg(ap, unsigned int);
         va_end(ap);
     }
+    if (flags & (O_CREAT | O_WRONLY | O_RDWR)) check_exfat_path_compat(dirfd, pathname, 0);
     if (!real_openat64) { errno = ENOSYS; return -1; }
     int fd = (flags & (O_CREAT | O_TMPFILE)) ? real_openat64(dirfd, pathname, flags, mode) : real_openat64(dirfd, pathname, flags);
     if (fd < 0 && errno == ENOENT && !(flags & O_CREAT)) record_enoent(dirfd, pathname);
@@ -1451,6 +1574,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
 
 FILE *fopen(const char *pathname, const char *mode) {
     RESOLVE_LIBC(fopen);
+    if (mode && (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))) check_exfat_path_compat(AT_FDCWD, pathname, 0);
     if (!real_fopen) { errno = ENOSYS; return NULL; }
     FILE *fp = real_fopen(pathname, mode);
     if (!fp && errno == ENOENT && mode && mode[0] == 'r') record_enoent(AT_FDCWD, pathname);
@@ -1460,6 +1584,7 @@ FILE *fopen(const char *pathname, const char *mode) {
 #if !defined(_FILE_OFFSET_BITS) || _FILE_OFFSET_BITS != 64
 FILE *fopen64(const char *pathname, const char *mode) {
     RESOLVE_LIBC(fopen64);
+    if (mode && (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))) check_exfat_path_compat(AT_FDCWD, pathname, 0);
     if (!real_fopen64) { errno = ENOSYS; return NULL; }
     FILE *fp = real_fopen64(pathname, mode);
     if (!fp && errno == ENOENT && mode && mode[0] == 'r') record_enoent(AT_FDCWD, pathname);
@@ -2001,9 +2126,14 @@ EGLBoolean eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, const
 
 static inline void apply_vk_mali_strict_features(pm_VkPhysicalDeviceFeatures *f) {
     ensure_env_loaded();
-    if (g_mali_strict && f && f->fields[PM_VK_FEAT_IDX_TEX_COMP_BC]) {
+    if (!g_mali_strict || !f) return;
+    if (f->fields[PM_VK_FEAT_IDX_TEX_COMP_BC]) {
         f->fields[PM_VK_FEAT_IDX_TEX_COMP_BC] = 0u;
         __atomic_fetch_add(&g_vk_bc_masked, 1, __ATOMIC_RELAXED);
+    }
+    /* Mali Bifrost/Valhall lacks hardware dualSrcBlend (common DXVK/FNA pipeline trap) */
+    if (f->fields[PM_VK_FEAT_IDX_DUAL_SRC_BLEND]) {
+        f->fields[PM_VK_FEAT_IDX_DUAL_SRC_BLEND] = 0u;
     }
 }
 
@@ -2079,6 +2209,58 @@ void vkGetPhysicalDeviceFormatProperties2KHR(pm_VkPhysicalDevice pd, uint32_t fo
     RESOLVE_VK(vkGetPhysicalDeviceFormatProperties2KHR);
     if (real_vkGetPhysicalDeviceFormatProperties2KHR) real_vkGetPhysicalDeviceFormatProperties2KHR(pd, format, pFmtProps);
     if (pFmtProps) apply_vk_mali_strict_fmt(format, &pFmtProps->formatProperties);
+}
+
+pm_VkResult vkGetPhysicalDeviceImageFormatProperties(pm_VkPhysicalDevice pd, uint32_t format, uint32_t type, uint32_t tiling, uint32_t usage, uint32_t flags, void *pProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceImageFormatProperties);
+    ensure_env_loaded();
+    if (g_mali_strict && format >= PM_VK_FMT_BC1_FIRST && format <= PM_VK_FMT_BC7_LAST) {
+        __atomic_fetch_add(&g_vk_bc_masked, 1, __ATOMIC_RELAXED);
+        return PM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    return real_vkGetPhysicalDeviceImageFormatProperties ? real_vkGetPhysicalDeviceImageFormatProperties(pd, format, type, tiling, usage, flags, pProps) : -1;
+}
+
+pm_VkResult vkGetPhysicalDeviceImageFormatProperties2(pm_VkPhysicalDevice pd, const pm_VkPhysicalDeviceImageFormatInfo2 *pInfo, void *pProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceImageFormatProperties2);
+    ensure_env_loaded();
+    if (g_mali_strict && pInfo && pInfo->format >= PM_VK_FMT_BC1_FIRST && pInfo->format <= PM_VK_FMT_BC7_LAST) {
+        __atomic_fetch_add(&g_vk_bc_masked, 1, __ATOMIC_RELAXED);
+        return PM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    return real_vkGetPhysicalDeviceImageFormatProperties2 ? real_vkGetPhysicalDeviceImageFormatProperties2(pd, pInfo, pProps) : -1;
+}
+
+pm_VkResult vkGetPhysicalDeviceImageFormatProperties2KHR(pm_VkPhysicalDevice pd, const pm_VkPhysicalDeviceImageFormatInfo2 *pInfo, void *pProps) {
+    RESOLVE_VK(vkGetPhysicalDeviceImageFormatProperties2KHR);
+    ensure_env_loaded();
+    if (g_mali_strict && pInfo && pInfo->format >= PM_VK_FMT_BC1_FIRST && pInfo->format <= PM_VK_FMT_BC7_LAST) {
+        __atomic_fetch_add(&g_vk_bc_masked, 1, __ATOMIC_RELAXED);
+        return PM_VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    return real_vkGetPhysicalDeviceImageFormatProperties2KHR ? real_vkGetPhysicalDeviceImageFormatProperties2KHR(pd, pInfo, pProps) : -1;
+}
+
+pm_VkResult vkCreateGraphicsPipelines(pm_VkDevice device, uint64_t cache, uint32_t count, const void *pCreateInfos, const void *pAllocator, uint64_t *pPipelines) {
+    RESOLVE_VK(vkCreateGraphicsPipelines);
+    if (stats_enabled() && count > 0) {
+        __atomic_fetch_add(&g_vk_pipelines_total, count, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED) >= LATE_SHADER_FRAME) {
+            __atomic_fetch_add(&g_vk_late_pipelines, count, __ATOMIC_RELAXED);
+        }
+    }
+    return real_vkCreateGraphicsPipelines ? real_vkCreateGraphicsPipelines(device, cache, count, pCreateInfos, pAllocator, pPipelines) : -1;
+}
+
+pm_VkResult vkCreateComputePipelines(pm_VkDevice device, uint64_t cache, uint32_t count, const void *pCreateInfos, const void *pAllocator, uint64_t *pPipelines) {
+    RESOLVE_VK(vkCreateComputePipelines);
+    if (stats_enabled() && count > 0) {
+        __atomic_fetch_add(&g_vk_pipelines_total, count, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&g_frames_atomic, __ATOMIC_RELAXED) >= LATE_SHADER_FRAME) {
+            __atomic_fetch_add(&g_vk_late_pipelines, count, __ATOMIC_RELAXED);
+        }
+    }
+    return real_vkCreateComputePipelines ? real_vkCreateComputePipelines(device, cache, count, pCreateInfos, pAllocator, pPipelines) : -1;
 }
 
 pm_VkResult vkCreateImage(pm_VkDevice device, const pm_VkImageCreateInfoPrefix *pCreateInfo, const void *pAllocator, pm_VkImage *pImage) {
@@ -2218,6 +2400,11 @@ static pm_PFN_vkVoidFunction intercept_vk_proc(const char *pName, void *real_p) 
     HOOK_VK_PROC(vkGetPhysicalDeviceFormatProperties);
     HOOK_VK_PROC(vkGetPhysicalDeviceFormatProperties2);
     HOOK_VK_PROC(vkGetPhysicalDeviceFormatProperties2KHR);
+    HOOK_VK_PROC(vkGetPhysicalDeviceImageFormatProperties);
+    HOOK_VK_PROC(vkGetPhysicalDeviceImageFormatProperties2);
+    HOOK_VK_PROC(vkGetPhysicalDeviceImageFormatProperties2KHR);
+    HOOK_VK_PROC(vkCreateGraphicsPipelines);
+    HOOK_VK_PROC(vkCreateComputePipelines);
     HOOK_VK_PROC(vkCreateImage);
     HOOK_VK_PROC(vkAllocateMemory);
     HOOK_VK_PROC(vkFreeMemory);
@@ -2282,6 +2469,11 @@ static void *intercept_symbol(const char *procname, void *real_p) {
         HOOK_PROC(vkGetPhysicalDeviceFormatProperties);
         HOOK_PROC(vkGetPhysicalDeviceFormatProperties2);
         HOOK_PROC(vkGetPhysicalDeviceFormatProperties2KHR);
+        HOOK_PROC(vkGetPhysicalDeviceImageFormatProperties);
+        HOOK_PROC(vkGetPhysicalDeviceImageFormatProperties2);
+        HOOK_PROC(vkGetPhysicalDeviceImageFormatProperties2KHR);
+        HOOK_PROC(vkCreateGraphicsPipelines);
+        HOOK_PROC(vkCreateComputePipelines);
         HOOK_PROC(vkCreateImage);
         HOOK_PROC(vkAllocateMemory);
         HOOK_PROC(vkFreeMemory);
