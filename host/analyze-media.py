@@ -142,6 +142,106 @@ def parse_gallium_hud_fps(
     return out
 
 
+def parse_vk_overlay_csv(raw_csv: str, tail_n: int = 0) -> dict | None:
+    """Parse Mesa VK_LAYER_MESA_overlay CSV dump into the standard fps_hud schema."""
+    lines = [ln.strip() for ln in (raw_csv or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not lines:
+        return None
+    header = [h.strip().lower() for h in lines[0].split(",")]
+    fps_idx = next((i for i, h in enumerate(header) if h in ("fps", "avg_fps")), None)
+    ft_idx = next((i for i, h in enumerate(header) if h in ("frame_timing", "frametime", "frametime_ms", "frame_time")), None)
+    draw_idx = next((i for i, h in enumerate(header) if h in ("draw", "draws", "draw_calls")), None)
+    start_row = 1 if (fps_idx is not None or ft_idx is not None or draw_idx is not None) else 0
+    if start_row == 0:
+        fps_idx = 0
+
+    fps_vals: list[float] = []
+    ft_vals: list[float] = []
+    draw_vals: list[float] = []
+    for ln in lines[start_row:]:
+        cols = [c.strip() for c in ln.split(",")]
+        if fps_idx is not None and fps_idx < len(cols):
+            try:
+                v = float(cols[fps_idx])
+                if 0.1 <= v <= 1000.0:
+                    fps_vals.append(v)
+            except ValueError:
+                pass
+        if ft_idx is not None and ft_idx < len(cols):
+            try:
+                v = float(cols[ft_idx])
+                if v > 5000.0:
+                    v /= 1000.0  # Mesa overlay may emit microseconds
+                if 0.1 <= v <= 5000.0:
+                    ft_vals.append(v)
+            except ValueError:
+                pass
+        if draw_idx is not None and draw_idx < len(cols):
+            try:
+                v = float(cols[draw_idx])
+                if 1.0 <= v <= 1000000.0:
+                    draw_vals.append(v)
+            except ValueError:
+                pass
+
+    if not fps_vals and ft_vals:
+        fps_vals = [1000.0 / ft for ft in ft_vals if ft > 0.1]
+    if not fps_vals:
+        return None
+    if tail_n > 0:
+        fps_vals = fps_vals[-tail_n:]
+        ft_vals = ft_vals[-tail_n:]
+        draw_vals = draw_vals[-tail_n:]
+
+    svals = sorted(fps_vals)
+    p1_idx = max(0, min(len(svals) - 1, int(len(svals) * 0.01)))
+    out: dict = {
+        "source": "vk_mesa_overlay",
+        "samples": len(fps_vals),
+        "avg": round(sum(fps_vals) / len(fps_vals), 1),
+        "min": round(svals[0], 1),
+        "p1_low": round(svals[p1_idx], 1),
+        "max": round(svals[-1], 1),
+        "last": round(fps_vals[-1], 1),
+    }
+    if ft_vals:
+        sft = sorted(ft_vals)
+        p99_idx = max(0, min(len(sft) - 1, int(len(sft) * 0.99)))
+        out["frametime_avg_ms"] = round(sum(ft_vals) / len(ft_vals), 2)
+        out["frametime_p99_ms"] = round(sft[p99_idx], 2)
+    if draw_vals:
+        out["draw_calls_avg"] = round(sum(draw_vals) / len(draw_vals), 1)
+        out["draw_calls_max"] = round(max(draw_vals), 1)
+    return out
+
+
+def fps_from_glstats_vk(gl_stats: dict | None) -> dict | None:
+    """Derive standard fps_hud telemetry from pm-glstats.so Vulkan vkQueuePresentKHR timings."""
+    if not isinstance(gl_stats, dict) or not gl_stats.get("vk_active"):
+        return None
+    samples = int(gl_stats.get("vk_fps_samples") or 0)
+    avg = float(gl_stats.get("vk_fps_avg") or 0.0)
+    if samples <= 0 or avg <= 0.0:
+        return None
+    out: dict = {
+        "source": "pm_glstats_vk",
+        "samples": samples,
+        "avg": round(avg, 1),
+        "min": round(float(gl_stats.get("vk_fps_min") or avg), 1),
+        "p1_low": round(float(gl_stats.get("vk_fps_p1_low") or avg), 1),
+        "max": round(float(gl_stats.get("vk_fps_max") or avg), 1),
+        "last": round(float(gl_stats.get("vk_fps_last") or avg), 1),
+    }
+    if float(gl_stats.get("vk_frametime_avg_ms") or 0.0) > 0.0:
+        out["frametime_avg_ms"] = round(float(gl_stats["vk_frametime_avg_ms"]), 2)
+    if float(gl_stats.get("vk_frametime_p99_ms") or 0.0) > 0.0:
+        out["frametime_p99_ms"] = round(float(gl_stats["vk_frametime_p99_ms"]), 2)
+    if float(gl_stats.get("draw_calls_avg") or 0.0) > 0.0:
+        out["draw_calls_avg"] = round(float(gl_stats["draw_calls_avg"]), 1)
+        out["draw_calls_max"] = round(float(gl_stats.get("draw_calls_max") or gl_stats["draw_calls_avg"]), 1)
+    return out
+
+
 MALI_DRAW_CALL_BUDGET = {
     "Mali-G31": 500.0,
     "Mali-G57": 700.0,
@@ -167,7 +267,7 @@ def parse_glstats(
     prefer_recent: bool = True,
     mali_core: str = "",
 ) -> dict | None:
-    """Parse per-PID JSON records from guest pm-glstats.so and evaluate Mali/UMA/ext4 risks."""
+    """Parse per-PID JSON records from guest pm-glstats.so and evaluate Mali/UMA/ext4/Vulkan risks."""
     entries: list[dict] = []
     for line in (raw_jsonl or "").splitlines():
         line = line.strip()
@@ -175,7 +275,11 @@ def parse_glstats(
             continue
         try:
             obj = json.loads(line)
-            if isinstance(obj, dict) and int(obj.get("frames") or 0) > 0:
+            if isinstance(obj, dict) and (
+                int(obj.get("frames") or 0) > 0
+                or int(obj.get("desktop_gl_rejected") or 0) > 0
+                or bool(obj.get("desktop_gl_context"))
+            ):
                 entries.append(obj)
         except Exception:
             continue
@@ -190,9 +294,11 @@ def parse_glstats(
             int(e.get("draw_calls_total") or 0),
             float(e.get("uma_vram_peak_mb") or 0.0),
             int(e.get("frames") or 0),
+            int(e.get("desktop_gl_rejected") or 0),
         ),
     )
 
+    frames = int(primary.get("frames") or 0)
     dc_avg = float(primary.get("recent_draw_calls_avg" if prefer_recent else "draw_calls_avg") or primary.get("draw_calls_avg") or 0.0)
     dc_max = float(primary.get("recent_draw_calls_max" if prefer_recent else "draw_calls_max") or primary.get("draw_calls_max") or 0.0)
     fbo_avg = float(primary.get("recent_fbo_switches_avg" if prefer_recent else "fbo_switches_avg") or primary.get("fbo_switches_avg") or 0.0)
@@ -207,19 +313,55 @@ def parse_glstats(
     d_bptc = int(primary.get("desktop_tex_bptc") or 0)
     d_rgtc = int(primary.get("desktop_tex_rgtc") or 0)
     desktop_fmts = {k: v for k, v in (("s3tc", d_s3tc), ("bptc", d_bptc), ("rgtc", d_rgtc)) if v > 0}
+    desktop_gl_ctx = bool(primary.get("desktop_gl_context"))
+    desktop_gl_api_calls = int(primary.get("desktop_gl_api_calls") or 0)
+    desktop_gl_rejected = int(primary.get("desktop_gl_rejected") or 0)
+    gl_version = str(primary.get("gl_version") or "")
     late_sh = int(primary.get("late_shader_compiles") or 0)
     late_pr = int(primary.get("late_program_links") or 0)
     case_mm = primary.get("enoent_case_mismatches") or []
     enoent_spam = primary.get("enoent_spam") or []
 
+    surf_w = int(primary.get("surface_w") or 0)
+    surf_h = int(primary.get("surface_h") or 0)
+    fbo0_vp_raw = primary.get("fbo0_vp")
+    fbo0_vp = [int(x) for x in fbo0_vp_raw[:4]] if (isinstance(fbo0_vp_raw, list) and len(fbo0_vp_raw) == 4) else [0, 0, 0, 0]
+    vp_x, vp_y, vp_w, vp_h = fbo0_vp
+
     is_mali = bool(mali_core and mali_core.lower().startswith("mali"))
     tex_limit = MALI_MAX_TEX_DIM.get(mali_core, 8192 if is_mali else 0)
     desktop_tex_risk = bool(desktop_fmts) and (is_mali or not mali_core)
+    desktop_gl_risk = bool(desktop_gl_ctx or (desktop_gl_rejected > 0 and frames == 0))
     tex_size_risk = bool(tex_limit > 0 and max_tex_dim > tex_limit)
     stall_risk = (stalls_avg >= 0.5) or (stalls_max >= 2.0)
     late_shader_risk = (late_sh >= 5) or (late_pr >= 5)
 
+    vp_clip_risk = False
+    vp_unscaled_risk = False
+    if surf_w > 0 and surf_h > 0 and vp_w > 0 and vp_h > 0:
+        vp_clip_risk = bool(
+            vp_w > surf_w + 2
+            or vp_h > surf_h + 2
+            or (vp_x + vp_w) > surf_w + 2
+            or (vp_y + vp_h) > surf_h + 2
+            or vp_x < -2
+            or vp_y < -2
+        )
+        if not vp_clip_risk:
+            vp_unscaled_risk = bool(vp_w < surf_w * 0.85 and vp_h < surf_h * 0.85)
+
     warnings: list[str] = []
+    if desktop_gl_risk:
+        if desktop_gl_rejected > 0 and frames == 0:
+            warnings.append(
+                f"DESKTOP_GL_CONTEXT_RISK: eglBindAPI(EGL_OPENGL_API) rejected {desktop_gl_rejected}x under PM_MALI_STRICT=1 "
+                f"(port aborted before frame 1; set SDL_VIDEO_GL_DRIVER / LIBGL_ES=2 or gl4es)"
+            )
+        else:
+            warnings.append(
+                f"DESKTOP_GL_CONTEXT_RISK: active context is Desktop OpenGL ('{gl_version or 'non-GLES'}', "
+                f"eglBindAPI(EGL_OPENGL_API)={desktop_gl_api_calls}); libmali handhelds only support OpenGL ES"
+            )
     if desktop_tex_risk:
         fmt_desc = ", ".join(f"{k.upper()}={v}" for k, v in desktop_fmts.items())
         warnings.append(
@@ -229,6 +371,15 @@ def parse_glstats(
     if tex_size_risk:
         warnings.append(
             f"MALI_TEX_SIZE_RISK: max texture dimension {max_tex_dim}px exceeds {mali_core} GL_MAX_TEXTURE_SIZE ({tex_limit}px)"
+        )
+    if vp_clip_risk:
+        warnings.append(
+            f"VIEWPORT_CLIP_RISK: FBO 0 glViewport({vp_x},{vp_y},{vp_w}x{vp_h}) exceeds EGL surface {surf_w}x{surf_h} (UI/scene clipped off-screen)"
+        )
+    if vp_unscaled_risk:
+        warnings.append(
+            f"VIEWPORT_UNSCALED_RISK: FBO 0 glViewport({vp_x},{vp_y},{vp_w}x{vp_h}) covers only "
+            f"{round(100.0 * vp_w / surf_w)}%x{round(100.0 * vp_h / surf_h)}% of EGL surface {surf_w}x{surf_h}"
         )
     if stall_risk:
         warnings.append(
@@ -253,7 +404,7 @@ def parse_glstats(
     out: dict = {
         "process": str(primary.get("comm") or "unknown"),
         "pid": int(primary.get("pid") or 0),
-        "frames": int(primary.get("frames") or 0),
+        "frames": frames,
         "draw_calls_avg": round(dc_avg, 1),
         "draw_calls_max": round(dc_max, 1),
         "fbo_switches_avg": round(fbo_avg, 1),
@@ -264,26 +415,57 @@ def parse_glstats(
         "glfinish_total": int(primary.get("glfinish_total") or 0),
         "max_tex_dim": max_tex_dim,
         "desktop_tex_formats": desktop_fmts,
+        "desktop_gl_context": desktop_gl_ctx,
+        "desktop_gl_api_calls": desktop_gl_api_calls,
+        "desktop_gl_rejected": desktop_gl_rejected,
         "shaders_compiled_total": int(primary.get("shaders_compiled_total") or 0),
         "programs_linked_total": int(primary.get("programs_linked_total") or 0),
         "late_shader_compiles": late_sh,
         "late_program_links": late_pr,
         "mali_strict": bool(primary.get("mali_strict")),
         "mali_masked_exts": int(primary.get("mali_masked_exts") or 0),
+        "mali_masked_comp_fmts": int(primary.get("mali_masked_comp_fmts") or 0),
         "estimated_uma_vram_mb": vram_cur,
         "estimated_uma_vram_peak_mb": vram_peak,
         "tex_mb": round(float(primary.get("tex_mb") or 0.0), 1),
         "buf_mb": round(float(primary.get("buf_mb") or 0.0), 1),
         "rb_mb": round(float(primary.get("rb_mb") or 0.0), 1),
         "uma_oom_risk": False,
+        "desktop_gl_context_risk": desktop_gl_risk,
         "desktop_tex_compression_risk": desktop_tex_risk,
         "tex_size_limit_risk": tex_size_risk,
+        "viewport_clip_risk": vp_clip_risk,
+        "viewport_unscaled_risk": vp_unscaled_risk,
         "pipeline_stall_risk": stall_risk,
         "late_shader_stutter_risk": late_shader_risk,
         "enoent_ports_total": int(primary.get("enoent_ports_total") or 0),
         "enoent_case_mismatches": case_mm,
         "enoent_spam": enoent_spam,
     }
+    if gl_version:
+        out["gl_version"] = gl_version
+    if surf_w > 0 and surf_h > 0:
+        out["surface_size"] = f"{surf_w}x{surf_h}"
+    if vp_w > 0 and vp_h > 0:
+        out["fbo0_viewport"] = f"{vp_x},{vp_y},{vp_w}x{vp_h}"
+    if bool(primary.get("vk_active")) or int(primary.get("vk_frames") or 0) > 0:
+        out["vk_active"] = True
+        out["vk_frames"] = int(primary.get("vk_frames") or 0)
+        out["vk_vram_mb"] = round(float(primary.get("vk_vram_mb") or 0.0), 1)
+        out["vk_vram_peak_mb"] = round(float(primary.get("vk_vram_peak_mb") or 0.0), 1)
+        if int(primary.get("vk_fps_samples") or 0) > 0:
+            for k in (
+                "vk_fps_samples",
+                "vk_fps_avg",
+                "vk_fps_min",
+                "vk_fps_p1_low",
+                "vk_fps_max",
+                "vk_fps_last",
+                "vk_frametime_avg_ms",
+                "vk_frametime_p99_ms",
+            ):
+                if primary.get(k) is not None:
+                    out[k] = primary[k]
 
     if mem_avail_mb is not None and mem_avail_mb >= 0.0:
         est_hw_avail = round(float(mem_avail_mb) + float(uma_vram_tax_mb) - vram_peak, 1)
@@ -409,6 +591,11 @@ def build_remediation_hints(
     aud = audio if isinstance(audio, dict) else {}
     sh = shaders if isinstance(shaders, dict) else {}
 
+    if gs.get("desktop_gl_context_risk"):
+        hints.append({
+            "code": "DESKTOP_GL_CONTEXT_RISK",
+            "action": "Force OpenGL ES (SDL_VIDEO_GL_DRIVER / LIBGL_ES=2 / SDL_GL_CONTEXT_PROFILE_ES) or wrap Desktop GL through gl4es; native libmali handhelds reject Desktop OpenGL contexts.",
+        })
     if gs.get("desktop_tex_compression_risk"):
         hints.append({
             "code": "MALI_DESKTOP_TEX_RISK",
@@ -418,6 +605,16 @@ def build_remediation_hints(
         hints.append({
             "code": "MALI_TEX_SIZE_RISK",
             "action": f"Downscale oversized texture atlases ({gs.get('max_tex_dim')}px) to <= 8192px (Bifrost Mali-G31/G52/G57) or <= 4096px (Utgard).",
+        })
+    if gs.get("viewport_clip_risk"):
+        hints.append({
+            "code": "VIEWPORT_CLIP_RISK",
+            "action": f"Fix hardcoded FBO 0 glViewport ({gs.get('fbo0_viewport')}) exceeding EGL surface ({gs.get('surface_size')}): query DISPLAY_WIDTH/DISPLAY_HEIGHT or scale backbuffer to window size.",
+        })
+    if gs.get("viewport_unscaled_risk"):
+        hints.append({
+            "code": "VIEWPORT_UNSCALED_RISK",
+            "action": f"Scale FBO 0 glViewport ({gs.get('fbo0_viewport')}) to fill EGL surface ({gs.get('surface_size')}) preserving aspect ratio instead of rendering unscaled into a corner.",
         })
     if gs.get("uma_oom_risk"):
         hints.append({
@@ -465,6 +662,144 @@ def build_remediation_hints(
             "action": "Render gameplay at 720p/540p with GPU upscale or simplify heavy fragment shaders flagged in shader_validation.heavy_fragment_shaders.",
         })
     return hints
+
+
+def _extract_report_risks(rep: dict) -> set[str]:
+    risks: set[str] = set()
+    if not isinstance(rep, dict):
+        return risks
+    for h in rep.get("remediation_hints") or []:
+        if isinstance(h, dict) and h.get("code"):
+            risks.add(str(h["code"]))
+    gs = rep.get("gl_stats") if isinstance(rep.get("gl_stats"), dict) else {}
+    flag_map = (
+        ("desktop_gl_context_risk", "DESKTOP_GL_CONTEXT_RISK"),
+        ("desktop_tex_compression_risk", "MALI_DESKTOP_TEX_RISK"),
+        ("tex_size_limit_risk", "MALI_TEX_SIZE_RISK"),
+        ("viewport_clip_risk", "VIEWPORT_CLIP_RISK"),
+        ("viewport_unscaled_risk", "VIEWPORT_UNSCALED_RISK"),
+        ("uma_oom_risk", "UMA_OOM_RISK"),
+        ("pipeline_stall_risk", "MALI_TBDR_FBO_OR_STALL"),
+        ("late_shader_stutter_risk", "LATE_SHADER_STUTTER_RISK"),
+    )
+    for k, code in flag_map:
+        if gs.get(k):
+            risks.add(code)
+    if gs.get("enoent_case_mismatches"):
+        risks.add("CASE_MISMATCH_ENOENT")
+    if gs.get("enoent_spam"):
+        risks.add("ENOENT_POLL_SPAM")
+    jit = rep.get("tcg_jit_summary") if isinstance(rep.get("tcg_jit_summary"), dict) else {}
+    if jit.get("tb_pressure_risk"):
+        risks.add("TCG_TB_PRESSURE")
+    aud = rep.get("audio_summary") if isinstance(rep.get("audio_summary"), dict) else {}
+    if aud.get("audio_underrun_warning"):
+        risks.add("AUDIO_XRUN_DROPOUTS")
+    if int(rep.get("shader_errors") or 0) > 0:
+        risks.add("SHADER_COMPILE_ERRORS")
+    return risks
+
+
+def diff_session_reports(base_report: dict, cur_report: dict) -> dict:
+    """Compute compact A/B regression_diff between a baseline pm_session_close report and current run."""
+    b = base_report if isinstance(base_report, dict) else {}
+    c = cur_report if isinstance(cur_report, dict) else {}
+
+    def _f(d: dict, *keys: str) -> float | None:
+        v = d
+        for k in keys:
+            if not isinstance(v, dict):
+                return None
+            v = v.get(k)
+        return float(v) if isinstance(v, (int, float)) else None
+
+    b_fps = _f(b, "fps_summary", "avg")
+    c_fps = _f(c, "fps_summary", "avg")
+    b_p1 = _f(b, "fps_summary", "p1_low")
+    c_p1 = _f(c, "fps_summary", "p1_low")
+    b_p99 = _f(b, "fps_summary", "frametime_p99_ms")
+    c_p99 = _f(c, "fps_summary", "frametime_p99_ms")
+    b_dc = _f(b, "gl_stats", "draw_calls_avg")
+    c_dc = _f(c, "gl_stats", "draw_calls_avg")
+    b_fbo = _f(b, "gl_stats", "fbo_switches_avg")
+    c_fbo = _f(c, "gl_stats", "fbo_switches_avg")
+    b_vram = _f(b, "gl_stats", "estimated_uma_vram_peak_mb")
+    c_vram = _f(c, "gl_stats", "estimated_uma_vram_peak_mb")
+    b_sh_err = int(b.get("shader_errors") or 0)
+    c_sh_err = int(c.get("shader_errors") or 0)
+    b_xrun = int((b.get("audio_summary") or {}).get("dropout_events") or 0)
+    c_xrun = int((c.get("audio_summary") or {}).get("dropout_events") or 0)
+
+    b_risks = _extract_report_risks(b)
+    c_risks = _extract_report_risks(c)
+    resolved = sorted(b_risks - c_risks)
+    added = sorted(c_risks - b_risks)
+    remaining = sorted(c_risks)
+
+    out: dict = {
+        "baseline_session_id": b.get("session_id"),
+        "current_session_id": c.get("session_id"),
+        "profile": c.get("profile") or b.get("profile"),
+        "resolved_risks": resolved,
+        "new_risks": added,
+        "remaining_risks": remaining,
+    }
+
+    wins = 0
+    losses = 0
+    if b_fps is not None and c_fps is not None and b_fps > 0.0:
+        d_fps = round(c_fps - b_fps, 1)
+        d_pct = round(((c_fps - b_fps) / b_fps) * 100.0, 1)
+        out["fps_avg_base"] = round(b_fps, 1)
+        out["fps_avg_cur"] = round(c_fps, 1)
+        out["fps_delta"] = d_fps
+        out["fps_delta_pct"] = d_pct
+        if d_pct >= 5.0:
+            wins += 1
+        elif d_pct <= -5.0:
+            losses += 1
+    if b_p1 is not None and c_p1 is not None:
+        out["fps_p1_low_delta"] = round(c_p1 - b_p1, 1)
+    if b_p99 is not None and c_p99 is not None:
+        d_p99 = round(c_p99 - b_p99, 2)
+        out["p99_delta_ms"] = d_p99
+        if d_p99 <= -2.0:
+            wins += 1
+        elif d_p99 >= 2.0:
+            losses += 1
+    if b_dc is not None and c_dc is not None:
+        out["draw_calls_delta"] = round(c_dc - b_dc, 1)
+    if b_fbo is not None and c_fbo is not None:
+        out["fbo_switches_delta"] = round(c_fbo - b_fbo, 1)
+    if b_vram is not None and c_vram is not None:
+        d_vram = round(c_vram - b_vram, 1)
+        out["uma_vram_delta_mb"] = d_vram
+        if d_vram <= -15.0:
+            wins += 1
+        elif d_vram >= 20.0:
+            losses += 1
+    if b_sh_err != c_sh_err:
+        out["shader_errors_delta"] = c_sh_err - b_sh_err
+        if c_sh_err < b_sh_err:
+            wins += 1
+        else:
+            losses += 1
+    if b_xrun != c_xrun:
+        out["audio_dropouts_delta"] = c_xrun - b_xrun
+    if resolved:
+        wins += len(resolved)
+    if added:
+        losses += len(added)
+
+    if wins > 0 and losses == 0:
+        out["verdict"] = "improved"
+    elif losses > 0 and wins == 0:
+        out["verdict"] = "regressed"
+    elif wins > 0 and losses > 0:
+        out["verdict"] = "mixed"
+    else:
+        out["verdict"] = "unchanged"
+    return out
 
 
 def estimate_hw_fps(
@@ -1306,6 +1641,30 @@ if __name__ == "__main__":
                 except Exception:
                     raw_ft = ""
         print(json.dumps(parse_gallium_hud_fps(raw, tail_n, raw_dc, raw_ft)))
+    elif mode == "vk_overlay_fps":
+        src = sys.argv[2] if len(sys.argv) > 2 else "-"
+        tail_n = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+        raw = sys.stdin.read() if src == "-" else (Path(src).read_text(encoding="utf-8", errors="replace") if os.path.exists(src) else "")
+        print(json.dumps(parse_vk_overlay_csv(raw, tail_n)))
+    elif mode == "vk_glstats_fps":
+        gs_obj = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] not in ("", "null") else None
+        print(json.dumps(fps_from_glstats_vk(gs_obj)))
+    elif mode in ("diff_reports", "--diff-baseline"):
+        base_p = Path(sys.argv[2])
+        cur_arg = sys.argv[3] if len(sys.argv) > 3 else "-"
+        if not base_p.exists():
+            print("null")
+            sys.exit(0)
+        base_obj = json.loads(base_p.read_text(encoding="utf-8"))
+        if cur_arg == "-":
+            cur_obj = json.loads(sys.stdin.read())
+        else:
+            cur_p = Path(cur_arg)
+            if not cur_p.exists():
+                print("null")
+                sys.exit(0)
+            cur_obj = json.loads(cur_p.read_text(encoding="utf-8"))
+        print(json.dumps(diff_session_reports(base_obj, cur_obj)))
     elif mode == "glstats":
         src = sys.argv[2] if len(sys.argv) > 2 else "-"
         if src == "-":

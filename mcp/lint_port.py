@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -93,6 +94,210 @@ def resolve_profile_max_glibc(profile: str | None) -> str | None:
         if m:
             return m.group(1).strip()
     return None
+
+
+def _join_sh_continuations(txt: str) -> list[str]:
+    lines: list[str] = []
+    buf = ""
+    for raw in txt.splitlines():
+        if buf:
+            buf += raw.lstrip()
+        else:
+            buf = raw
+        if buf.endswith("\\") and not buf.endswith("\\\\"):
+            buf = buf[:-1]
+            continue
+        lines.append(buf)
+        buf = ""
+    if buf:
+        lines.append(buf)
+    return lines
+
+
+def _strip_sh_comment(line: str) -> str:
+    in_sq = False
+    in_dq = False
+    esc = False
+    for idx, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (idx == 0 or line[idx - 1].isspace() or line[idx - 1] in ";|&"):
+            return line[:idx]
+    return line
+
+
+def _find_case_insensitive_rel(base_dir: Path, rel_str: str) -> tuple[bool, str | None]:
+    parts = [p for p in Path(rel_str).parts if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return False, None
+    cur = base_dir
+    exact = True
+    resolved_parts: list[str] = []
+    for part in parts:
+        exact_child = cur / part
+        if exact_child.exists():
+            resolved_parts.append(part)
+            cur = exact_child
+            continue
+        if not cur.is_dir():
+            return False, None
+        match = None
+        for entry in cur.iterdir():
+            if entry.name.lower() == part.lower():
+                match = entry
+                break
+        if match is None:
+            return False, None
+        exact = False
+        resolved_parts.append(match.name)
+        cur = match
+    return exact, "/".join(resolved_parts)
+
+
+def _audit_gptokeyb_script(sh_name: str, txt: str, pdir: Path) -> tuple[list[str], list[str]]:
+    """Static audit of $GPTOKEYB / $GPTOKEYB2 calls: background '&', -c .gptk path/case, and 15-byte comm limit."""
+    errs: list[str] = []
+    warns: list[str] = []
+    vars_map: dict[str, str] = {}
+
+    for logical in _join_sh_continuations(txt):
+        clean = _strip_sh_comment(logical).strip()
+        if not clean:
+            continue
+        m_assign = re.match(r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|\'[^\']*\'|[^\s;&|]+)$', clean)
+        if m_assign:
+            val = m_assign.group(2)
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            vars_map[m_assign.group(1)] = val
+            continue
+
+        # Split on ';' / '&&' / '||' while preserving trailing '&'
+        segments = re.split(r";|\&\&|\|\|", clean)
+        for seg in segments:
+            s = seg.strip()
+            if not s:
+                continue
+            has_bg = bool(re.search(r"(?:^|[\s\)\"'])\&\s*$", s)) and not s.endswith("&&") and not re.search(r">&\d+\s*$", s)
+            s_nobg = re.sub(r"\s*&\s*$", "", s) if has_bg else s
+            # Strip trailing shell redirections before tokenization
+            s_cmd = re.sub(r"(?:\d*>>?|\d*<&|\d*>&|&>>?)\s*\S+", "", s_nobg).strip()
+            if not s_cmd:
+                continue
+            try:
+                tokens = shlex.split(s_cmd, comments=False, posix=True)
+            except ValueError:
+                tokens = s_cmd.split()
+            if not tokens:
+                continue
+
+            # Skip leading shell flow keywords & env assignments (e.g. then SDL_GAMECONTROLLERCONFIG=... $GPTOKEYB ...)
+            idx = 0
+            while idx < len(tokens) and (
+                tokens[idx] in ("then", "do", "else", "nohup", "exec", "time")
+                or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx])
+            ):
+                idx += 1
+            if idx >= len(tokens):
+                continue
+            cmd = tokens[idx]
+            cmd_base = cmd.rsplit("/", 1)[-1]
+            is_gptk_cmd = cmd_base in ("$GPTOKEYB", "${GPTOKEYB}", "$GPTOKEYB2", "${GPTOKEYB2}", "gptokeyb", "gptokeyb2")
+            if not is_gptk_cmd:
+                continue
+
+            args = tokens[idx + 1 :]
+            if args and args[-1] in ("fi", "done"):
+                if len(args) >= 2 and args[-2] == "&":
+                    has_bg = True
+                    args = args[:-2]
+                else:
+                    args = args[:-1]
+            is_textinput = any(a.lower() in ("textinput", "-t", "--textinput") for a in args)
+            if not has_bg and not is_textinput:
+                errs.append(
+                    f"{sh_name}: '{cmd}' invocation is missing trailing '&' (blocks script before game launches)"
+                )
+
+            # Parse -c <gptk_path> and first positional process name
+            cfg_path = None
+            proc_name = None
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a in ("-c", "--config") and i + 1 < len(args):
+                    cfg_path = args[i + 1]
+                    i += 2
+                    continue
+                if a.startswith("-c") and len(a) > 2:
+                    cfg_path = a[2:]
+                    i += 1
+                    continue
+                if a in ("-k", "-x", "-g", "-1", "-p", "--profile", "--kill"):
+                    i += 1
+                    continue
+                if a.startswith("-"):
+                    i += 1
+                    continue
+                if proc_name is None:
+                    proc_name = a
+                i += 1
+
+            def _resolve_var(val: str) -> str:
+                m_v = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$", val)
+                if m_v and m_v.group(1) in vars_map:
+                    return vars_map[m_v.group(1)]
+                return val
+
+            if cfg_path:
+                cfg_resolved = cfg_path
+                for prefix in ("$GAMEDIR/", "${GAMEDIR}/", "./"):
+                    if cfg_resolved.startswith(prefix):
+                        cfg_resolved = cfg_resolved[len(prefix) :]
+                        break
+                if (
+                    cfg_resolved
+                    and not cfg_resolved.startswith("/")
+                    and "$" not in cfg_resolved
+                    and "*" not in cfg_resolved
+                ):
+                    exact_ok, matched_rel = _find_case_insensitive_rel(pdir, cfg_resolved)
+                    if not exact_ok:
+                        if matched_rel:
+                            errs.append(
+                                f"{sh_name}: gptokeyb -c '{cfg_path}' case mismatch on ext4 (actual file: '{matched_rel}')"
+                            )
+                        else:
+                            errs.append(
+                                f"{sh_name}: gptokeyb -c '{cfg_path}' target file not found in port directory"
+                            )
+
+            if proc_name is not None:
+                proc_res = _resolve_var(proc_name).strip()
+                if proc_res and "$" not in proc_res and proc_res.lower() not in ("xbox360", "textinput"):
+                    if proc_res.endswith(".sh"):
+                        warns.append(
+                            f"{sh_name}: gptokeyb targets shell script '{proc_res}' instead of actual runtime/game binary (hotkeys/mapping may not attach)"
+                        )
+                    elif "/" in proc_res:
+                        warns.append(
+                            f"{sh_name}: gptokeyb process argument '{proc_res}' contains '/' (pass bare process comm name, not path)"
+                        )
+                    elif len(proc_res.encode("utf-8")) > 15:
+                        warns.append(
+                            f"{sh_name}: gptokeyb process name '{proc_res}' exceeds Linux 15-byte /proc/<pid>/comm limit "
+                            f"(TASK_COMM_LEN-1; truncate to '{proc_res[:15]}' or verify gptokeyb2 cmdline matching)"
+                        )
+
+    return errs, warns
 
 
 def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | None = None) -> dict:
@@ -212,6 +417,9 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         txt = sh.read_text(encoding="utf-8", errors="replace")
         if re.search(r"\bpkill\s+-9\s+gptokeyb", txt):
             warnings.append(f"{sh.name}: avoid 'pkill -9 gptokeyb', let pm_finish clean up")
+        g_errs, g_warns = _audit_gptokeyb_script(sh.name, txt, pdir)
+        errors.extend(g_errs)
+        warnings.extend(g_warns)
         if re.search(r"\bln\s+-s", txt):
             warnings.append(f"{sh.name}: raw 'ln -s' fails on exFAT; prefer bind_directories / bind_files")
         if (

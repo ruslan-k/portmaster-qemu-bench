@@ -21,8 +21,14 @@ source "$PROFILE_FILE"
 
 MAX_SLOTS=$([[ "$MODE" == "accurate" ]] && echo "$MAX_SLOTS_ACCURATE" || echo "$MAX_SLOTS_SMOKE")
 LOCKDIR="/dev/shm/pm-${PROFILE}-locks"
-mkdir -p "$LOCKDIR"
+mkdir -p "$LOCKDIR" /dev/shm/pm-core-locks
 SSH_BASE=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5)
+
+# Prevent cross-profile physical core contention (e.g. rgvitapro-rocknix + tsps-spruce sharing cores 4..7)
+if [[ "$MODE" == "accurate" ]] && { [[ -n "${BIGLITTLE_BIG_CORES:-}" ]] || (( ${HOST_CORE_OFFSET:-0} >= 2 )); }; then
+  exec 8>"/dev/shm/pm-core-locks/high-cores.lock"
+  flock -w "${PM_CORE_LOCK_WAIT_SEC:-180}" 8 || true
+fi
 
 SLOT=0
 WARM_HIT=0
@@ -99,6 +105,7 @@ cleanup() {
   sleep 0.15
   cleanup_slot_cgroup
   rm -rf "$WORKDIR"
+  exec 8>&- 2>/dev/null || true
   exec 9>&- || true
 }
 trap cleanup EXIT INT TERM

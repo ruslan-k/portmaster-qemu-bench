@@ -16,14 +16,14 @@ jobs:
       - name: Install build & lint dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck gcc gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu glslang-tools python3-pip
+          sudo apt-get install -y shellcheck gcc gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu gcc-arm-linux-gnueabihf libc6-dev-armhf-cross binutils-arm-linux-gnueabihf glslang-tools python3-pip
           python3 -m pip install --upgrade pillow pytest
 
       - name: ShellCheck host & profile scripts
         run: |
           shellcheck -S error host/*.sh profiles/*/build-image.sh
 
-      - name: Compile guest/pm-vpad.c, pm-probe.c & pm-glstats.c (native x86_64 + ARM64)
+      - name: Compile guest/pm-vpad.c, pm-probe.c & pm-glstats.c (native x86_64 + ARM64 + armhf)
         run: |
           gcc -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad
           gcc -O2 -Wall -Wextra -Werror guest/pm-probe.c -o /tmp/pm-probe -lm
@@ -31,9 +31,11 @@ jobs:
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-vpad.c -o /tmp/pm-vpad-arm64
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror guest/pm-probe.c -o /tmp/pm-probe-arm64 -lm
           aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -Wextra -Werror guest/pm-glstats.c -o /tmp/pm-glstats-arm64.so -ldl -lpthread
+          arm-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall -Wextra -Werror guest/pm-glstats.c -o /tmp/pm-glstats-armhf.so -ldl -lpthread
           file /tmp/pm-vpad-arm64 | grep -q "ARM aarch64"
           file /tmp/pm-probe-arm64 | grep -q "ARM aarch64"
           file /tmp/pm-glstats-arm64.so | grep -q "ARM aarch64"
+          file /tmp/pm-glstats-armhf.so | grep -q "ARM, EABI5"
 
       - name: Run Python unit tests
         run: |

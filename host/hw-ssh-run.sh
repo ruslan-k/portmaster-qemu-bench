@@ -74,8 +74,9 @@ SCP_OPTS=(
 )
 
 find_or_build_glstats_so() {
-  local cache_so="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/pm-glstats.aarch64.so"
-  local prebuilt="$BENCH_DIR/pm-glstats.aarch64.so"
+  local arch="${1:-aarch64}"
+  local cache_so="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/pm-glstats.${arch}.so"
+  local prebuilt="$BENCH_DIR/pm-glstats.${arch}.so"
   local src=""
   for cand in "$BENCH_DIR/pm-glstats.c" "$BENCH_DIR/../guest/pm-glstats.c" "$SCRIPT_DIR/../guest/pm-glstats.c"; do
     [[ -f "$cand" ]] && { src="$cand"; break; }
@@ -89,11 +90,17 @@ find_or_build_glstats_so() {
   if [[ -n "$src" ]]; then
     mkdir -p "$(dirname "$cache_so")"
     if command -v zig >/dev/null 2>&1; then
-      if zig cc -target aarch64-linux-gnu.2.28 -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
+      local ztarget="aarch64-linux-gnu.2.28"
+      [[ "$arch" == "armhf" ]] && ztarget="arm-linux-gnueabihf.2.28"
+      if zig cc -target "$ztarget" -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
         echo "$cache_so"; return 0
       fi
-    elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    elif [[ "$arch" == "aarch64" ]] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
       if aarch64-linux-gnu-gcc -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
+        echo "$cache_so"; return 0
+      fi
+    elif [[ "$arch" == "armhf" ]] && command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
+      if arm-linux-gnueabihf-gcc -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
         echo "$cache_so"; return 0
       fi
     fi
@@ -106,7 +113,7 @@ find_or_build_glstats_so() {
 RUN_ID="pm-hw-$$-$(date +%s)"
 REMOTE_SCRIPT="/tmp/${RUN_ID}.sh"
 REMOTE_PIDFILE="/tmp/${RUN_ID}.pgid"
-REMOTE_GLSTATS_SO="/tmp/${RUN_ID}-glstats.so"
+REMOTE_GLSTATS_LIB="/tmp/${RUN_ID}-glstats-lib"
 REMOTE_GLSTATS_DIR="/tmp/${RUN_ID}-glstats"
 REMOTE_MEM_LOG="/tmp/${RUN_ID}-mem.log"
 
@@ -199,7 +206,7 @@ restore_frontend() {
   collect_hw_telemetry || true
 
   timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "
-    rm -rf '${REMOTE_SCRIPT}' '${REMOTE_SCRIPT%.sh}.wrap.sh' '${REMOTE_PIDFILE}' '${REMOTE_GLSTATS_SO}' '${REMOTE_GLSTATS_DIR}' '${REMOTE_MEM_LOG}'
+    rm -rf '${REMOTE_SCRIPT}' '${REMOTE_SCRIPT%.sh}.wrap.sh' '${REMOTE_PIDFILE}' '${REMOTE_GLSTATS_LIB}' '${REMOTE_GLSTATS_DIR}' '${REMOTE_MEM_LOG}'
   " 2>/dev/null || true
 
   if [[ -n "$RESTORE_SVC" ]]; then
@@ -234,13 +241,23 @@ fi
 
 GLSTATS_DEPLOYED=0
 if (( ENABLE_GLSTATS == 1 )); then
-  LOCAL_GL_SO=$(find_or_build_glstats_so 2>/dev/null || true)
-  if [[ -n "$LOCAL_GL_SO" && -f "$LOCAL_GL_SO" ]]; then
-    timeout 20 scp "${SCP_OPTS[@]}" "$LOCAL_GL_SO" "${SSH_TARGET}:${REMOTE_GLSTATS_SO}"
+  LOCAL_GL_64=$(find_or_build_glstats_so aarch64 2>/dev/null || true)
+  LOCAL_GL_32=$(find_or_build_glstats_so armhf 2>/dev/null || true)
+  if [[ -n "$LOCAL_GL_64" && -f "$LOCAL_GL_64" ]]; then
+    timeout 20 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "mkdir -p '${REMOTE_GLSTATS_LIB}/aarch64'"
+    timeout 20 scp "${SCP_OPTS[@]}" "$LOCAL_GL_64" "${SSH_TARGET}:${REMOTE_GLSTATS_LIB}/aarch64/pm-glstats.so"
     GLSTATS_DEPLOYED=1
-    echo "[hw-ssh-run] Deployed pm-glstats.aarch64.so -> ${SSH_TARGET}:${REMOTE_GLSTATS_SO}" >&2
-  else
-    echo "[hw-ssh-run] Warning: pm-glstats.aarch64.so unavailable locally; collecting /proc/meminfo only" >&2
+    echo "[hw-ssh-run] Deployed pm-glstats.aarch64.so -> ${SSH_TARGET}:${REMOTE_GLSTATS_LIB}/aarch64/pm-glstats.so" >&2
+  fi
+  if [[ -n "$LOCAL_GL_32" && -f "$LOCAL_GL_32" ]]; then
+    timeout 20 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "mkdir -p '${REMOTE_GLSTATS_LIB}/v8l' '${REMOTE_GLSTATS_LIB}/v7l' '${REMOTE_GLSTATS_LIB}/armv7l'"
+    timeout 20 scp "${SCP_OPTS[@]}" "$LOCAL_GL_32" "${SSH_TARGET}:${REMOTE_GLSTATS_LIB}/v8l/pm-glstats.so"
+    timeout 15 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "chmod 755 '${REMOTE_GLSTATS_LIB}/v8l/pm-glstats.so' && ln -sf '${REMOTE_GLSTATS_LIB}/v8l/pm-glstats.so' '${REMOTE_GLSTATS_LIB}/v7l/pm-glstats.so' && ln -sf '${REMOTE_GLSTATS_LIB}/v8l/pm-glstats.so' '${REMOTE_GLSTATS_LIB}/armv7l/pm-glstats.so'"
+    GLSTATS_DEPLOYED=1
+    echo "[hw-ssh-run] Deployed pm-glstats.armhf.so -> ${SSH_TARGET}:${REMOTE_GLSTATS_LIB}/{v8l,v7l,armv7l}/pm-glstats.so" >&2
+  fi
+  if (( GLSTATS_DEPLOYED == 0 )); then
+    echo "[hw-ssh-run] Warning: pm-glstats.{aarch64,armhf}.so unavailable locally; collecting /proc/meminfo only" >&2
   fi
 fi
 
@@ -268,13 +285,13 @@ if [[ '${ENABLE_GLSTATS}' == '1' ]]; then
   (while true; do sleep 1; sample_mem; done) >/dev/null 2>&1 &
   MEM_PID=\$!
 fi
-if [[ '${GLSTATS_DEPLOYED}' == '1' && -f '${REMOTE_GLSTATS_SO}' ]]; then
-  chmod 755 '${REMOTE_GLSTATS_SO}'
+if [[ '${GLSTATS_DEPLOYED}' == '1' && -d '${REMOTE_GLSTATS_LIB}' ]]; then
+  chmod -R a+rX '${REMOTE_GLSTATS_LIB}' 2>/dev/null || true
   export PM_GLSTATS_DIR='${REMOTE_GLSTATS_DIR}'
   if [[ -n '${REMOTE_PORTS_DIR}' ]]; then
     export PM_GLSTATS_PORTS_DIR='${REMOTE_PORTS_DIR}'
   fi
-  export LD_PRELOAD="${REMOTE_GLSTATS_SO}\${LD_PRELOAD:+:\$LD_PRELOAD}"
+  export LD_PRELOAD="${REMOTE_GLSTATS_LIB}/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 fi
 bash '${REMOTE_SCRIPT}'
 EOF

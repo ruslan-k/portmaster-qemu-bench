@@ -846,9 +846,10 @@ class TestCalibrationAndProbe(unittest.TestCase):
                 "  \"GL_EXT_texture_compression_bptc\", \"GL_KHR_texture_compression_astc_ldr\",\n"
                 "  \"GL_EXT_texture_compression_rgtc\"\n"
                 "};\n"
+                "static const int CFMTS[] = { 0x9274, 0x83F0, 0x8DBB, 0x93B0, 0x8E8C };\n"
                 "const unsigned char *glGetString(unsigned int name) {\n"
                 "  if (name == 0x1F03) return (const unsigned char *)\"GL_OES_rgb8_rgba8 GL_EXT_texture_compression_s3tc GL_EXT_texture_compression_bptc GL_KHR_texture_compression_astc_ldr GL_EXT_texture_compression_rgtc\";\n"
-                "  return (const unsigned char *)\"OpenGL ES 3.1\";\n"
+                "  return (const unsigned char *)\"OpenGL ES 3.1 Mesa 25.0.7\";\n"
                 "}\n"
                 "const unsigned char *glGetStringi(unsigned int name, unsigned int idx) {\n"
                 "  if (name == 0x1F03 && idx < 5) return (const unsigned char *)EXTS[idx];\n"
@@ -857,24 +858,48 @@ class TestCalibrationAndProbe(unittest.TestCase):
                 "void glGetIntegerv(unsigned int pname, int *data) {\n"
                 "  if (pname == 0x821D) *data = 5;\n"
                 "  else if (pname == 0x0D33) *data = 16384;\n"
+                "  else if (pname == 0x86A2) *data = 5;\n"
+                "  else if (pname == 0x86A3) { for (int i = 0; i < 5; i++) data[i] = CFMTS[i]; }\n"
+                "}\n"
+                "void glViewport(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }\n"
+                "void glDrawArrays(unsigned int m, int f, int c) { (void)m; (void)f; (void)c; }\n"
+                "unsigned int eglBindAPI(unsigned int api) { (void)api; return 1; }\n"
+                "unsigned int eglQuerySurface(void *d, void *s, int attr, int *val) {\n"
+                "  (void)d; (void)s;\n"
+                "  if (attr == 0x3057) *val = 640;\n"
+                "  else if (attr == 0x3056) *val = 480;\n"
+                "  return 1;\n"
                 "}\n"
                 "unsigned int eglSwapBuffers(void *d, void *s) { (void)d; (void)s; return 1; }\n"
             )
             (t / "extdriver.c").write_text(
                 "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
                 "#include <string.h>\n"
                 "extern const unsigned char *glGetString(unsigned int);\n"
                 "extern const unsigned char *glGetStringi(unsigned int, unsigned int);\n"
                 "extern void glGetIntegerv(unsigned int, int *);\n"
+                "extern void glViewport(int, int, int, int);\n"
+                "extern void glDrawArrays(unsigned int, int, int);\n"
+                "extern unsigned int eglBindAPI(unsigned int);\n"
                 "extern unsigned int eglSwapBuffers(void *, void *);\n"
                 "int main(void) {\n"
+                "  unsigned int ok_gl = eglBindAPI(0x30A2);\n"
+                "  unsigned int ok_gles = eglBindAPI(0x30A0);\n"
                 "  const char *exts = (const char *)glGetString(0x1F03);\n"
-                "  int n = 0, max_tex = 0;\n"
+                "  int n = 0, max_tex = 0, n_cfmt = 0;\n"
                 "  glGetIntegerv(0x821D, &n);\n"
                 "  glGetIntegerv(0x0D33, &max_tex);\n"
-                "  printf(\"EXTS=%s\\nN=%d\\nMAX=%d\\n\", exts, n, max_tex);\n"
+                "  glGetIntegerv(0x86A2, &n_cfmt);\n"
+                "  int *cf = (int *)calloc((size_t)(n_cfmt > 0 ? n_cfmt : 1), sizeof(int));\n"
+                "  glGetIntegerv(0x86A3, cf);\n"
+                "  printf(\"API_GL=%u API_GLES=%u\\nEXTS=%s\\nN=%d\\nMAX=%d\\nNCFMT=%d\\n\", ok_gl, ok_gles, exts, n, max_tex, n_cfmt);\n"
+                "  for (int i = 0; i < n_cfmt; i++) printf(\"CF%d=0x%X\\n\", i, cf[i]);\n"
+                "  free(cf);\n"
                 "  for (int i = 0; i < n; i++) printf(\"I%d=%s\\n\", i, (const char *)glGetStringi(0x1F03, (unsigned int)i));\n"
-                "  eglSwapBuffers(NULL, NULL);\n"
+                "  glViewport(0, 0, 1280, 720);\n"
+                "  glDrawArrays(4, 0, 3);\n"
+                "  eglSwapBuffers((void *)0x1, (void *)0x2);\n"
                 "  return 0;\n"
                 "}\n"
             )
@@ -888,8 +913,12 @@ class TestCalibrationAndProbe(unittest.TestCase):
                 "PM_MALI_MAX_TEX_DIM": "8192",
             }
             out = subprocess.run([str(driver)], env=env, check=True, capture_output=True, text=True, timeout=10).stdout
+            self.assertIn("API_GL=0 API_GLES=1\n", out)
             self.assertIn("N=2\n", out)
             self.assertIn("MAX=8192\n", out)
+            self.assertIn("NCFMT=2\n", out)
+            self.assertIn("CF0=0x9274\n", out)
+            self.assertIn("CF1=0x93B0\n", out)
             self.assertIn("GL_KHR_texture_compression_astc_ldr", out)
             self.assertNotIn("s3tc", out.lower())
             self.assertNotIn("bptc", out.lower())
@@ -897,6 +926,12 @@ class TestCalibrationAndProbe(unittest.TestCase):
             stats = json.loads(next(out_dir.glob("stats.*.json")).read_text())
             self.assertTrue(stats["mali_strict"])
             self.assertEqual(stats["mali_masked_exts"], 3)
+            self.assertEqual(stats["mali_masked_comp_fmts"], 3)
+            self.assertEqual(stats["desktop_gl_rejected"], 1)
+            self.assertFalse(stats["desktop_gl_context"])
+            self.assertEqual(stats["surface_w"], 640)
+            self.assertEqual(stats["surface_h"], 480)
+            self.assertEqual(stats["fbo0_vp"], [0, 0, 1280, 720])
 
     def test_lint_port_catches_sys_drivers_rpath_and_home_leak(self):
         import subprocess
@@ -964,6 +999,171 @@ class TestCalibrationAndProbe(unittest.TestCase):
             )
         r36s_txt = (REPO_ROOT / "profiles" / "r36s-archr" / "profile.env").read_text()
         self.assertIn('QEMU_TB_SIZE_MB="1024"', r36s_txt)
+        for prof_name in ("r36s-archr", "rgvitapro-rocknix", "tsps-spruce"):
+            ptxt = (REPO_ROOT / "profiles" / prof_name / "profile.env").read_text()
+            self.assertIn('PM_MALI_STRICT="1"', ptxt, f"{prof_name} missing PM_MALI_STRICT=1 default")
+
+    def test_glstats_v49_desktop_gl_viewport_and_vulkan(self):
+        # 1) Desktop GL active + clipped 1280x720 viewport on 640x480 screen + masked compressed formats
+        raw_clip = json.dumps({
+            "pid": 201, "comm": "broken_port", "frames": 60,
+            "draw_calls_total": 1200, "draw_calls_avg": 20.0, "draw_calls_max": 30,
+            "fbo_switches_avg": 1.0, "fbo_switches_max": 2,
+            "desktop_gl_context": True, "desktop_gl_api_calls": 1, "desktop_gl_rejected": 0,
+            "gl_version": "4.5 (Compatibility Profile) Mesa 25.0.7",
+            "mali_strict": True, "mali_masked_exts": 7, "mali_masked_comp_fmts": 12,
+            "surface_w": 640, "surface_h": 480, "fbo0_vp": [0, 0, 1280, 720],
+            "uma_vram_mb": 40.0, "uma_vram_peak_mb": 50.0,
+        })
+        gs_clip = analyze_media.parse_glstats(raw_clip, mem_avail_mb=400.0, mali_core="Mali-G31")
+        self.assertTrue(gs_clip["desktop_gl_context_risk"])
+        self.assertTrue(gs_clip["viewport_clip_risk"])
+        self.assertFalse(gs_clip["viewport_unscaled_risk"])
+        self.assertEqual(gs_clip["mali_masked_comp_fmts"], 12)
+        hints = analyze_media.build_remediation_hints(gl_stats=gs_clip)
+        hint_codes = {h["code"] for h in hints}
+        self.assertIn("DESKTOP_GL_CONTEXT_RISK", hint_codes)
+        self.assertIn("VIEWPORT_CLIP_RISK", hint_codes)
+
+        # 2) Strict-mode early abort on eglBindAPI(EGL_OPENGL_API) (frames == 0)
+        raw_abort = json.dumps({
+            "pid": 202, "comm": "gl_abort", "frames": 0,
+            "desktop_gl_context": False, "desktop_gl_api_calls": 1, "desktop_gl_rejected": 1,
+            "mali_strict": True,
+        })
+        gs_abort = analyze_media.parse_glstats(raw_abort, mali_core="Mali-G57")
+        self.assertIsNotNone(gs_abort)
+        self.assertTrue(gs_abort["desktop_gl_context_risk"])
+
+        # 3) Benign Desktop GL probe followed by successful GLES fallback + centered 4:3 pillarbox -> zero risks!
+        raw_ok = json.dumps({
+            "pid": 203, "comm": "good_port", "frames": 180,
+            "draw_calls_total": 3600, "draw_calls_avg": 20.0,
+            "desktop_gl_context": False, "desktop_gl_api_calls": 1, "desktop_gl_rejected": 1,
+            "gl_version": "OpenGL ES 3.1 Mesa 25.0.7",
+            "mali_strict": True, "surface_w": 1280, "surface_h": 720, "fbo0_vp": [160, 0, 960, 720],
+        })
+        gs_ok = analyze_media.parse_glstats(raw_ok, mem_avail_mb=600.0, mali_core="Mali-G57")
+        self.assertFalse(gs_ok["desktop_gl_context_risk"])
+        self.assertFalse(gs_ok["viewport_clip_risk"])
+        self.assertFalse(gs_ok["viewport_unscaled_risk"])
+
+        # 4) Unscaled corner viewport (640x480 inside 1280x720)
+        raw_unscaled = json.dumps({
+            "pid": 204, "comm": "tiny_vp", "frames": 90,
+            "draw_calls_total": 900, "draw_calls_avg": 10.0,
+            "surface_w": 1280, "surface_h": 720, "fbo0_vp": [0, 0, 640, 480],
+        })
+        gs_un = analyze_media.parse_glstats(raw_unscaled, mali_core="Mali-G57")
+        self.assertFalse(gs_un["viewport_clip_risk"])
+        self.assertTrue(gs_un["viewport_unscaled_risk"])
+        self.assertIn("VIEWPORT_UNSCALED_RISK", {h["code"] for h in analyze_media.build_remediation_hints(gl_stats=gs_un)})
+
+        # 5) Vulkan telemetry + fallback FPS derivation
+        raw_vk = json.dumps({
+            "pid": 205, "comm": "godot4_vk", "frames": 240,
+            "draw_calls_total": 48000, "draw_calls_avg": 200.0, "draw_calls_max": 260,
+            "vk_active": True, "vk_frames": 240, "vk_vram_mb": 180.0, "vk_vram_peak_mb": 220.0,
+            "uma_vram_mb": 180.0, "uma_vram_peak_mb": 220.0,
+            "vk_fps_samples": 120, "vk_fps_avg": 58.4, "vk_fps_min": 49.0,
+            "vk_fps_p1_low": 51.2, "vk_fps_max": 60.5, "vk_fps_last": 59.1,
+            "vk_frametime_avg_ms": 17.12, "vk_frametime_p99_ms": 19.53,
+        })
+        gs_vk = analyze_media.parse_glstats(raw_vk, mem_avail_mb=2000.0, uma_vram_tax_mb=700.0, device_ram_mb=4096.0, mali_core="Mali-G52")
+        self.assertTrue(gs_vk["vk_active"])
+        self.assertEqual(gs_vk["vk_vram_peak_mb"], 220.0)
+        vk_fps = analyze_media.fps_from_glstats_vk(gs_vk)
+        self.assertEqual(vk_fps["source"], "pm_glstats_vk")
+        self.assertAlmostEqual(vk_fps["avg"], 58.4, places=1)
+        self.assertAlmostEqual(vk_fps["frametime_p99_ms"], 19.53, places=2)
+
+    def test_vk_overlay_csv_and_diff_session_reports(self):
+        csv_raw = (
+            "fps,frame_timing,submit,draw\n"
+            "55.2,18115,4,310\n"
+            "59.8,16722,4,320\n"
+            "60.1,16638,4,300\n"
+        )
+        vk_hud = analyze_media.parse_vk_overlay_csv(csv_raw)
+        self.assertEqual(vk_hud["source"], "vk_mesa_overlay")
+        self.assertEqual(vk_hud["samples"], 3)
+        self.assertAlmostEqual(vk_hud["avg"], 58.4, places=1)
+        self.assertAlmostEqual(vk_hud["frametime_p99_ms"], 18.11, places=1)
+        self.assertAlmostEqual(vk_hud["draw_calls_avg"], 310.0, places=1)
+
+        base_rep = {
+            "session_id": "tsps-spruce:s1-aaaa1111", "profile": "tsps-spruce",
+            "fps_summary": {"avg": 28.0, "p1_low": 18.0, "frametime_p99_ms": 55.5},
+            "gl_stats": {
+                "draw_calls_avg": 520.0, "fbo_switches_avg": 18.0, "estimated_uma_vram_peak_mb": 420.0,
+                "uma_oom_risk": True, "pipeline_stall_risk": True,
+            },
+            "shader_errors": 2,
+            "audio_summary": {"dropout_events": 4, "audio_underrun_warning": True},
+        }
+        cur_rep = {
+            "session_id": "tsps-spruce:s1-bbbb2222", "profile": "tsps-spruce",
+            "fps_summary": {"avg": 45.0, "p1_low": 36.0, "frametime_p99_ms": 26.0},
+            "gl_stats": {
+                "draw_calls_avg": 260.0, "fbo_switches_avg": 4.0, "estimated_uma_vram_peak_mb": 210.0,
+                "uma_oom_risk": False, "pipeline_stall_risk": False,
+            },
+            "shader_errors": 0,
+            "audio_summary": {"dropout_events": 0, "audio_underrun_warning": False},
+        }
+        diff = analyze_media.diff_session_reports(base_rep, cur_rep)
+        self.assertEqual(diff["verdict"], "improved")
+        self.assertAlmostEqual(diff["fps_delta_pct"], 60.7, places=1)
+        self.assertAlmostEqual(diff["p99_delta_ms"], -29.5, places=1)
+        self.assertAlmostEqual(diff["uma_vram_delta_mb"], -210.0, places=1)
+        self.assertIn("UMA_OOM_RISK", diff["resolved_risks"])
+        self.assertIn("AUDIO_XRUN_DROPOUTS", diff["resolved_risks"])
+        self.assertEqual(diff["new_risks"], [])
+
+    def test_lint_port_gptokeyb_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "myport"
+            (pdir / "licenses").mkdir(parents=True)
+            (pdir / "licenses" / "LICENSE.txt").write_text("MIT\n")
+            (pdir / "controls.gptk").write_text("start = enter\n")
+            (pdir / "port.json").write_text(json.dumps({
+                "version": 3, "items": ["My Port.sh", "myport"],
+                "attr": {"title": "My Port", "arch": ["aarch64"]},
+            }))
+            # Bad script: missing '&', case-mismatched -c Controls.gptk, >15-byte procname, .sh target
+            (root / "My Port.sh").write_text(
+                "#!/bin/bash\n"
+                "source /opt/inttools/control.txt\n"
+                "get_controls\n"
+                "BINARY=\"WelcomeToElderfieldLong\"\n"
+                "$GPTOKEYB \"$BINARY\" -c \"$GAMEDIR/Controls.gptk\"\n"
+                "$GPTOKEYB2 \"wrapper.sh\" -c \"./missing.gptk\" &\n"
+                "pm_finish\n"
+            )
+            res = lint_port.lint_port_dir(str(root))
+            self.assertFalse(res["ok"])
+            errs = "\n".join(res["errors"])
+            warns = "\n".join(res["warnings"])
+            self.assertIn("missing trailing '&'", errs)
+            self.assertIn("case mismatch on ext4", errs)
+            self.assertIn("target file not found", errs)
+            self.assertIn("exceeds Linux 15-byte", warns)
+            self.assertIn("targets shell script 'wrapper.sh'", warns)
+
+            # Good script: multiline continuation with '&', exact case .gptk, short binary name, dynamic var skipped
+            (root / "My Port.sh").write_text(
+                "#!/bin/bash\n"
+                "source /opt/inttools/control.txt\n"
+                "get_controls\n"
+                "$GPTOKEYB \"gmloader\" \\\n"
+                "  -c \"$GAMEDIR/controls.gptk\" &\n"
+                "$GPTOKEYB \"runner\" -c \"./$ANALOGSTICKS.gptk\" &\n"
+                "pm_finish\n"
+            )
+            res2 = lint_port.lint_port_dir(str(root))
+            self.assertTrue(res2["ok"], f"Unexpected errors: {res2['errors']}")
+            self.assertFalse(any("gptokeyb" in w.lower() for w in res2["warnings"]), f"Unexpected warnings: {res2['warnings']}")
 
 
 if __name__ == "__main__":

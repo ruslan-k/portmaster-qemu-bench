@@ -41,8 +41,33 @@ typedef ptrdiff_t GLsizeiptr;
 typedef void *EGLDisplay;
 typedef void *EGLSurface;
 typedef unsigned int EGLBoolean;
+typedef unsigned int EGLenum;
 typedef int32_t EGLint;
 typedef void (*egl_proc_t)(void);
+
+/* Minimal Vulkan ABI types (zero vulkan/vulkan.h build dependency, 32/64-bit exact) */
+typedef int32_t  pm_VkResult;
+typedef void    *pm_VkInstance;
+typedef void    *pm_VkDevice;
+typedef void    *pm_VkQueue;
+typedef void    *pm_VkCommandBuffer;
+typedef uint64_t pm_VkDeviceMemory;
+typedef void   (*pm_PFN_vkVoidFunction)(void);
+
+typedef struct {
+    uint32_t    sType;
+    const void *pNext;
+    uint64_t    allocationSize;
+    uint32_t    memoryTypeIndex;
+} pm_VkMemoryAllocateInfo;
+
+/* EGL constants */
+#define EGL_FALSE                       0u
+#define EGL_TRUE                        1u
+#define EGL_HEIGHT                      0x3056
+#define EGL_WIDTH                       0x3057
+#define EGL_OPENGL_ES_API               0x30A0
+#define EGL_OPENGL_API                  0x30A2
 
 /* GLES2 / GLES3 enum constants */
 #define GL_TEXTURE_2D                   0x0DE1
@@ -56,11 +81,14 @@ typedef void (*egl_proc_t)(void);
 #define GL_DRAW_FRAMEBUFFER             0x8CA9
 #define GL_RENDERBUFFER                 0x8D41
 
+#define GL_VERSION                      0x1F02
 #define GL_EXTENSIONS                   0x1F03
 #define GL_NUM_EXTENSIONS               0x821D
 #define GL_MAX_TEXTURE_SIZE             0x0D33
 #define GL_MAX_RENDERBUFFER_SIZE        0x84E8
 #define GL_MAX_CUBE_MAP_TEXTURE_SIZE    0x851C
+#define GL_NUM_COMPRESSED_TEXTURE_FORMATS 0x86A2
+#define GL_COMPRESSED_TEXTURE_FORMATS   0x86A3
 
 #define GL_ARRAY_BUFFER                 0x8892
 #define GL_ELEMENT_ARRAY_BUFFER         0x8893
@@ -128,17 +156,19 @@ typedef void (*egl_proc_t)(void);
 #define OBJ_MAP_CAP        32768u
 #define OBJ_MAP_MASK       (OBJ_MAP_CAP - 1u)
 #define RECENT_WIN         64u
+#define VK_FT_WIN          256u
 #define LATE_SHADER_FRAME  120u
 #define ENOENT_CAP         64u
 #define ENOENT_PATH_MAX    224u
 
-enum { KIND_TEX = 1u, KIND_BUF = 2u, KIND_RB = 3u };
+enum { KIND_TEX = 1u, KIND_BUF = 2u, KIND_RB = 3u, KIND_VK_MEM = 4u };
 
 typedef struct {
     uint64_t key;
     uint64_t bytes;
     uint64_t base_bytes;
     uint8_t  used;
+    uint8_t  kind;
     uint8_t  has_mips;
 } obj_entry_t;
 
@@ -154,6 +184,8 @@ static pthread_mutex_t g_obj_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_tex_bytes = 0;
 static uint64_t g_buf_bytes = 0;
 static uint64_t g_rb_bytes  = 0;
+static uint64_t g_vk_bytes  = 0;
+static uint64_t g_vk_vram_peak = 0;
 static uint64_t g_vram_peak = 0;
 
 /* Hot per-frame & Mali compatibility counters (lock-free atomics) */
@@ -173,10 +205,16 @@ static uint32_t g_max_tex_dim      = 0;
 static uint64_t g_desktop_tex_s3tc = 0;
 static uint64_t g_desktop_tex_bptc = 0;
 static uint64_t g_desktop_tex_rgtc = 0;
+static uint64_t g_desktop_gl_api_calls = 0;
+static uint64_t g_desktop_gl_rejected  = 0;
+static int      g_desktop_gl_context   = 0;
+static int      g_gl_version_probed    = 0;
+static char     g_gl_version_str[64]   = "";
 
-/* Aggregated stats updated once per frame inside eglSwapBuffers */
+/* Aggregated stats updated once per frame inside eglSwapBuffers / vkQueuePresentKHR */
 static pthread_mutex_t g_stat_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_frames = 0;
+static uint64_t g_vk_frames = 0;
 static uint64_t g_draws_total = 0;
 static uint64_t g_draws_max = 0;
 static uint64_t g_fbos_total = 0;
@@ -188,7 +226,20 @@ static uint32_t g_recent_fbos[RECENT_WIN];
 static uint32_t g_recent_stalls[RECENT_WIN];
 static uint32_t g_recent_count = 0;
 static uint32_t g_recent_idx = 0;
+static double   g_vk_ft_ms[VK_FT_WIN];
+static uint32_t g_vk_ft_count = 0;
+static uint32_t g_vk_ft_idx = 0;
+static int64_t  g_vk_last_present_ns = 0;
 static int64_t  g_last_flush_ns = 0;
+
+/* Latest FBO 0 viewport vs EGL surface geometry (updated on swap) */
+static int32_t  g_surf_w = 0;
+static int32_t  g_surf_h = 0;
+static int32_t  g_fbo0_vp_x = 0;
+static int32_t  g_fbo0_vp_y = 0;
+static int32_t  g_fbo0_vp_w = 0;
+static int32_t  g_fbo0_vp_h = 0;
+static int      g_fbo0_vp_valid = 0;
 
 /* ENOENT case-mismatch & missing-asset poll-spam table (only touched on ENOENT inside ports dir) */
 static pthread_mutex_t g_enoent_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -196,7 +247,7 @@ static enoent_entry_t g_enoent_tbl[ENOENT_CAP];
 static uint32_t g_enoent_entries = 0;
 static uint64_t g_enoent_ports_total = 0;
 
-/* Thread-local GL bindings & recursion guards */
+/* Thread-local GL bindings, viewport & recursion guards */
 static _Thread_local GLuint tl_tex_2d = 0;
 static _Thread_local GLuint tl_tex_3d = 0;
 static _Thread_local GLuint tl_tex_2d_arr = 0;
@@ -204,19 +255,29 @@ static _Thread_local GLuint tl_tex_cube = 0;
 static _Thread_local GLuint tl_rb = 0;
 static _Thread_local GLuint tl_draw_fbo = 0;
 static _Thread_local GLuint tl_buf[12] = {0};
-static _Thread_local int    tl_in_swap = 0;
-static _Thread_local int    tl_in_fs_hook = 0;
+static _Thread_local EGLenum tl_bound_egl_api = EGL_OPENGL_ES_API;
+static _Thread_local GLint   tl_vp_x = 0, tl_vp_y = 0;
+static _Thread_local GLsizei tl_vp_w = 0, tl_vp_h = 0;
+static _Thread_local int     tl_vp_set = 0;
+static _Thread_local GLint   tl_fbo0_best_x = 0, tl_fbo0_best_y = 0;
+static _Thread_local GLsizei tl_fbo0_best_w = 0, tl_fbo0_best_h = 0;
+static _Thread_local uint64_t tl_fbo0_best_area = 0;
+static _Thread_local int     tl_fbo0_drawn = 0;
+static _Thread_local int     tl_in_swap = 0;
+static _Thread_local int     tl_in_fs_hook = 0;
+static _Thread_local int     tl_in_vk_gpa = 0;
 
 static const char *g_out_dir = NULL;
 static const char *g_ports_dir = NULL;
 static size_t g_ports_dir_len = 0;
 static int g_mali_strict = 0;
+static int g_allow_desktop_gl = 0;
 static GLint g_mali_max_tex_dim = 8192;
 static int g_env_checked = 0;
 static char g_comm[48] = "unknown";
 static int g_comm_loaded = 0;
 
-/* PM_MALI_STRICT=1 filtered extension string & indexed table caches */
+/* PM_MALI_STRICT=1 filtered extension string, indexed table & compressed format caches */
 static pthread_mutex_t g_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static const unsigned char *g_ext_raw_ptr = NULL;
 static char g_ext_filtered_buf[65536];
@@ -224,6 +285,10 @@ static const unsigned char *g_exti_ptrs[1024];
 static uint32_t g_exti_count = 0;
 static GLint g_exti_raw_num = -1;
 static uint32_t g_ext_masked_count = 0;
+static GLint g_comp_fmts[256];
+static uint32_t g_comp_fmts_count = 0;
+static GLint g_comp_fmts_raw_num = -1;
+static uint32_t g_comp_fmts_masked = 0;
 
 /* Real function pointer cache */
 static void *(*real_dlsym_fn)(void *, const char *) = NULL;
@@ -235,10 +300,13 @@ static FILE *(*real_fopen)(const char *, const char *) = NULL;
 static FILE *(*real_fopen64)(const char *, const char *) = NULL;
 
 static egl_proc_t (*real_eglGetProcAddress)(const char *) = NULL;
+static EGLBoolean (*real_eglBindAPI)(EGLenum) = NULL;
+static EGLBoolean (*real_eglQuerySurface)(EGLDisplay, EGLSurface, EGLint, EGLint *) = NULL;
 static EGLBoolean (*real_eglSwapBuffers)(EGLDisplay, EGLSurface) = NULL;
 static EGLBoolean (*real_eglSwapBuffersWithDamageKHR)(EGLDisplay, EGLSurface, const EGLint *, EGLint) = NULL;
 static EGLBoolean (*real_eglSwapBuffersWithDamageEXT)(EGLDisplay, EGLSurface, const EGLint *, EGLint) = NULL;
 
+static void (*real_glViewport)(GLint, GLint, GLsizei, GLsizei) = NULL;
 static void (*real_glDrawArrays)(GLenum, GLint, GLsizei) = NULL;
 static void (*real_glDrawElements)(GLenum, GLsizei, GLenum, const void *) = NULL;
 static void (*real_glDrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *) = NULL;
@@ -272,6 +340,17 @@ static void (*real_glLinkProgram)(GLuint) = NULL;
 static const unsigned char *(*real_glGetString)(GLenum) = NULL;
 static const unsigned char *(*real_glGetStringi)(GLenum, GLuint) = NULL;
 static void (*real_glGetIntegerv)(GLenum, GLint *) = NULL;
+
+/* Vulkan real function pointers (guarded to Khronos libvulkan.so loader only) */
+static pm_PFN_vkVoidFunction (*real_vkGetInstanceProcAddr)(pm_VkInstance, const char *) = NULL;
+static pm_PFN_vkVoidFunction (*real_vkGetDeviceProcAddr)(pm_VkDevice, const char *) = NULL;
+static pm_VkResult (*real_vkAllocateMemory)(pm_VkDevice, const pm_VkMemoryAllocateInfo *, const void *, pm_VkDeviceMemory *) = NULL;
+static void (*real_vkFreeMemory)(pm_VkDevice, pm_VkDeviceMemory, const void *) = NULL;
+static pm_VkResult (*real_vkQueuePresentKHR)(pm_VkQueue, const void *) = NULL;
+static void (*real_vkCmdDraw)(pm_VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) = NULL;
+static void (*real_vkCmdDrawIndexed)(pm_VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) = NULL;
+static void (*real_vkCmdDrawIndirect)(pm_VkCommandBuffer, uint64_t, uint64_t, uint32_t, uint32_t) = NULL;
+static void (*real_vkCmdDrawIndexedIndirect)(pm_VkCommandBuffer, uint64_t, uint64_t, uint32_t, uint32_t) = NULL;
 
 static void *get_real_dlsym(void) {
     void *(*fn)(void *, const char *) = __atomic_load_n(&real_dlsym_fn, __ATOMIC_ACQUIRE);
@@ -345,6 +424,8 @@ static void ensure_env_loaded(void) {
                 if (v >= 1024 && v <= 16384) g_mali_max_tex_dim = (GLint)v;
             }
         }
+        const char *adg = getenv("PM_ALLOW_DESKTOP_GL");
+        if (adg && strcmp(adg, "1") == 0) g_allow_desktop_gl = 1;
         __atomic_store_n(&g_env_checked, 1, __ATOMIC_RELEASE);
     }
 }
@@ -365,8 +446,50 @@ static int is_blocked_mali_ext(const char *ext) {
             strcasestr(ext, "dxt") != NULL ||
             strcasestr(ext, "bptc") != NULL ||
             strcasestr(ext, "rgtc") != NULL ||
+            strcasestr(ext, "latc") != NULL ||
             strcasestr(ext, "texture_compression_bc") != NULL);
 }
+
+static int is_blocked_mali_comp_fmt(GLint fmt) {
+    uint32_t u = (uint32_t)fmt;
+    /* S3TC / DXT1-5 & sRGB S3TC */
+    if ((u >= 0x83F0u && u <= 0x83F3u) || (u >= 0x8C4Cu && u <= 0x8C4Fu)) return 1;
+    /* RGTC (BC4/BC5) & LATC */
+    if ((u >= 0x8DBBu && u <= 0x8DBEu) || (u >= 0x8C70u && u <= 0x8C73u)) return 1;
+    /* BPTC (BC6H/BC7) */
+    if (u >= 0x8E8Cu && u <= 0x8E8Fu) return 1;
+    /* 3DFX FXT1 */
+    if (u == 0x86B0u || u == 0x86B1u) return 1;
+    return 0;
+}
+
+static int is_vulkan_loader_sym(void *real_p) {
+    if (!real_p) return 0;
+    Dl_info dli;
+    if (!dladdr(real_p, &dli) || !dli.dli_fname) return 0;
+    const char *slash = strrchr(dli.dli_fname, '/');
+    const char *base = slash ? slash + 1 : dli.dli_fname;
+    return (strcmp(base, "libvulkan.so") == 0 || strncmp(base, "libvulkan.so.", 13) == 0);
+}
+
+static void *resolve_vk_sym(const char *name, void *self_fn) {
+    void *p = raw_dlsym(RTLD_NEXT, name);
+    if (p && p != self_fn && is_vulkan_loader_sym(p)) return p;
+    void *h = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) h = dlopen("libvulkan.so", RTLD_LAZY | RTLD_NOLOAD);
+    if (h) {
+        p = raw_dlsym(h, name);
+        if (p && p != self_fn) return p;
+    }
+    return NULL;
+}
+
+#define RESOLVE_VK(fn) do { \
+    if (!__atomic_load_n(&real_##fn, __ATOMIC_ACQUIRE)) { \
+        void *_p = resolve_vk_sym(#fn, (void *)&fn); \
+        if (_p) __atomic_store_n(&real_##fn, _p, __ATOMIC_RELEASE); \
+    } \
+} while (0)
 
 static int64_t monotonic_ns(void) {
     struct timespec ts;
@@ -451,9 +574,10 @@ static void record_tex_compat(GLenum internalfmt, GLsizei w, GLsizei h) {
     }
 }
 
-/* ---- Hash map for GL object byte accounting (linear probing + backward-shift delete) ---- */
+/* ---- Hash map for GL/Vulkan object byte accounting (linear probing + backward-shift delete) ---- */
 
-static uint32_t obj_hash(uint64_t k) {
+static uint32_t obj_hash_key(uint32_t kind, uint64_t k) {
+    k ^= (uint64_t)kind * 0x9e3779b97f4a7c15ULL;
     k ^= k >> 33;
     k *= 0xff51afd7ed558ccdULL;
     k ^= k >> 33;
@@ -463,34 +587,36 @@ static uint32_t obj_hash(uint64_t k) {
 static uint64_t *kind_total_ptr(uint32_t kind) {
     if (kind == KIND_TEX) return &g_tex_bytes;
     if (kind == KIND_BUF) return &g_buf_bytes;
+    if (kind == KIND_VK_MEM) return &g_vk_bytes;
     return &g_rb_bytes;
 }
 
 static void update_peak_locked(void) {
-    uint64_t tot = g_tex_bytes + g_buf_bytes + g_rb_bytes;
+    if (g_vk_bytes > g_vk_vram_peak) g_vk_vram_peak = g_vk_bytes;
+    uint64_t tot = g_tex_bytes + g_buf_bytes + g_rb_bytes + g_vk_bytes;
     if (tot > g_vram_peak) g_vram_peak = tot;
 }
 
-static void obj_set_bytes(uint32_t kind, GLuint id, uint64_t bytes, int is_mip_add) {
+static void obj_set_bytes(uint32_t kind, uint64_t id, uint64_t bytes, int is_mip_add) {
     if (id == 0) return;
-    uint64_t key = ((uint64_t)kind << 32) | (uint64_t)id;
     pthread_mutex_lock(&g_obj_lock);
-    uint32_t idx = obj_hash(key);
+    uint32_t idx = obj_hash_key(kind, id);
     uint64_t *tot = kind_total_ptr(kind);
     for (uint32_t probe = 0; probe < OBJ_MAP_CAP; probe++) {
         uint32_t s = (idx + probe) & OBJ_MAP_MASK;
         if (!g_obj_map[s].used) {
-            g_obj_map[s].key = key;
+            g_obj_map[s].key = id;
             g_obj_map[s].bytes = bytes;
             g_obj_map[s].base_bytes = is_mip_add ? 0 : bytes;
             g_obj_map[s].used = 1;
+            g_obj_map[s].kind = (uint8_t)kind;
             g_obj_map[s].has_mips = (uint8_t)(is_mip_add ? 1 : 0);
             *tot += bytes;
             update_peak_locked();
             pthread_mutex_unlock(&g_obj_lock);
             return;
         }
-        if (g_obj_map[s].key == key) {
+        if (g_obj_map[s].kind == (uint8_t)kind && g_obj_map[s].key == id) {
             uint64_t old = g_obj_map[s].bytes;
             uint64_t next;
             if (is_mip_add) {
@@ -516,13 +642,12 @@ static void obj_set_bytes(uint32_t kind, GLuint id, uint64_t bytes, int is_mip_a
 
 static void obj_mark_mipmap(GLuint id) {
     if (id == 0) return;
-    uint64_t key = ((uint64_t)KIND_TEX << 32) | (uint64_t)id;
     pthread_mutex_lock(&g_obj_lock);
-    uint32_t idx = obj_hash(key);
+    uint32_t idx = obj_hash_key(KIND_TEX, (uint64_t)id);
     for (uint32_t probe = 0; probe < OBJ_MAP_CAP; probe++) {
         uint32_t s = (idx + probe) & OBJ_MAP_MASK;
         if (!g_obj_map[s].used) break;
-        if (g_obj_map[s].key == key) {
+        if (g_obj_map[s].kind == (uint8_t)KIND_TEX && g_obj_map[s].key == (uint64_t)id) {
             if (!g_obj_map[s].has_mips && g_obj_map[s].base_bytes > 0) {
                 uint64_t extra = g_obj_map[s].base_bytes / 3u;
                 g_obj_map[s].bytes += extra;
@@ -536,21 +661,20 @@ static void obj_mark_mipmap(GLuint id) {
     pthread_mutex_unlock(&g_obj_lock);
 }
 
-static void obj_delete_one_locked(uint32_t kind, GLuint id) {
+static void obj_delete_one_locked(uint32_t kind, uint64_t id) {
     if (id == 0) return;
-    uint64_t key = ((uint64_t)kind << 32) | (uint64_t)id;
-    uint32_t idx = obj_hash(key);
+    uint32_t idx = obj_hash_key(kind, id);
     uint64_t *tot = kind_total_ptr(kind);
     for (uint32_t probe = 0; probe < OBJ_MAP_CAP; probe++) {
         uint32_t s = (idx + probe) & OBJ_MAP_MASK;
         if (!g_obj_map[s].used) return;
-        if (g_obj_map[s].key == key) {
+        if (g_obj_map[s].kind == (uint8_t)kind && g_obj_map[s].key == id) {
             if (*tot >= g_obj_map[s].bytes) *tot -= g_obj_map[s].bytes; else *tot = 0;
             uint32_t hole = s;
             for (uint32_t step = 1; step < OBJ_MAP_CAP; step++) {
                 uint32_t cur = (s + step) & OBJ_MAP_MASK;
                 if (!g_obj_map[cur].used) break;
-                uint32_t home = obj_hash(g_obj_map[cur].key);
+                uint32_t home = obj_hash_key(g_obj_map[cur].kind, g_obj_map[cur].key);
                 uint32_t dist_cur  = (cur - home) & OBJ_MAP_MASK;
                 uint32_t dist_hole = (cur - hole) & OBJ_MAP_MASK;
                 if (dist_cur >= dist_hole) {
@@ -559,6 +683,7 @@ static void obj_delete_one_locked(uint32_t kind, GLuint id) {
                 }
             }
             g_obj_map[hole].used = 0;
+            g_obj_map[hole].kind = 0;
             g_obj_map[hole].key = 0;
             g_obj_map[hole].bytes = 0;
             return;
@@ -566,10 +691,17 @@ static void obj_delete_one_locked(uint32_t kind, GLuint id) {
     }
 }
 
+static void obj_delete_one(uint32_t kind, uint64_t id) {
+    if (id == 0) return;
+    pthread_mutex_lock(&g_obj_lock);
+    obj_delete_one_locked(kind, id);
+    pthread_mutex_unlock(&g_obj_lock);
+}
+
 static void obj_delete_many(uint32_t kind, GLsizei n, const GLuint *ids) {
     if (n <= 0 || !ids) return;
     pthread_mutex_lock(&g_obj_lock);
-    for (GLsizei i = 0; i < n; i++) obj_delete_one_locked(kind, ids[i]);
+    for (GLsizei i = 0; i < n; i++) obj_delete_one_locked(kind, (uint64_t)ids[i]);
     pthread_mutex_unlock(&g_obj_lock);
 }
 
@@ -827,19 +959,34 @@ static void write_json_str(FILE *fp, const char *s) {
     fputc('"', fp);
 }
 
+static void check_gl_version_str(const char *ver) {
+    if (!ver || !ver[0]) return;
+    pthread_mutex_lock(&g_ext_lock);
+    if (g_gl_version_str[0] == '\0') safe_copy(g_gl_version_str, sizeof(g_gl_version_str), ver);
+    pthread_mutex_unlock(&g_ext_lock);
+    if (strncmp(ver, "OpenGL ES", 9) != 0) {
+        __atomic_store_n(&g_desktop_gl_context, 1, __ATOMIC_RELAXED);
+    }
+}
+
 static void flush_stats_locked(void) {
-    if (!g_out_dir || g_frames == 0) return;
+    uint64_t d_gl_rej_chk = __atomic_load_n(&g_desktop_gl_rejected, __ATOMIC_RELAXED);
+    int d_gl_ctx_chk = __atomic_load_n(&g_desktop_gl_context, __ATOMIC_RELAXED);
+    if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk)) return;
     load_comm_once();
 
-    uint64_t tex_b, buf_b, rb_b, peak_b;
+    uint64_t tex_b, buf_b, rb_b, vk_b, vk_peak_b, peak_b;
     pthread_mutex_lock(&g_obj_lock);
     tex_b = g_tex_bytes;
     buf_b = g_buf_bytes;
     rb_b  = g_rb_bytes;
+    vk_b  = g_vk_bytes;
+    vk_peak_b = g_vk_vram_peak;
     peak_b = g_vram_peak;
     pthread_mutex_unlock(&g_obj_lock);
-    uint64_t cur_b = tex_b + buf_b + rb_b;
+    uint64_t cur_b = tex_b + buf_b + rb_b + vk_b;
     if (cur_b > peak_b) peak_b = cur_b;
+    if (vk_b > vk_peak_b) vk_peak_b = vk_b;
 
     uint64_t rec_d_sum = 0, rec_d_max = 0, rec_f_sum = 0, rec_f_max = 0, rec_s_sum = 0, rec_s_max = 0;
     for (uint32_t i = 0; i < g_recent_count; i++) {
@@ -850,9 +997,10 @@ static void flush_stats_locked(void) {
         rec_s_sum += g_recent_stalls[i];
         if (g_recent_stalls[i] > rec_s_max) rec_s_max = g_recent_stalls[i];
     }
-    double d_avg = (double)g_draws_total / (double)g_frames;
-    double f_avg = (double)g_fbos_total / (double)g_frames;
-    double s_avg = (double)g_stalls_total / (double)g_frames;
+    double denom = (g_frames > 0) ? (double)g_frames : 1.0;
+    double d_avg = (double)g_draws_total / denom;
+    double f_avg = (double)g_fbos_total / denom;
+    double s_avg = (double)g_stalls_total / denom;
     double rd_avg = g_recent_count ? ((double)rec_d_sum / (double)g_recent_count) : d_avg;
     double rf_avg = g_recent_count ? ((double)rec_f_sum / (double)g_recent_count) : f_avg;
     double rs_avg = g_recent_count ? ((double)rec_s_sum / (double)g_recent_count) : s_avg;
@@ -861,12 +1009,22 @@ static void flush_stats_locked(void) {
     uint64_t d_s3tc    = __atomic_load_n(&g_desktop_tex_s3tc, __ATOMIC_RELAXED);
     uint64_t d_bptc    = __atomic_load_n(&g_desktop_tex_bptc, __ATOMIC_RELAXED);
     uint64_t d_rgtc    = __atomic_load_n(&g_desktop_tex_rgtc, __ATOMIC_RELAXED);
+    uint64_t d_gl_api  = __atomic_load_n(&g_desktop_gl_api_calls, __ATOMIC_RELAXED);
+    uint64_t d_gl_rej  = __atomic_load_n(&g_desktop_gl_rejected, __ATOMIC_RELAXED);
+    int      d_gl_ctx  = __atomic_load_n(&g_desktop_gl_context, __ATOMIC_RELAXED);
     uint64_t rp_tot    = __atomic_load_n(&g_readpixels_total, __ATOMIC_RELAXED);
     uint64_t gf_tot    = __atomic_load_n(&g_glfinish_total, __ATOMIC_RELAXED);
     uint64_t sh_tot    = __atomic_load_n(&g_shaders_compiled_total, __ATOMIC_RELAXED);
     uint64_t pr_tot    = __atomic_load_n(&g_programs_linked_total, __ATOMIC_RELAXED);
     uint64_t sh_late   = __atomic_load_n(&g_late_shader_compiles, __ATOMIC_RELAXED);
     uint64_t pr_late   = __atomic_load_n(&g_late_program_links, __ATOMIC_RELAXED);
+
+    char gl_ver_copy[64];
+    pthread_mutex_lock(&g_ext_lock);
+    safe_copy(gl_ver_copy, sizeof(gl_ver_copy), g_gl_version_str);
+    uint32_t masked_exts = g_ext_masked_count;
+    uint32_t masked_cfmt = g_comp_fmts_masked;
+    pthread_mutex_unlock(&g_ext_lock);
 
     char tmp_path[512], dst_path[512];
     pid_t pid = getpid();
@@ -888,11 +1046,14 @@ static void flush_stats_locked(void) {
         "\"recent_pipeline_stalls_avg\":%.2f,\"recent_pipeline_stalls_max\":%llu,"
         "\"readpixels_total\":%llu,\"glfinish_total\":%llu,"
         "\"max_tex_dim\":%u,\"desktop_tex_s3tc\":%llu,\"desktop_tex_bptc\":%llu,\"desktop_tex_rgtc\":%llu,"
+        "\"desktop_gl_context\":%s,\"desktop_gl_api_calls\":%llu,\"desktop_gl_rejected\":%llu,"
         "\"shaders_compiled_total\":%llu,\"programs_linked_total\":%llu,"
         "\"late_shader_compiles\":%llu,\"late_program_links\":%llu,"
-        "\"mali_strict\":%s,\"mali_masked_exts\":%u,"
+        "\"mali_strict\":%s,\"mali_masked_exts\":%u,\"mali_masked_comp_fmts\":%u,"
+        "\"surface_w\":%d,\"surface_h\":%d,\"fbo0_vp\":[%d,%d,%d,%d],"
         "\"uma_vram_mb\":%.1f,\"uma_vram_peak_mb\":%.1f,"
-        "\"tex_mb\":%.1f,\"buf_mb\":%.1f,\"rb_mb\":%.1f",
+        "\"tex_mb\":%.1f,\"buf_mb\":%.1f,\"rb_mb\":%.1f,"
+        "\"vk_active\":%s,\"vk_frames\":%llu,\"vk_vram_mb\":%.1f,\"vk_vram_peak_mb\":%.1f",
         (int)pid, g_comm, (unsigned long long)g_frames,
         (unsigned long long)g_draws_total, d_avg, (unsigned long long)g_draws_max,
         rd_avg, (unsigned long long)rec_d_max,
@@ -902,12 +1063,59 @@ static void flush_stats_locked(void) {
         rs_avg, (unsigned long long)rec_s_max,
         (unsigned long long)rp_tot, (unsigned long long)gf_tot,
         max_dim, (unsigned long long)d_s3tc, (unsigned long long)d_bptc, (unsigned long long)d_rgtc,
+        d_gl_ctx ? "true" : "false", (unsigned long long)d_gl_api, (unsigned long long)d_gl_rej,
         (unsigned long long)sh_tot, (unsigned long long)pr_tot,
         (unsigned long long)sh_late, (unsigned long long)pr_late,
-        g_mali_strict ? "true" : "false", g_ext_masked_count,
+        g_mali_strict ? "true" : "false", masked_exts, masked_cfmt,
+        (int)g_surf_w, (int)g_surf_h,
+        g_fbo0_vp_valid ? (int)g_fbo0_vp_x : 0,
+        g_fbo0_vp_valid ? (int)g_fbo0_vp_y : 0,
+        g_fbo0_vp_valid ? (int)g_fbo0_vp_w : 0,
+        g_fbo0_vp_valid ? (int)g_fbo0_vp_h : 0,
         (double)cur_b / 1048576.0, (double)peak_b / 1048576.0,
-        (double)tex_b / 1048576.0, (double)buf_b / 1048576.0, (double)rb_b / 1048576.0
+        (double)tex_b / 1048576.0, (double)buf_b / 1048576.0, (double)rb_b / 1048576.0,
+        (g_vk_frames > 0 || vk_peak_b > 0) ? "true" : "false", (unsigned long long)g_vk_frames,
+        (double)vk_b / 1048576.0, (double)vk_peak_b / 1048576.0
     );
+
+    if (gl_ver_copy[0] != '\0') {
+        fputs(",\"gl_version\":", fp);
+        write_json_str(fp, gl_ver_copy);
+    }
+
+    if (g_vk_ft_count > 0) {
+        double sorted[VK_FT_WIN];
+        double sum_ft = 0.0;
+        for (uint32_t i = 0; i < g_vk_ft_count; i++) {
+            double v = g_vk_ft_ms[i];
+            sum_ft += v;
+            uint32_t j = i;
+            while (j > 0 && sorted[j - 1] > v) {
+                sorted[j] = sorted[j - 1];
+                j--;
+            }
+            sorted[j] = v;
+        }
+        double ft_avg = sum_ft / (double)g_vk_ft_count;
+        uint32_t p99_idx = (uint32_t)((double)g_vk_ft_count * 0.99);
+        if (p99_idx >= g_vk_ft_count) p99_idx = g_vk_ft_count - 1u;
+        double ft_p99 = sorted[p99_idx];
+        double ft_max = sorted[g_vk_ft_count - 1u];
+        uint32_t last_idx = (g_vk_ft_idx + VK_FT_WIN - 1u) % VK_FT_WIN;
+        double ft_last = g_vk_ft_ms[last_idx];
+        double fps_avg = (ft_avg > 0.05) ? (1000.0 / ft_avg) : 0.0;
+        double fps_min = (ft_max > 0.05) ? (1000.0 / ft_max) : 0.0;
+        double fps_p1  = (ft_p99 > 0.05) ? (1000.0 / ft_p99) : 0.0;
+        double fps_max = (sorted[0] > 0.05) ? (1000.0 / sorted[0]) : 0.0;
+        double fps_last = (ft_last > 0.05) ? (1000.0 / ft_last) : 0.0;
+        fprintf(
+            fp,
+            ",\"vk_fps_samples\":%u,\"vk_fps_avg\":%.1f,\"vk_fps_min\":%.1f,"
+            "\"vk_fps_p1_low\":%.1f,\"vk_fps_max\":%.1f,\"vk_fps_last\":%.1f,"
+            "\"vk_frametime_avg_ms\":%.2f,\"vk_frametime_p99_ms\":%.2f",
+            g_vk_ft_count, fps_avg, fps_min, fps_p1, fps_max, fps_last, ft_avg, ft_p99
+        );
+    }
 
     pthread_mutex_lock(&g_enoent_lock);
     fprintf(fp, ",\"enoent_ports_total\":%llu,\"enoent_case_mismatches\":[", (unsigned long long)g_enoent_ports_total);
@@ -941,15 +1149,39 @@ static void flush_stats_locked(void) {
     rename(tmp_path, dst_path);
 }
 
-static void on_frame_swap(void) {
+static void on_frame_swap_ex(int is_vk, int32_t surf_w, int32_t surf_h, int vp_valid, int32_t vpx, int32_t vpy, int32_t vpw, int32_t vph) {
     if (!stats_enabled()) return;
     uint64_t draws  = __atomic_exchange_n(&g_frame_draws, 0, __ATOMIC_RELAXED);
     uint64_t fbos   = __atomic_exchange_n(&g_frame_fbos, 0, __ATOMIC_RELAXED);
     uint64_t stalls = __atomic_exchange_n(&g_frame_stalls, 0, __ATOMIC_RELAXED);
+    int64_t now = monotonic_ns();
 
     pthread_mutex_lock(&g_stat_lock);
     g_frames++;
     __atomic_store_n(&g_frames_atomic, g_frames, __ATOMIC_RELAXED);
+    if (is_vk) {
+        g_vk_frames++;
+        if (g_vk_last_present_ns > 0 && now > g_vk_last_present_ns) {
+            double dt_ms = (double)(now - g_vk_last_present_ns) / 1000000.0;
+            if (dt_ms >= 0.2 && dt_ms <= 5000.0) {
+                g_vk_ft_ms[g_vk_ft_idx] = dt_ms;
+                g_vk_ft_idx = (g_vk_ft_idx + 1u) % VK_FT_WIN;
+                if (g_vk_ft_count < VK_FT_WIN) g_vk_ft_count++;
+            }
+        }
+        g_vk_last_present_ns = now;
+    } else if (surf_w > 0 && surf_h > 0) {
+        g_surf_w = surf_w;
+        g_surf_h = surf_h;
+        if (vp_valid && vpw > 0 && vph > 0) {
+            g_fbo0_vp_x = vpx;
+            g_fbo0_vp_y = vpy;
+            g_fbo0_vp_w = vpw;
+            g_fbo0_vp_h = vph;
+            g_fbo0_vp_valid = 1;
+        }
+    }
+
     g_draws_total += draws;
     if (draws > g_draws_max) g_draws_max = draws;
     g_fbos_total += fbos;
@@ -963,7 +1195,6 @@ static void on_frame_swap(void) {
     g_recent_idx = (g_recent_idx + 1u) % RECENT_WIN;
     if (g_recent_count < RECENT_WIN) g_recent_count++;
 
-    int64_t now = monotonic_ns();
     if (g_frames == 1 || (now - g_last_flush_ns) >= 400000000LL) {
         g_last_flush_ns = now;
         flush_stats_locked();
@@ -973,7 +1204,9 @@ static void on_frame_swap(void) {
 
 __attribute__((destructor))
 static void pm_glstats_fini(void) {
-    if (g_out_dir && g_frames > 0) {
+    uint64_t d_gl_rej = __atomic_load_n(&g_desktop_gl_rejected, __ATOMIC_RELAXED);
+    int d_gl_ctx = __atomic_load_n(&g_desktop_gl_context, __ATOMIC_RELAXED);
+    if (g_out_dir && (g_frames > 0 || d_gl_rej > 0 || d_gl_ctx)) {
         pthread_mutex_lock(&g_stat_lock);
         flush_stats_locked();
         pthread_mutex_unlock(&g_stat_lock);
@@ -1060,57 +1293,83 @@ FILE *fopen64(const char *pathname, const char *mode) {
 
 /* ---- Exported GLES / EGL hooks ---- */
 
+static inline void record_gl_draw_call(void) {
+    if (!stats_enabled()) return;
+    __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (tl_draw_fbo == 0 && tl_vp_set && tl_vp_w > 0 && tl_vp_h > 0) {
+        uint64_t area = (uint64_t)tl_vp_w * (uint64_t)tl_vp_h;
+        if (!tl_fbo0_drawn || area >= tl_fbo0_best_area) {
+            tl_fbo0_best_x = tl_vp_x;
+            tl_fbo0_best_y = tl_vp_y;
+            tl_fbo0_best_w = tl_vp_w;
+            tl_fbo0_best_h = tl_vp_h;
+            tl_fbo0_best_area = area;
+            tl_fbo0_drawn = 1;
+        }
+    }
+}
+
+void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    RESOLVE_GLES(glViewport);
+    tl_vp_x = x;
+    tl_vp_y = y;
+    tl_vp_w = width;
+    tl_vp_h = height;
+    tl_vp_set = 1;
+    if (real_glViewport) real_glViewport(x, y, width, height);
+}
+
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     RESOLVE_GLES(glDrawArrays);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawArrays) real_glDrawArrays(mode, first, count);
 }
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
     RESOLVE_GLES(glDrawElements);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawElements) real_glDrawElements(mode, count, type, indices);
 }
 
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
     RESOLVE_GLES(glDrawRangeElements);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawRangeElements) real_glDrawRangeElements(mode, start, end, count, type, indices);
 }
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
     RESOLVE_GLES(glDrawArraysInstanced);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawArraysInstanced) real_glDrawArraysInstanced(mode, first, count, instancecount);
 }
 
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount) {
     RESOLVE_GLES(glDrawElementsInstanced);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawElementsInstanced) real_glDrawElementsInstanced(mode, count, type, indices, instancecount);
 }
 
 void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint basevertex) {
     RESOLVE_GLES(glDrawElementsBaseVertex);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawElementsBaseVertex) real_glDrawElementsBaseVertex(mode, count, type, indices, basevertex);
 }
 
 void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount, GLint basevertex) {
     RESOLVE_GLES(glDrawElementsInstancedBaseVertex);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawElementsInstancedBaseVertex) real_glDrawElementsInstancedBaseVertex(mode, count, type, indices, instancecount, basevertex);
 }
 
 void glDrawArraysIndirect(GLenum mode, const void *indirect) {
     RESOLVE_GLES(glDrawArraysIndirect);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawArraysIndirect) real_glDrawArraysIndirect(mode, indirect);
 }
 
 void glDrawElementsIndirect(GLenum mode, GLenum type, const void *indirect) {
     RESOLVE_GLES(glDrawElementsIndirect);
-    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    record_gl_draw_call();
     if (real_glDrawElementsIndirect) real_glDrawElementsIndirect(mode, type, indirect);
 }
 
@@ -1181,11 +1440,46 @@ static void refresh_exti_cache_locked(void) {
     if (masked > g_ext_masked_count) g_ext_masked_count = masked;
 }
 
+static void refresh_comp_fmts_cache_locked(void) {
+    RESOLVE_GLES(glGetIntegerv);
+    if (!real_glGetIntegerv) return;
+    GLint raw_num = 0;
+    real_glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &raw_num);
+    if (raw_num < 0) raw_num = 0;
+    if (raw_num == g_comp_fmts_raw_num && g_comp_fmts_raw_num >= 0) return;
+
+    g_comp_fmts_raw_num = raw_num;
+    g_comp_fmts_count = 0;
+    uint32_t masked = 0;
+    if (raw_num > 0) {
+        GLint stack_buf[256];
+        GLint *buf = stack_buf;
+        if (raw_num > 256) {
+            buf = (GLint *)malloc((size_t)raw_num * sizeof(GLint));
+            if (!buf) return;
+        }
+        real_glGetIntegerv(GL_COMPRESSED_TEXTURE_FORMATS, buf);
+        for (GLint i = 0; i < raw_num; i++) {
+            if (is_blocked_mali_comp_fmt(buf[i])) {
+                masked++;
+                continue;
+            }
+            if (g_comp_fmts_count < 256u) g_comp_fmts[g_comp_fmts_count++] = buf[i];
+        }
+        if (buf != stack_buf) free(buf);
+    }
+    if (masked > g_comp_fmts_masked) g_comp_fmts_masked = masked;
+}
+
 const unsigned char *glGetString(GLenum name) {
     RESOLVE_GLES(glGetString);
     if (!real_glGetString) return NULL;
     const unsigned char *raw = real_glGetString(name);
     ensure_env_loaded();
+    if (name == GL_VERSION && raw) {
+        check_gl_version_str((const char *)raw);
+        return raw;
+    }
     if (!g_mali_strict || name != GL_EXTENSIONS || !raw) return raw;
 
     pthread_mutex_lock(&g_ext_lock);
@@ -1237,15 +1531,33 @@ const unsigned char *glGetStringi(GLenum name, GLuint index) {
 void glGetIntegerv(GLenum pname, GLint *data) {
     RESOLVE_GLES(glGetIntegerv);
     if (!real_glGetIntegerv) return;
-    real_glGetIntegerv(pname, data);
     ensure_env_loaded();
-    if (!g_mali_strict || !data) return;
-    if (pname == GL_NUM_EXTENSIONS) {
-        pthread_mutex_lock(&g_ext_lock);
-        refresh_exti_cache_locked();
-        *data = (GLint)g_exti_count;
-        pthread_mutex_unlock(&g_ext_lock);
-    } else if (pname == GL_MAX_TEXTURE_SIZE || pname == GL_MAX_RENDERBUFFER_SIZE || pname == GL_MAX_CUBE_MAP_TEXTURE_SIZE) {
+    if (g_mali_strict && data) {
+        if (pname == GL_NUM_EXTENSIONS) {
+            pthread_mutex_lock(&g_ext_lock);
+            refresh_exti_cache_locked();
+            *data = (GLint)g_exti_count;
+            pthread_mutex_unlock(&g_ext_lock);
+            return;
+        }
+        if (pname == GL_NUM_COMPRESSED_TEXTURE_FORMATS) {
+            pthread_mutex_lock(&g_ext_lock);
+            refresh_comp_fmts_cache_locked();
+            *data = (GLint)g_comp_fmts_count;
+            pthread_mutex_unlock(&g_ext_lock);
+            return;
+        }
+        if (pname == GL_COMPRESSED_TEXTURE_FORMATS) {
+            pthread_mutex_lock(&g_ext_lock);
+            refresh_comp_fmts_cache_locked();
+            for (uint32_t i = 0; i < g_comp_fmts_count; i++) data[i] = g_comp_fmts[i];
+            pthread_mutex_unlock(&g_ext_lock);
+            return;
+        }
+    }
+    real_glGetIntegerv(pname, data);
+    if (g_mali_strict && data &&
+        (pname == GL_MAX_TEXTURE_SIZE || pname == GL_MAX_RENDERBUFFER_SIZE || pname == GL_MAX_CUBE_MAP_TEXTURE_SIZE)) {
         if (*data > g_mali_max_tex_dim) *data = g_mali_max_tex_dim;
     }
 }
@@ -1432,11 +1744,52 @@ void glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {
     if (real_glDeleteRenderbuffers) real_glDeleteRenderbuffers(n, renderbuffers);
 }
 
+EGLBoolean eglBindAPI(EGLenum api) {
+    RESOLVE_EGL(eglBindAPI);
+    ensure_env_loaded();
+    if (api == EGL_OPENGL_API) {
+        __atomic_fetch_add(&g_desktop_gl_api_calls, 1, __ATOMIC_RELAXED);
+        if (g_mali_strict && !g_allow_desktop_gl) {
+            __atomic_fetch_add(&g_desktop_gl_rejected, 1, __ATOMIC_RELAXED);
+            return EGL_FALSE;
+        }
+    }
+    EGLBoolean ok = real_eglBindAPI ? real_eglBindAPI(api) : EGL_FALSE;
+    if (ok) tl_bound_egl_api = api;
+    return ok;
+}
+
+static void on_egl_swap(EGLDisplay dpy, EGLSurface surface) {
+    if (!stats_enabled()) return;
+    if (!__atomic_exchange_n(&g_gl_version_probed, 1, __ATOMIC_RELAXED)) {
+        if (tl_bound_egl_api == EGL_OPENGL_API) {
+            __atomic_store_n(&g_desktop_gl_context, 1, __ATOMIC_RELAXED);
+        }
+        RESOLVE_GLES(glGetString);
+        if (real_glGetString) {
+            const unsigned char *ver = real_glGetString(GL_VERSION);
+            if (ver) check_gl_version_str((const char *)ver);
+        }
+    }
+    EGLint sw = 0, sh = 0;
+    if (!__atomic_load_n(&real_eglQuerySurface, __ATOMIC_ACQUIRE)) {
+        void *_p = resolve_egl_sym("eglQuerySurface", NULL);
+        if (_p) __atomic_store_n(&real_eglQuerySurface, _p, __ATOMIC_RELEASE);
+    }
+    if (real_eglQuerySurface && dpy && surface) {
+        real_eglQuerySurface(dpy, surface, EGL_WIDTH, &sw);
+        real_eglQuerySurface(dpy, surface, EGL_HEIGHT, &sh);
+    }
+    on_frame_swap_ex(0, sw, sh, tl_fbo0_drawn, tl_fbo0_best_x, tl_fbo0_best_y, tl_fbo0_best_w, tl_fbo0_best_h);
+    tl_fbo0_drawn = 0;
+    tl_fbo0_best_area = 0;
+}
+
 EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     RESOLVE_EGL(eglSwapBuffers);
     if (!tl_in_swap) {
         tl_in_swap = 1;
-        on_frame_swap();
+        on_egl_swap(dpy, surface);
         EGLBoolean ok = real_eglSwapBuffers ? real_eglSwapBuffers(dpy, surface) : 0;
         tl_in_swap = 0;
         return ok;
@@ -1448,7 +1801,7 @@ EGLBoolean eglSwapBuffersWithDamageKHR(EGLDisplay dpy, EGLSurface surface, const
     RESOLVE_EGL(eglSwapBuffersWithDamageKHR);
     if (!tl_in_swap) {
         tl_in_swap = 1;
-        on_frame_swap();
+        on_egl_swap(dpy, surface);
         EGLBoolean ok = real_eglSwapBuffersWithDamageKHR ? real_eglSwapBuffersWithDamageKHR(dpy, surface, rects, n_rects) : 0;
         tl_in_swap = 0;
         return ok;
@@ -1460,12 +1813,113 @@ EGLBoolean eglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, const
     RESOLVE_EGL(eglSwapBuffersWithDamageEXT);
     if (!tl_in_swap) {
         tl_in_swap = 1;
-        on_frame_swap();
+        on_egl_swap(dpy, surface);
         EGLBoolean ok = real_eglSwapBuffersWithDamageEXT ? real_eglSwapBuffersWithDamageEXT(dpy, surface, rects, n_rects) : 0;
         tl_in_swap = 0;
         return ok;
     }
     return real_eglSwapBuffersWithDamageEXT ? real_eglSwapBuffersWithDamageEXT(dpy, surface, rects, n_rects) : 0;
+}
+
+/* ---- Lightweight Vulkan telemetry hooks (libvulkan.so loader only, zero ICD interference) ---- */
+
+pm_VkResult vkAllocateMemory(pm_VkDevice device, const pm_VkMemoryAllocateInfo *pAllocateInfo, const void *pAllocator, pm_VkDeviceMemory *pMemory) {
+    RESOLVE_VK(vkAllocateMemory);
+    if (!real_vkAllocateMemory) return -1;
+    pm_VkResult res = real_vkAllocateMemory(device, pAllocateInfo, pAllocator, pMemory);
+    if (res == 0 && stats_enabled() && pAllocateInfo && pMemory && *pMemory != 0) {
+        obj_set_bytes(KIND_VK_MEM, *pMemory, pAllocateInfo->allocationSize, 0);
+    }
+    return res;
+}
+
+void vkFreeMemory(pm_VkDevice device, pm_VkDeviceMemory memory, const void *pAllocator) {
+    RESOLVE_VK(vkFreeMemory);
+    if (stats_enabled() && memory != 0) {
+        obj_delete_one(KIND_VK_MEM, memory);
+    }
+    if (real_vkFreeMemory) real_vkFreeMemory(device, memory, pAllocator);
+}
+
+pm_VkResult vkQueuePresentKHR(pm_VkQueue queue, const void *pPresentInfo) {
+    RESOLVE_VK(vkQueuePresentKHR);
+    if (!real_vkQueuePresentKHR) return -1;
+    pm_VkResult res = real_vkQueuePresentKHR(queue, pPresentInfo);
+    if (!tl_in_swap) {
+        tl_in_swap = 1;
+        on_frame_swap_ex(1, 0, 0, 0, 0, 0, 0, 0);
+        tl_in_swap = 0;
+    }
+    return res;
+}
+
+void vkCmdDraw(pm_VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    RESOLVE_VK(vkCmdDraw);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdDraw) real_vkCmdDraw(cb, vc, ic, fv, fi);
+}
+
+void vkCmdDrawIndexed(pm_VkCommandBuffer cb, uint32_t idx_cnt, uint32_t ic, uint32_t fi, int32_t vo, uint32_t finst) {
+    RESOLVE_VK(vkCmdDrawIndexed);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdDrawIndexed) real_vkCmdDrawIndexed(cb, idx_cnt, ic, fi, vo, finst);
+}
+
+void vkCmdDrawIndirect(pm_VkCommandBuffer cb, uint64_t buf, uint64_t off, uint32_t dc, uint32_t stride) {
+    RESOLVE_VK(vkCmdDrawIndirect);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdDrawIndirect) real_vkCmdDrawIndirect(cb, buf, off, dc, stride);
+}
+
+void vkCmdDrawIndexedIndirect(pm_VkCommandBuffer cb, uint64_t buf, uint64_t off, uint32_t dc, uint32_t stride) {
+    RESOLVE_VK(vkCmdDrawIndexedIndirect);
+    if (stats_enabled()) __atomic_fetch_add(&g_frame_draws, 1, __ATOMIC_RELAXED);
+    if (real_vkCmdDrawIndexedIndirect) real_vkCmdDrawIndexedIndirect(cb, buf, off, dc, stride);
+}
+
+pm_PFN_vkVoidFunction vkGetDeviceProcAddr(pm_VkDevice device, const char *pName);
+pm_PFN_vkVoidFunction vkGetInstanceProcAddr(pm_VkInstance instance, const char *pName);
+
+#define HOOK_VK_PROC(fn) do { \
+    if (strcmp(pName, #fn) == 0) { \
+        if (real_p != (void *)&fn) __atomic_store_n(&real_##fn, real_p, __ATOMIC_RELEASE); \
+        return (pm_PFN_vkVoidFunction)&fn; \
+    } \
+} while (0)
+
+static pm_PFN_vkVoidFunction intercept_vk_proc(const char *pName, void *real_p) {
+    if (!pName || !real_p || !stats_enabled()) return (pm_PFN_vkVoidFunction)real_p;
+    HOOK_VK_PROC(vkGetDeviceProcAddr);
+    HOOK_VK_PROC(vkAllocateMemory);
+    HOOK_VK_PROC(vkFreeMemory);
+    HOOK_VK_PROC(vkQueuePresentKHR);
+    HOOK_VK_PROC(vkCmdDraw);
+    HOOK_VK_PROC(vkCmdDrawIndexed);
+    HOOK_VK_PROC(vkCmdDrawIndirect);
+    HOOK_VK_PROC(vkCmdDrawIndexedIndirect);
+    return (pm_PFN_vkVoidFunction)real_p;
+}
+
+pm_PFN_vkVoidFunction vkGetDeviceProcAddr(pm_VkDevice device, const char *pName) {
+    RESOLVE_VK(vkGetDeviceProcAddr);
+    if (!real_vkGetDeviceProcAddr) return NULL;
+    if (tl_in_vk_gpa) return real_vkGetDeviceProcAddr(device, pName);
+    tl_in_vk_gpa = 1;
+    pm_PFN_vkVoidFunction real_p = real_vkGetDeviceProcAddr(device, pName);
+    tl_in_vk_gpa = 0;
+    if (!real_p || !pName || strcmp(pName, "vkGetDeviceProcAddr") == 0) return real_p;
+    return intercept_vk_proc(pName, (void *)real_p);
+}
+
+pm_PFN_vkVoidFunction vkGetInstanceProcAddr(pm_VkInstance instance, const char *pName) {
+    RESOLVE_VK(vkGetInstanceProcAddr);
+    if (!real_vkGetInstanceProcAddr) return NULL;
+    if (tl_in_vk_gpa) return real_vkGetInstanceProcAddr(instance, pName);
+    tl_in_vk_gpa = 1;
+    pm_PFN_vkVoidFunction real_p = real_vkGetInstanceProcAddr(instance, pName);
+    tl_in_vk_gpa = 0;
+    if (!real_p || !pName || strcmp(pName, "vkGetInstanceProcAddr") == 0) return real_p;
+    return intercept_vk_proc(pName, (void *)real_p);
 }
 
 egl_proc_t eglGetProcAddress(const char *procname);
@@ -1479,14 +1933,29 @@ egl_proc_t eglGetProcAddress(const char *procname);
 
 static void *intercept_symbol(const char *procname, void *real_p) {
     if (!procname || !real_p) return real_p;
+    if (procname[0] == 'v' && procname[1] == 'k') {
+        if (!stats_enabled() || !is_vulkan_loader_sym(real_p)) return real_p;
+        HOOK_PROC(vkGetInstanceProcAddr);
+        HOOK_PROC(vkGetDeviceProcAddr);
+        HOOK_PROC(vkAllocateMemory);
+        HOOK_PROC(vkFreeMemory);
+        HOOK_PROC(vkQueuePresentKHR);
+        HOOK_PROC(vkCmdDraw);
+        HOOK_PROC(vkCmdDrawIndexed);
+        HOOK_PROC(vkCmdDrawIndirect);
+        HOOK_PROC(vkCmdDrawIndexedIndirect);
+        return real_p;
+    }
     if ((procname[0] != 'g' || procname[1] != 'l') &&
         (procname[0] != 'e' || procname[1] != 'g')) {
         return real_p;
     }
     HOOK_PROC(eglGetProcAddress);
+    HOOK_PROC(eglBindAPI);
     HOOK_PROC(eglSwapBuffers);
     HOOK_PROC(eglSwapBuffersWithDamageKHR);
     HOOK_PROC(eglSwapBuffersWithDamageEXT);
+    HOOK_PROC(glViewport);
     HOOK_PROC(glDrawArrays);
     HOOK_PROC(glDrawElements);
     HOOK_PROC(glDrawRangeElements);

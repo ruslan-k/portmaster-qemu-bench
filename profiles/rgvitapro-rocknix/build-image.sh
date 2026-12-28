@@ -102,6 +102,16 @@ if [[ -d "$F41_MESA_DIR/lib" ]]; then
     [[ ! -e "$WORKDIR/dst_p2/usr/lib/$base" ]] && sudo cp -a "$f" "$WORKDIR/dst_p2/usr/lib/$base"
   done
   [[ ! -e "$WORKDIR/dst_p2/usr/lib64" ]] && sudo ln -s lib "$WORKDIR/dst_p2/usr/lib64"
+  if [[ -f "$F41_MESA_DIR/vulkan/libvulkan_virtio.so" && -f "$F41_MESA_DIR/vulkan/virtio_icd.aarch64.json" ]]; then
+    # Install Mesa Venus guest Vulkan ICD (virtio_gpu) and mask physical-only Mali ICD/WSI layer inside VM
+    sudo cp -a "$F41_MESA_DIR/vulkan/libvulkan_virtio.so" "$WORKDIR/dst_p2/usr/lib/libvulkan_virtio.so"
+    sudo mkdir -p "$WORKDIR/dst_p2/usr/share/vulkan/icd.d"
+    sudo cp -a "$F41_MESA_DIR/vulkan/virtio_icd.aarch64.json" "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/virtio_icd.aarch64.json"
+    [[ -f "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/mali.json" ]] && sudo mv "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/mali.json" "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/mali.json.host_bak"
+    [[ -c "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json" ]] && sudo rm -f "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json"
+    [[ -c "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/panfrost_icd.armv8-a.lib32.json" ]] && sudo rm -f "$WORKDIR/dst_p2/usr/share/vulkan/icd.d/panfrost_icd.armv8-a.lib32.json"
+    [[ -f "$WORKDIR/dst_p2/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json" ]] && sudo mv "$WORKDIR/dst_p2/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json" "$WORKDIR/dst_p2/usr/share/vulkan/implicit_layer.d/VkLayer_window_system_integration.json.host_bak"
+  fi
 fi
 
 if [[ -e "$WORKDIR/dst_p2/usr/lib/libGL.so.1" && ! -e "$WORKDIR/dst_p2/usr/lib/libGL.so.1.host_bak" ]]; then

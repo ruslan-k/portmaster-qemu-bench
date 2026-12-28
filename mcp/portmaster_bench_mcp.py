@@ -358,8 +358,11 @@ def call_session_close(args: dict) -> dict:
     if not SID_RE.match(sid):
         raise ValueError("Invalid session_id")
     test_exit = "1" if args.get("test_hotkey_exit", True) else "0"
+    baseline = str(args.get("baseline_report") or "").strip()
+    if baseline and not re.match(r"^[a-zA-Z0-9_.:/~-]+$", baseline):
+        raise ValueError(f"Invalid baseline_report: {baseline}")
     data = run_remote_bench(
-        f"{BENCH_DIR}/session-ctl.sh close {shlex.quote(sid)} {test_exit}",
+        f"{BENCH_DIR}/session-ctl.sh close {shlex.quote(sid)} {test_exit} {shlex.quote(baseline)}",
         timeout=60,
     )
     return format_frame_response(data)
@@ -465,8 +468,9 @@ TOOLS = [
         "name": "pm_lint_port",
         "description": (
             "Fast local pre-flight PortMaster packaging check before VM boot: CRLF line endings, symlinks, "
-            "exFAT/ext4 case collisions, shellcheck -S error, control.txt/get_controls/pm_finish, ELF architecture/"
-            "SONAMEs/GLIBC version ceiling, port.json attr.runtime cross-check, gameinfo.xml, screenshot, and 90MB limit."
+            "exFAT/ext4 case collisions, shellcheck -S error, control.txt/get_controls/pm_finish, gptokeyb/gptokeyb2 "
+            "background '&' / -c .gptk path / 15-byte comm audit, ELF architecture/SONAMEs/RPATH/forbidden GPU libs/"
+            "GLIBC ceiling, port.json attr.runtime/arch cross-check, gameinfo.xml, screenshot, and 90MB limit."
         ),
         "inputSchema": {
             "type": "object",
@@ -644,13 +648,19 @@ TOOLS = [
         "description": (
             "Close an interactive handheld QEMU session: measure final live audio, test EXIT_HOTKEY exit, "
             "run teardown audit, validate captured guest GLES shaders via the profile's SHADER_VALIDATOR "
-            "(malioc / glslangValidator), and destroy the VM so warm-poold automatically replenishes the slot."
+            "(malioc / glslangValidator), save a compact report JSON, optionally compute A/B regression_diff "
+            "against baseline_report ('latest', previous session_id, or worker .json path), and destroy the VM "
+            "so warm-poold automatically replenishes the slot."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string"},
                 "test_hotkey_exit": {"type": "boolean", "default": True},
+                "baseline_report": {
+                    "type": "string",
+                    "description": "Optional baseline report for A/B regression_diff: 'latest' (previous run of same launcher/profile), a prior session_id, or an explicit .json path on the worker host.",
+                },
             },
             "required": ["session_id"],
         },
@@ -727,7 +737,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.5.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.9.0"},
                 },
             })
         elif method == "notifications/initialized":

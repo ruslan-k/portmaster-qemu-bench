@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Multi-profile interactive session controller v4.0 (runs inside distrobox pm-lab or Linux host)
+# Multi-profile interactive session controller v4.9 (runs inside distrobox pm-lab or Linux host)
 # Usage:
 #   session-ctl.sh start <mode> <archive_or_port_disk> <launch_sh> [boot_wait=5] [lease_ttl=600] [profile=rgvitapro-rocknix] [frame_mode=compact] [env_b64=""] [checkpoint=""] [freeze=0]
 #   session-ctl.sh step <session_id> <actions> [frame_mode=compact] [freeze_after=0] [telemetry=full]
@@ -8,7 +8,7 @@
 #   session-ctl.sh patch <session_id> <tar_gz_path>
 #   session-ctl.sh exec <session_id> <command_b64>
 #   session-ctl.sh relaunch <session_id> [boot_wait=5] [frame_mode=compact]
-#   session-ctl.sh close <session_id> [test_exit=1]
+#   session-ctl.sh close <session_id> [test_exit=1] [baseline_report=""]
 #   session-ctl.sh status [profile]
 #   session-ctl.sh profiles
 set -euo pipefail
@@ -30,7 +30,89 @@ load_profile() {
   # shellcheck disable=SC1090
   source "$pfile"
   LOCKDIR="/dev/shm/pm-${PROFILE}-locks"
-  mkdir -p "$LOCKDIR"
+  mkdir -p "$LOCKDIR" /dev/shm/pm-core-locks
+}
+
+sanitize_json() {
+  local raw="${1:-}" fallback="${2:-null}"
+  if [[ -n "$raw" ]] && printf '%s\n' "$raw" | jq -e . >/dev/null 2>&1; then
+    printf '%s' "$raw"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+profile_phys_cores() {
+  local mode="${1:-accurate}" slot="${2:-1}"
+  local raw=""
+  if [[ -n "${BIGLITTLE_BIG_CORES:-}" || -n "${BIGLITTLE_LITTLE_CORES:-}" ]]; then
+    raw="${BIGLITTLE_LITTLE_CORES:-},${BIGLITTLE_BIG_CORES:-}"
+  elif [[ -x "$BENCH_DIR/get-slot-cpus.sh" ]]; then
+    raw=$("$BENCH_DIR/get-slot-cpus.sh" "$mode" "$slot" "${HOST_CORES_PER_SLOT:-2}" "${HOST_CORE_OFFSET:-0}" 2>/dev/null || true)
+  fi
+  printf '%s\n' "$raw" | tr ',' '\n' | awk '/^[0-9]+$/ {seen[$1]=1} END {for (c in seen) print c}' | sort -n | paste -sd ' ' -
+}
+
+cores_touch_high_cluster() {
+  local cores_str="$1" c
+  for c in $cores_str; do
+    if [[ "$c" =~ ^[0-9]+$ ]] && (( c >= 2 )); then
+      return 0
+    fi
+  done
+  return 1
+}
+
+acquire_core_group_lock() {
+  local mode="${1:-accurate}" cores_str="${2:-}"
+  [[ "$mode" == "accurate" ]] || return 0
+  cores_touch_high_cluster "$cores_str" || return 0
+  mkdir -p /dev/shm/pm-core-locks
+  exec 8>"/dev/shm/pm-core-locks/high-cores.lock"
+  flock -w "${PM_CORE_LOCK_WAIT_SEC:-60}" 8 || true
+}
+
+release_core_group_lock() {
+  exec 8>&- 2>/dev/null || true
+}
+
+detect_core_contention_json() {
+  local my_dir="$WORKDIR"
+  local my_mode
+  my_mode=$(cat "$my_dir/mode" 2>/dev/null || echo "${MODE:-accurate}")
+  [[ "$my_mode" == "accurate" ]] || { echo '[]'; return 0; }
+  local my_cores
+  my_cores=$(cat "$my_dir/phys_cores" 2>/dev/null || true)
+  [[ -n "$my_cores" ]] || { echo '[]'; return 0; }
+
+  local peers=() dir psid ppid pcores pmode pst c mc overlap
+  for dir in /dev/shm/pm-*-slot-*; do
+    [[ -d "$dir" && "$dir" != "$my_dir" ]] || continue
+    [[ -f "$dir/session.id" && -f "$dir/phys_cores" ]] || continue
+    pmode=$(cat "$dir/mode" 2>/dev/null || echo "accurate")
+    [[ "$pmode" == "accurate" ]] || continue
+    ppid=$(cat "$dir/qemu.pid" 2>/dev/null || echo 0)
+    [[ "$ppid" =~ ^[0-9]+$ ]] && kill -0 "$ppid" 2>/dev/null || continue
+    # Paused VMs (QMP stop / freeze_on_think) consume 0 CPU -> no contention
+    pst=$("$BENCH_DIR/analyze-media.py" qmp_status "$dir/qmp.sock" 2>/dev/null | jq -r 'if .running == false then "paused" else "running" end' || echo "running")
+    [[ "$pst" == "running" ]] || continue
+    pcores=$(cat "$dir/phys_cores" 2>/dev/null || true)
+    overlap=0
+    for c in $pcores; do
+      for mc in $my_cores; do
+        if [[ "$c" == "$mc" ]]; then overlap=1; break 2; fi
+      done
+    done
+    if (( overlap == 1 )); then
+      psid=$(cat "$dir/session.id" 2>/dev/null || basename "$dir")
+      peers+=("$psid")
+    fi
+  done
+  if (( ${#peers[@]} == 0 )); then
+    echo '[]'
+  else
+    printf '%s\n' "${peers[@]}" | jq -R . | jq -s .
+  fi
 }
 
 set_host_gpu_dpm() {
@@ -244,14 +326,19 @@ launch_guest_port() {
     cat "$glstats_64" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/aarch64 && cat > /tmp/pm-glstats/aarch64/pm-glstats.so && chmod 755 /tmp/pm-glstats/aarch64/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/pm-glstats.so /tmp/pm-glstats.so" 2>/dev/null || true
   fi
   if [[ -n "$glstats_32" && -f "$glstats_32" ]]; then
-    cat "$glstats_32" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/v8l /tmp/pm-glstats/v7l && cat > /tmp/pm-glstats/v8l/pm-glstats.so && chmod 755 /tmp/pm-glstats/v8l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/v7l/pm-glstats.so" 2>/dev/null || true
+    cat "$glstats_32" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/v8l /tmp/pm-glstats/v7l /tmp/pm-glstats/armv7l && cat > /tmp/pm-glstats/v8l/pm-glstats.so && chmod 755 /tmp/pm-glstats/v8l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/v7l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/armv7l/pm-glstats.so" 2>/dev/null || true
   fi
-  local mali_max_dim="8192"
+  local mali_max_dim="8192" mali_strict_default="0"
   case "${MALI_CORE:-}" in
-    Mali-400|Mali-450) mali_max_dim="4096" ;;
+    Mali-400|Mali-450) mali_max_dim="4096"; mali_strict_default="1" ;;
+    Mali*) mali_strict_default="1" ;;
   esac
-  local launch_q ports_q user_q uid_q home_q xdg_q wl_q env_q penv_q mdim_q
+  if [[ -n "${PM_MALI_STRICT:-}" ]]; then
+    mali_strict_default="$PM_MALI_STRICT"
+  fi
+  local launch_q ports_q user_q uid_q home_q xdg_q wl_q env_q penv_q mdim_q mstrict_q
   mdim_q=$(printf '%q' "$mali_max_dim")
+  mstrict_q=$(printf '%q' "$mali_strict_default")
   launch_q=$(printf '%q' "$launch_sh")
   ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
   user_q=$(printf '%q' "$GUEST_USER")
@@ -262,7 +349,7 @@ launch_guest_port() {
   env_q=$(printf '%q' "$env_b64")
   penv_q=$(printf '%q' "${PROFILE_ENV_VARS:-}")
 
-  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} PROFILE_ENV_VARS=${penv_q} MALI_MAX_DIM=${mdim_q} bash -s" <<'EOF'
+  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} PROFILE_ENV_VARS=${penv_q} MALI_MAX_DIM=${mdim_q} MALI_STRICT_DEFAULT=${mstrict_q} bash -s" <<'EOF'
 set -euo pipefail
 rm -f /tmp/port.log /tmp/port.log.offset /tmp/port.extlog.offset /tmp/port.pid /tmp/port.env_override /tmp/port.io.prev
 touch /tmp/port.start_marker
@@ -318,6 +405,10 @@ if [[ "$GUEST_USER" == "root" ]]; then
   export GALLIUM_HUD_DUMP_DIR=/tmp/port-hud
   export GALLIUM_HUD_PERIOD=0.5
   export GALLIUM_HUD="fps,frametime"
+  if [[ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]]; then
+    export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+${VK_INSTANCE_LAYERS}:}VK_LAYER_MESA_overlay"
+    export VK_LAYER_MESA_OVERLAY_CONFIG="output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw"
+  fi
   if [[ -s /tmp/port.env_override ]]; then
     # shellcheck disable=SC1091
     source /tmp/port.env_override
@@ -325,6 +416,7 @@ if [[ "$GUEST_USER" == "root" ]]; then
   if [[ "${PM_DISABLE_GLSTATS:-0}" != "1" && ( -f /tmp/pm-glstats/aarch64/pm-glstats.so || -f /tmp/pm-glstats.so ) ]]; then
     export PM_GLSTATS_DIR=/tmp/port-glstats
     export PM_GLSTATS_PORTS_DIR="$PORTS_DIR"
+    export PM_MALI_STRICT="${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}"
     export PM_MALI_MAX_TEX_DIM="${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}"
     if [[ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]]; then
       export LD_PRELOAD="/tmp/pm-glstats/\$PLATFORM/pm-glstats.so${LD_PRELOAD:+:$LD_PRELOAD}"
@@ -338,7 +430,7 @@ if [[ "$GUEST_USER" == "root" ]]; then
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; if [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]; then export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG=output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw; fi; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -457,6 +549,10 @@ glstats_raw=""
 for gf in /tmp/port-glstats/stats.*.json; do
   [[ -s "$gf" ]] && glstats_raw+="$(cat "$gf" 2>/dev/null)"$'\n'
 done
+vk_csv_raw=""
+if [[ -s /tmp/port-hud/vk-overlay.csv ]]; then
+  vk_csv_raw=$(head -n 1 /tmp/port-hud/vk-overlay.csv; tail -n 60 /tmp/port-hud/vk-overlay.csv)
+fi
 
 # Snapshot genuine block-layer read stats (/sys/block/sda|vdb/stat) for microSD streaming risk (zero pipe/socket noise)
 io_rb_cur=0; io_ri_cur=0
@@ -487,17 +583,19 @@ hud_b64=$(printf '%s' "$hud_raw" | base64 -w0)
 dc_b64=$(printf '%s' "$dc_raw" | base64 -w0)
 ft_b64=$(printf '%s' "$ft_raw" | base64 -w0)
 gls_b64=$(printf '%s' "$glstats_raw" | base64 -w0)
+vkcsv_b64=$(printf '%s' "$vk_csv_raw" | base64 -w0)
 delta=$(printf '%s' "$delta_raw" | base64 -w0)
-printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","io_rb_d":%d,"io_ri_d":%d,"io_dt_ms":%d,"delta_b64":"%s","hud_b64":"%s","dc_b64":"%s","ft_b64":"%s","gls_b64":"%s"}' \
-  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$io_rb_delta" "$io_ri_delta" "$io_dt_ms" "$delta" "$hud_b64" "$dc_b64" "$ft_b64" "$gls_b64"
+printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","io_rb_d":%d,"io_ri_d":%d,"io_dt_ms":%d,"delta_b64":"%s","hud_b64":"%s","dc_b64":"%s","ft_b64":"%s","gls_b64":"%s","vkcsv_b64":"%s"}' \
+  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$io_rb_delta" "$io_ri_delta" "$io_dt_ms" "$delta" "$hud_b64" "$dc_b64" "$ft_b64" "$gls_b64" "$vkcsv_b64"
 EOF
 )
 
-  local delta_txt audio_json fps_json cal_json est_hw_json dc_b64 ft_b64 gls_b64 glstats_json mem_avail_cur uma_tax_cur dev_ram_cur io_rb_d io_ri_d io_dt_ms io_json
+  local delta_txt audio_json fps_json cal_json est_hw_json dc_b64 ft_b64 gls_b64 vkcsv_b64 glstats_json mem_avail_cur uma_tax_cur dev_ram_cur io_rb_d io_ri_d io_dt_ms io_json cont_peers
   delta_txt=$(echo "$guest_raw" | jq -r '.delta_b64' | base64 -d 2>/dev/null || true)
   dc_b64=$(echo "$guest_raw" | jq -r '.dc_b64 // ""')
   ft_b64=$(echo "$guest_raw" | jq -r '.ft_b64 // ""')
   gls_b64=$(echo "$guest_raw" | jq -r '.gls_b64 // ""')
+  vkcsv_b64=$(echo "$guest_raw" | jq -r '.vkcsv_b64 // ""')
   mem_avail_cur=$(echo "$guest_raw" | jq -r '.mem_avail_mb // -1')
   io_rb_d=$(echo "$guest_raw" | jq -r '.io_rb_d // -1')
   io_ri_d=$(echo "$guest_raw" | jq -r '.io_ri_d // -1')
@@ -509,8 +607,13 @@ EOF
     io_json=$("$BENCH_DIR/analyze-media.py" io_stream "$io_rb_d" "$io_ri_d" "$io_dt_s" "${SD_BPS_READ:-35000000}" "${SD_IOPS:-1500}" 2>/dev/null || echo 'null')
     [[ -n "$io_json" ]] || io_json="null"
   fi
-  fps_json=$(echo "$guest_raw" | jq -r '.hud_b64 // ""' | base64 -d 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 20 "$dc_b64" "$ft_b64" 2>/dev/null || echo 'null')
-  [[ -n "$fps_json" ]] || fps_json="null"
+  local hud_decoded
+  hud_decoded=$(echo "$guest_raw" | jq -r '.hud_b64 // ""' | base64 -d 2>/dev/null || true)
+  fps_json="null"
+  if [[ -n "$hud_decoded" ]]; then
+    fps_json=$(printf '%s' "$hud_decoded" | "$BENCH_DIR/analyze-media.py" hud_fps - 20 "$dc_b64" "$ft_b64" 2>/dev/null || true)
+  fi
+  fps_json=$(sanitize_json "$fps_json" "null")
   cal_json=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
   uma_tax_cur=$(echo "$cal_json" | jq -r '.uma_vram_tax_mb // empty' 2>/dev/null || true)
   [[ -n "$uma_tax_cur" ]] || uma_tax_cur="${UMA_VRAM_TAX_MB:-0}"
@@ -519,6 +622,14 @@ EOF
   if [[ -n "$gls_b64" ]]; then
     glstats_json=$("$BENCH_DIR/analyze-media.py" glstats "$gls_b64" "$mem_avail_cur" "$uma_tax_cur" "$dev_ram_cur" 1 "${MALI_CORE:-}" 2>/dev/null || echo 'null')
     [[ -n "$glstats_json" ]] || glstats_json="null"
+  fi
+  if [[ "$fps_json" == "null" && -n "$vkcsv_b64" ]]; then
+    fps_json=$(printf '%s' "$vkcsv_b64" | base64 -d 2>/dev/null | "$BENCH_DIR/analyze-media.py" vk_overlay_fps - 20 2>/dev/null || echo 'null')
+    [[ -n "$fps_json" ]] || fps_json="null"
+  fi
+  if [[ "$fps_json" == "null" && "$glstats_json" != "null" ]]; then
+    fps_json=$("$BENCH_DIR/analyze-media.py" vk_glstats_fps "$glstats_json" 2>/dev/null || echo 'null')
+    [[ -n "$fps_json" ]] || fps_json="null"
   fi
   # Capture post-warmup QMP info jit checkpoint once frames >= 120 to separate startup Mono JIT from gameplay SMC
   if [[ ! -f "$WORKDIR/jit_gameplay.json" && "$glstats_json" != "null" ]]; then
@@ -532,9 +643,13 @@ EOF
   [[ -n "$est_hw_json" ]] || est_hw_json="null"
   encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$frame_mode"
   audio_json=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
+  cont_peers=$(detect_core_contention_json 2>/dev/null || echo '[]')
   local hints_json
   hints_json=$("$BENCH_DIR/analyze-media.py" remediation "$glstats_json" "$io_json" "null" "$audio_json" "null" 2>/dev/null || echo '[]')
   [[ -n "$hints_json" ]] || hints_json="[]"
+  if [[ "$(echo "$cont_peers" | jq 'length')" -gt 0 ]]; then
+    hints_json=$(echo "$hints_json" | jq '. + [{code:"CPU_CORE_CONTENTION", action:"Another active unpaused accurate session overlaps physical host cores (e.g. rgvitapro-rocknix + tsps-spruce on cores 4..7); pass freeze_on_think=true or close the peer session for repeatable FPS/p99."}]')
+  fi
 
   echo "$guest_raw" | jq \
     --arg sid "$sid" \
@@ -551,7 +666,8 @@ EOF
     --argjson iost "$io_json" \
     --argjson est_hw "$est_hw_json" \
     --argjson hints "$hints_json" \
-    'del(.delta_b64, .hud_b64, .dc_b64, .ft_b64, .gls_b64, .io_rb_d, .io_ri_d, .io_dt_ms) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, gl_stats: $gls, io_streaming: $iost, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame} + (if ($hints|length) > 0 then {remediation_hints: $hints} else {} end)'
+    --argjson peers "$cont_peers" \
+    'del(.delta_b64, .hud_b64, .dc_b64, .ft_b64, .gls_b64, .vkcsv_b64, .io_rb_d, .io_ri_d, .io_dt_ms) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, gl_stats: $gls, io_streaming: $iost, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame} + (if ($hints|length) > 0 then {remediation_hints: $hints} else {} end) + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end)'
 }
 
 case "$CMD" in
@@ -655,8 +771,22 @@ case "$CMD" in
     fi
 
     if (( WARM_HIT == 0 )); then
-      "$BENCH_DIR/start-slot.sh" "$SLOT" "$MODE" "$PROFILE" 9>&-
-      for _ in $(seq 1 65); do "${SSH_CMD[@]}" "true" 2>/dev/null && break; sleep 1; done
+      for _cold_try in 1 2; do
+        "$BENCH_DIR/start-slot.sh" "$SLOT" "$MODE" "$PROFILE" 9>&-
+        COLD_OK=0
+        for _ in $(seq 1 65); do
+          if "${SSH_CMD[@]}" "true" 2>/dev/null; then
+            COLD_OK=1; break
+          fi
+          if grep -q "Freezing execution\." "$WORKDIR/console.log" 2>/dev/null; then
+            break
+          fi
+          sleep 1
+        done
+        (( COLD_OK == 1 )) && break
+        [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+        sleep 0.3
+      done
       if [[ -n "${GUEST_WAYLAND_DISPLAY:-}" ]]; then
         for _ in $(seq 1 25); do
           "${SSH_CMD[@]}" "test -S '${GUEST_XDG_RUNTIME_DIR}/${GUEST_WAYLAND_DISPLAY}'" 2>/dev/null && break
@@ -672,6 +802,9 @@ case "$CMD" in
 
     SID="${PROFILE}:s${SLOT}-$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     echo "$SID" > "$WORKDIR/session.id"
+    echo "$MODE" > "$WORKDIR/mode"
+    PHYS_CORES=$(profile_phys_cores "$MODE" "$SLOT")
+    echo "$PHYS_CORES" > "$WORKDIR/phys_cores"
     echo "$LAUNCH_SH" > "$WORKDIR/launch_sh.name"
     printf '%s' "$ENV_B64" > "$WORKDIR/env.b64"
     touch "$WORKDIR/lease.heartbeat"
@@ -679,6 +812,7 @@ case "$CMD" in
 
     (
       exec </dev/null >/dev/null 2>&1
+      exec 8>&- 2>/dev/null || true
       while [[ -f "$WORKDIR/lease.heartbeat" ]]; do
         now=$(date +%s)
         last=$(stat -c %Y "$WORKDIR/lease.heartbeat" 2>/dev/null || echo "$now")
@@ -692,6 +826,7 @@ case "$CMD" in
     ) &
     echo $! > "$WORKDIR/lease.pid"
     exec 9>&-
+    acquire_core_group_lock "$MODE" "$PHYS_CORES"
 
     # Instant 0.1s CoW hot-plug for cached multi-GB port disks (`port_disk:<name>`), or tar stream for small ports
     if [[ "$ARCHIVE" == port_disk:* ]]; then
@@ -754,6 +889,7 @@ case "$CMD" in
       vm_pause
       VM_PAUSED=true
     fi
+    release_core_group_lock
     echo "$STATE_OUT" | jq \
       --argjson warm "$WARM_HIT" --arg mode "$MODE" --arg ckpt "$CHECKPOINT_LOADED" --argjson paused "$VM_PAUSED" --argjson cal "$CAL_JSON" \
       '. + {warm_hit: ($warm == 1), mode: $mode, checkpoint_loaded: (if $ckpt == "" then null else $ckpt end), vm_paused: $paused, calibration_fidelity: $cal}'
@@ -777,6 +913,7 @@ case "$CMD" in
     FREEZE_AFTER="${4:-0}"
     TELEMETRY="${5:-full}"
     verify_session "$SID"
+    acquire_core_group_lock "$(cat "$WORKDIR/mode" 2>/dev/null || echo accurate)" "$(cat "$WORKDIR/phys_cores" 2>/dev/null || true)"
 
     # Bullet-Time resume: always wake VM before executing actions
     vm_resume
@@ -894,6 +1031,7 @@ EOF
         vm_pause
         VM_PAUSED=true
       fi
+      release_core_group_lock
       encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$OUT_FMODE"
       AUDIO_JSON=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
       jq -n \
@@ -913,6 +1051,7 @@ EOF
         vm_pause
         VM_PAUSED=true
       fi
+      release_core_group_lock
       echo "$STATE_OUT" | jq \
         --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$INPUT_ELAPSED_MS" \
         --argjson paused "$VM_PAUSED" \
@@ -1055,6 +1194,7 @@ EOF
     BOOT_WAIT="${2:-5}"
     FRAME_MODE="${3:-compact}"
     verify_session "$SID"
+    acquire_core_group_lock "$(cat "$WORKDIR/mode" 2>/dev/null || echo accurate)" "$(cat "$WORKDIR/phys_cores" 2>/dev/null || true)"
     vm_resume
     LAUNCH_SH="$(cat "$WORKDIR/launch_sh.name")"
     ENV_B64="$(cat "$WORKDIR/env.b64" 2>/dev/null || true)"
@@ -1083,6 +1223,7 @@ EOF
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
     STATE_JSON=$(collect_state_json "$SID" "$FRAME_MODE")
+    release_core_group_lock
     echo "$STATE_JSON" | jq \
       --argjson clean "$FIRST_EXIT_CLEAN" \
       --argjson td "$TEARDOWN_MID" \
@@ -1103,8 +1244,12 @@ EOF
       FT_VID_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/frametime* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 300 "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
       GLS_VID_B64=$("${SSH_CMD[@]}" 'cat /tmp/port-glstats/stats.*.json 2>/dev/null || true' 2>/dev/null | base64 -w0 || true)
       MEM_VID_MB=$("${SSH_CMD[@]}" "awk '/MemAvailable/ {print int(\$2/1024)}' /proc/meminfo 2>/dev/null || echo -1" 2>/dev/null || echo -1)
-      FPS_HUD_JSON=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 30 "$DC_VID_B64" "$FT_VID_B64" 2>/dev/null || echo 'null')
-      [[ -n "$FPS_HUD_JSON" ]] || FPS_HUD_JSON="null"
+      FPS_VID_RAW=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 30 "$f"; break; }; done' 2>/dev/null || true)
+      FPS_HUD_JSON="null"
+      if [[ -n "$FPS_VID_RAW" ]]; then
+        FPS_HUD_JSON=$(printf '%s' "$FPS_VID_RAW" | "$BENCH_DIR/analyze-media.py" hud_fps - 30 "$DC_VID_B64" "$FT_VID_B64" 2>/dev/null || true)
+      fi
+      FPS_HUD_JSON=$(sanitize_json "$FPS_HUD_JSON" "null")
       CAL_JSON=$(read_cal_fidelity_json "$PROFILE" 2>/dev/null || echo "null")
       UMA_TAX_CUR=$(echo "$CAL_JSON" | jq -r '.uma_vram_tax_mb // empty' 2>/dev/null || true)
       [[ -n "$UMA_TAX_CUR" ]] || UMA_TAX_CUR="${UMA_VRAM_TAX_MB:-0}"
@@ -1113,6 +1258,17 @@ EOF
       if [[ -n "$GLS_VID_B64" ]]; then
         GLSTATS_VID=$("$BENCH_DIR/analyze-media.py" glstats "$GLS_VID_B64" "$MEM_VID_MB" "$UMA_TAX_CUR" "$DEV_RAM_CUR" 1 "${MALI_CORE:-}" 2>/dev/null || echo 'null')
         [[ -n "$GLSTATS_VID" ]] || GLSTATS_VID="null"
+      fi
+      if [[ "$FPS_HUD_JSON" == "null" ]]; then
+        VK_VID_CSV=$("${SSH_CMD[@]}" 'if [ -s /tmp/port-hud/vk-overlay.csv ]; then head -n 1 /tmp/port-hud/vk-overlay.csv; tail -n 60 /tmp/port-hud/vk-overlay.csv; fi' 2>/dev/null || true)
+        if [[ -n "$VK_VID_CSV" ]]; then
+          FPS_HUD_JSON=$(printf '%s' "$VK_VID_CSV" | "$BENCH_DIR/analyze-media.py" vk_overlay_fps - 30 2>/dev/null || echo 'null')
+          [[ -n "$FPS_HUD_JSON" ]] || FPS_HUD_JSON="null"
+        fi
+      fi
+      if [[ "$FPS_HUD_JSON" == "null" && "$GLSTATS_VID" != "null" ]]; then
+        FPS_HUD_JSON=$("$BENCH_DIR/analyze-media.py" vk_glstats_fps "$GLSTATS_VID" 2>/dev/null || echo 'null')
+        [[ -n "$FPS_HUD_JSON" ]] || FPS_HUD_JSON="null"
       fi
       EST_HW_JSON=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_HUD_JSON" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" "$GLSTATS_VID" 2>/dev/null || echo 'null')
       [[ -n "$EST_HW_JSON" ]] || EST_HW_JSON="null"
@@ -1201,15 +1357,21 @@ EOF
   close)
     SID="$1"
     TEST_EXIT="${2:-1}"
+    BASELINE_ARG="${3:-}"
     verify_session "$SID"
     vm_resume
 
     AUDIO_FINAL=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 4.0 2>/dev/null || echo '{}')
     DC_FINAL_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/draw-calls* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
     FT_FINAL_B64=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/frametime* 2>/dev/null || true); do [ -s "$f" ] && { tail -n 2000 "$f"; break; }; done' 2>/dev/null | base64 -w0 || true)
+    VK_FINAL_CSV=$("${SSH_CMD[@]}" 'if [ -s /tmp/port-hud/vk-overlay.csv ]; then cat /tmp/port-hud/vk-overlay.csv; fi' 2>/dev/null || true)
     MEM_FINAL_MB=$("${SSH_CMD[@]}" "awk '/MemAvailable/ {print int(\$2/1024)}' /proc/meminfo 2>/dev/null || echo -1" 2>/dev/null || echo -1)
-    FPS_FINAL=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null | "$BENCH_DIR/analyze-media.py" hud_fps - 0 "$DC_FINAL_B64" "$FT_FINAL_B64" 2>/dev/null || echo 'null')
-    [[ -n "$FPS_FINAL" ]] || FPS_FINAL="null"
+    FPS_RAW=$("${SSH_CMD[@]}" 'for f in $(ls -1t /tmp/port-hud/fps* 2>/dev/null || true); do [ -s "$f" ] && { cat "$f"; break; }; done' 2>/dev/null || true)
+    FPS_FINAL="null"
+    if [[ -n "$FPS_RAW" ]]; then
+      FPS_FINAL=$(printf '%s' "$FPS_RAW" | "$BENCH_DIR/analyze-media.py" hud_fps - 0 "$DC_FINAL_B64" "$FT_FINAL_B64" 2>/dev/null || true)
+    fi
+    FPS_FINAL=$(sanitize_json "$FPS_FINAL" "null")
 
     vpad_send_quick "reset"
     HOTKEY_OK=false
@@ -1240,14 +1402,42 @@ EOF
       GLSTATS_FINAL=$("$BENCH_DIR/analyze-media.py" glstats "$GLS_FINAL_B64" "$MEM_FINAL_MB" "$UMA_TAX_FINAL" "$DEV_RAM_FINAL" 0 "${MALI_CORE:-}" 2>/dev/null || echo 'null')
       [[ -n "$GLSTATS_FINAL" ]] || GLSTATS_FINAL="null"
     fi
+    if [[ "$FPS_FINAL" == "null" && -n "$VK_FINAL_CSV" ]]; then
+      FPS_FINAL=$(printf '%s' "$VK_FINAL_CSV" | "$BENCH_DIR/analyze-media.py" vk_overlay_fps - 0 2>/dev/null || echo 'null')
+      [[ -n "$FPS_FINAL" ]] || FPS_FINAL="null"
+    fi
+    if [[ "$FPS_FINAL" == "null" && "$GLSTATS_FINAL" != "null" ]]; then
+      FPS_FINAL=$("$BENCH_DIR/analyze-media.py" vk_glstats_fps "$GLSTATS_FINAL" 2>/dev/null || echo 'null')
+      [[ -n "$FPS_FINAL" ]] || FPS_FINAL="null"
+    fi
     JIT_FINAL=$("$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" "$WORKDIR/jit_start.json" "$WORKDIR/jit_gameplay.json" 2>/dev/null || echo 'null')
     [[ -n "$JIT_FINAL" ]] || JIT_FINAL="null"
     EST_HW_FINAL=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_FINAL" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "$SHADER_JSON" "$GLSTATS_FINAL" 2>/dev/null || echo 'null')
     [[ -n "$EST_HW_FINAL" ]] || EST_HW_FINAL="null"
     HINTS_FINAL=$("$BENCH_DIR/analyze-media.py" remediation "$GLSTATS_FINAL" "null" "$JIT_FINAL" "$AUDIO_FINAL" "$SHADER_JSON" 2>/dev/null || echo '[]')
     [[ -n "$HINTS_FINAL" ]] || HINTS_FINAL="[]"
+    CONT_FINAL=$(detect_core_contention_json 2>/dev/null || echo '[]')
+    if [[ "$(echo "$CONT_FINAL" | jq 'length')" -gt 0 ]]; then
+      HINTS_FINAL=$(echo "$HINTS_FINAL" | jq '. + [{code:"CPU_CORE_CONTENTION", action:"Another active unpaused accurate session overlapped physical host cores; use freeze_on_think=true or close peer sessions for repeatable FPS/p99."}]')
+    fi
 
-    OUT_JSON=$(jq -n \
+    SHADER_JSON=$(sanitize_json "$SHADER_JSON" '{"validator":"none","shaders_checked":0,"shader_errors":0,"diagnostics":""}')
+    AUDIO_FINAL=$(sanitize_json "$AUDIO_FINAL" '{}')
+    GLSTATS_FINAL=$(sanitize_json "$GLSTATS_FINAL" "null")
+    FPS_FINAL=$(sanitize_json "$FPS_FINAL" "null")
+    JIT_FINAL=$(sanitize_json "$JIT_FINAL" "null")
+    EST_HW_FINAL=$(sanitize_json "$EST_HW_FINAL" "null")
+    HINTS_FINAL=$(sanitize_json "$HINTS_FINAL" "[]")
+    CONT_FINAL=$(sanitize_json "$CONT_FINAL" "[]")
+
+    REPORT_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/reports/${PROFILE}"
+    mkdir -p "$REPORT_DIR"
+    LAUNCH_SLUG=$(cat "$WORKDIR/launch_sh.name" 2>/dev/null | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//; s/_$//')
+    [[ -n "$LAUNCH_SLUG" ]] || LAUNCH_SLUG="session"
+    CUR_REPORT_PATH="${REPORT_DIR}/${SID//:/_}.json"
+    LATEST_REPORT_PATH="${REPORT_DIR}/${LAUNCH_SLUG}.latest.json"
+
+    COMPACT_JSON=$(jq -n \
       --arg sid "$SID" \
       --arg prof "$PROFILE" \
       --argjson exit_ok "$HOTKEY_OK" \
@@ -1259,8 +1449,7 @@ EOF
       --argjson est_hw "$EST_HW_FINAL" \
       --argjson hints "$HINTS_FINAL" \
       --argjson teardown "$TEARDOWN_JSON" \
-      --arg fmime "$FRAME_MIME" \
-      --rawfile frame "$WORKDIR/frame.b64" \
+      --argjson peers "$CONT_FINAL" \
       '{
         session_id: $sid,
         profile: $prof,
@@ -1274,10 +1463,33 @@ EOF
         remediation_hints: $hints,
         audio_summary: $audio,
         shader_validation: $shaders,
-        shader_errors: ($shaders.shader_errors // 0),
-        frame_mime: $fmime,
-        frame_b64: $frame
-      }')
+        shader_errors: ($shaders.shader_errors // 0)
+      } + (if ($peers|length) > 0 then {cpu_contention_warning: true, cpu_contention_peers: $peers} else {} end)')
+    printf '%s\n' "$COMPACT_JSON" > "$CUR_REPORT_PATH"
+
+    DIFF_JSON="null"
+    if [[ -n "$BASELINE_ARG" ]]; then
+      BASE_PATH=""
+      if [[ "$BASELINE_ARG" == "latest" ]]; then
+        [[ -f "$LATEST_REPORT_PATH" ]] && BASE_PATH="$LATEST_REPORT_PATH"
+      elif [[ -f "$BASELINE_ARG" ]]; then
+        BASE_PATH="$BASELINE_ARG"
+      elif [[ -f "${REPORT_DIR}/${BASELINE_ARG//:/_}.json" ]]; then
+        BASE_PATH="${REPORT_DIR}/${BASELINE_ARG//:/_}.json"
+      fi
+      if [[ -n "$BASE_PATH" && -f "$BASE_PATH" ]]; then
+        DIFF_JSON=$("$BENCH_DIR/analyze-media.py" diff_reports "$BASE_PATH" "$CUR_REPORT_PATH" 2>/dev/null || echo 'null')
+        [[ -n "$DIFF_JSON" ]] || DIFF_JSON="null"
+      fi
+    fi
+    cp -f "$CUR_REPORT_PATH" "$LATEST_REPORT_PATH" 2>/dev/null || true
+
+    OUT_JSON=$(printf '%s\n' "$COMPACT_JSON" | jq \
+      --arg rpath "$CUR_REPORT_PATH" \
+      --argjson rdiff "$DIFF_JSON" \
+      --arg fmime "$FRAME_MIME" \
+      --rawfile frame "$WORKDIR/frame.b64" \
+      '. + {report_path: $rpath, frame_mime: $fmime, frame_b64: $frame} + (if $rdiff != null then {regression_diff: $rdiff} else {} end)')
 
     restore_host_gpu_dpm_if_unused "$WORKDIR"
     rm -f "$WORKDIR/lease.heartbeat"
