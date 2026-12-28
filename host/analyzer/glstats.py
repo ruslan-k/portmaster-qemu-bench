@@ -285,7 +285,12 @@ def parse_glstats(
         out["surface_size"] = f"{surf_w}x{surf_h}"
     if vp_w > 0 and vp_h > 0:
         out["fbo0_viewport"] = f"{vp_x},{vp_y},{vp_w}x{vp_h}"
-    if bool(primary.get("vk_active")) or int(primary.get("vk_frames") or 0) > 0 or vk_pso_tot > 0:
+    if (
+        bool(primary.get("vk_active"))
+        or int(primary.get("vk_frames") or 0) > 0
+        or vk_pso_tot > 0
+        or vk_spv_dumped > 0
+    ):
         out["vk_active"] = True
         out["vk_frames"] = int(primary.get("vk_frames") or 0)
         out["vk_pipelines_total"] = vk_pso_tot

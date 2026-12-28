@@ -313,18 +313,19 @@ TOOLS = [
     {
         "name": "pm_decompile_target",
         "description": (
-            "Local headless targeted decompilation & search router for closed-source ports: takes a local `port_dir` and "
-            "either an address/symbol ('libgame.so+0x42f10', 'libil2cpp.so+0x8b4210', 'Assembly-CSharp.dll::Player.Update') "
-            "OR a search selector ('[file::]str:<pattern>' for string + xref lookup, '[file::]xref:<symbol_or_hex>' for "
-            "callers of glReadPixels / function RVAs). Native ELF targets also return exact PT_LOAD `file_offset_hex` and "
-            "16-byte `orig_bytes_hex` for verified binary patching. Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, "
-            "`Il2CppDumper`, or `objdump`."
+            "Local headless targeted decompilation, asset-archive inspection & search router for closed-source ports: "
+            "takes a local `port_dir` and either an address/symbol ('libgame.so+0x42f10', 'libil2cpp.so+0x8b4210', "
+            "'Assembly-CSharp.dll::Player.Update'), a streaming asset archive ('game.pck' Godot GDPC or 'data.win' / "
+            "'game.droid' GameMaker IFF FORM for TXTR/AUDO/GEN8 inspection), OR a search selector ('[file::]str:<pattern>' "
+            "for string + xref lookup, '[file::]xref:<symbol_or_hex>' for callers of glReadPixels / function RVAs). "
+            "Native ELF targets also return exact PT_LOAD `file_offset_hex` and 16-byte `orig_bytes_hex` for verified "
+            "binary patching. Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, `Il2CppDumper`, `objdump`, or pure-Python streaming parsers."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "port_dir": {"type": "string", "description": "Local path to unpacked port directory (or directly to the binary/DLL)."},
-                "target": {"type": "string", "description": "Target 'module+0xRVA', 'Assembly.dll::Type.Method', '[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'."},
+                "port_dir": {"type": "string", "description": "Local path to unpacked port directory (or directly to the binary/DLL/archive)."},
+                "target": {"type": "string", "description": "Target 'module+0xRVA', 'Assembly.dll::Type.Method', 'game.pck', 'data.win', '[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'."},
                 "max_lines": {"type": "integer", "default": 90, "description": "Maximum output lines (10..400, default 90)."},
             },
             "required": ["port_dir", "target"],

@@ -26,12 +26,21 @@ LOCKDIR="/dev/shm/pm-${PROFILE}-locks"
 mkdir -p "$LOCKDIR"
 
 SSH_OPTS=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=3)
+LAST_STALE_CAL_SIG=""
 
 while true; do
   ROTATED_THIS_CYCLE=0
   CUR_BOOT_SIG=""
   if declare -F compute_slot_boot_sig >/dev/null 2>&1; then
     CUR_BOOT_SIG=$(compute_slot_boot_sig "$PROFILE" 2>/dev/null || true)
+  fi
+  # Warn once per boot.sig when QEMU/host changed and no calibrated .cal.env overlay matches the current binary
+  if [[ -n "$CUR_BOOT_SIG" && "$CUR_BOOT_SIG" != "$LAST_STALE_CAL_SIG" && -x "$BENCH_DIR/calibrate-slot.py" ]]; then
+    _expected_cal=$("$BENCH_DIR/calibrate-slot.py" --profile "$PROFILE" --print-cal-path 2>/dev/null || true)
+    if [[ -n "$_expected_cal" && ! -f "$_expected_cal" ]]; then
+      echo "[warm-poold:${PROFILE}] WARNING: No calibration overlay for current QEMU/host (${_expected_cal}); using profile.env fallback quotas — run: calibrate-slot.py --profile ${PROFILE} --preset game_engine --verify" >&2
+      LAST_STALE_CAL_SIG="$CUR_BOOT_SIG"
+    fi
   fi
   for s in $(seq 1 "$MAX_SLOTS"); do
     WORKDIR="/dev/shm/pm-${PROFILE}-slot-${s}"

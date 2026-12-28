@@ -1195,7 +1195,7 @@ static void flush_stats_locked(void) {
         g_fbo0_vp_valid ? (int)g_fbo0_vp_h : 0,
         (double)cur_b / 1048576.0, (double)peak_b / 1048576.0,
         (double)tex_b / 1048576.0, (double)buf_b / 1048576.0, (double)rb_b / 1048576.0,
-        (g_vk_frames > 0 || vk_peak_b > 0 || vk_tot_b > 0) ? "true" : "false", (unsigned long long)g_vk_frames,
+        (g_vk_frames > 0 || vk_peak_b > 0 || vk_tot_b > 0 || vk_spv > 0) ? "true" : "false", (unsigned long long)g_vk_frames,
         (double)vk_dev_b / 1048576.0, (double)vk_peak_b / 1048576.0,
         (double)vk_map_b / 1048576.0, (double)vk_tot_b / 1048576.0
     );
@@ -1358,7 +1358,7 @@ static void pm_glstats_init(void) {
     }
     if (strncmp(g_comm, "box64", 5) == 0 || strncmp(g_comm, "box86", 5) == 0) {
         const char *lp = getenv("LD_PRELOAD");
-        if (lp && strstr(lp, "pm-glstats") != NULL) {
+        if (lp && (strstr(lp, "pm-glstats") != NULL || strstr(lp, "pm_glstats") != NULL)) {
             char cleaned[1024];
             size_t out = 0;
             const char *p = lp;
@@ -1372,7 +1372,7 @@ static void pm_glstats_init(void) {
                 if (len >= sizeof(tok)) len = sizeof(tok) - 1u;
                 memcpy(tok, st, len);
                 tok[len] = '\0';
-                if (strstr(tok, "pm-glstats") != NULL) continue;
+                if (strstr(tok, "pm-glstats") != NULL || strstr(tok, "pm_glstats") != NULL) continue;
                 if (out + len + 2u < sizeof(cleaned)) {
                     if (out > 0) cleaned[out++] = ':';
                     memcpy(cleaned + out, tok, len);

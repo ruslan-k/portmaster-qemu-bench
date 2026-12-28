@@ -20,15 +20,15 @@ find_or_build_glstats_so() {
     if command -v zig >/dev/null 2>&1; then
       local ztarget="aarch64-linux-gnu.2.28"
       [[ "$arch" == "armhf" ]] && ztarget="arm-linux-gnueabihf.2.28"
-      if zig cc -target "$ztarget" -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
+      if zig cc -target "$ztarget" -shared -fPIC -O2 -s -Wl,-soname,libpm_glstats.so "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
         echo "$cache_so"; return 0
       fi
     elif [[ "$arch" == "aarch64" ]] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-      if aarch64-linux-gnu-gcc -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
+      if aarch64-linux-gnu-gcc -shared -fPIC -O2 -s -Wl,-soname,libpm_glstats.so "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
         echo "$cache_so"; return 0
       fi
     elif [[ "$arch" == "armhf" ]] && command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
-      if arm-linux-gnueabihf-gcc -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
+      if arm-linux-gnueabihf-gcc -shared -fPIC -O2 -s -Wl,-soname,libpm_glstats.so "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
         echo "$cache_so"; return 0
       fi
     fi
@@ -45,10 +45,10 @@ launch_guest_port() {
   glstats_64=$(find_or_build_glstats_so aarch64 2>/dev/null || true)
   glstats_32=$(find_or_build_glstats_so armhf 2>/dev/null || true)
   if [[ -n "$glstats_64" && -f "$glstats_64" ]]; then
-    cat "$glstats_64" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/aarch64 && cat > /tmp/pm-glstats/aarch64/pm-glstats.so && chmod 755 /tmp/pm-glstats/aarch64/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/pm-glstats.so /tmp/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/pm-glstats.so /tmp/pm-glstats/pm-glstats.so" 2>/dev/null || true
+    cat "$glstats_64" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/aarch64 && cat > /tmp/pm-glstats/aarch64/libpm_glstats.so && chmod 755 /tmp/pm-glstats/aarch64/libpm_glstats.so && ln -sfn libpm_glstats.so /tmp/pm-glstats/aarch64/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/libpm_glstats.so /tmp/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/libpm_glstats.so /tmp/pm-glstats/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/libpm_glstats.so /tmp/pm-glstats/libpm_glstats.so" 2>/dev/null || true
   fi
   if [[ -n "$glstats_32" && -f "$glstats_32" ]]; then
-    cat "$glstats_32" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/v8l /tmp/pm-glstats/v7l /tmp/pm-glstats/armv7l && cat > /tmp/pm-glstats/v8l/pm-glstats.so && chmod 755 /tmp/pm-glstats/v8l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/v7l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/armv7l/pm-glstats.so" 2>/dev/null || true
+    cat "$glstats_32" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/armhf /tmp/pm-glstats/v8l /tmp/pm-glstats/v7l /tmp/pm-glstats/armv7l && cat > /tmp/pm-glstats/armhf/libpm_glstats.so && chmod 755 /tmp/pm-glstats/armhf/libpm_glstats.so && ln -sfn libpm_glstats.so /tmp/pm-glstats/armhf/pm-glstats.so && for _d in v8l v7l armv7l; do cp -f /tmp/pm-glstats/armhf/libpm_glstats.so /tmp/pm-glstats/\${_d}/libpm_glstats.so && ln -sfn libpm_glstats.so /tmp/pm-glstats/\${_d}/pm-glstats.so; done" 2>/dev/null || true
   fi
   local mali_max_dim="8192" mali_strict_default="0"
   case "${MALI_CORE:-}" in
@@ -154,6 +154,29 @@ if [[ -n "$rt_dev" ]]; then
   fi
 fi
 
+# Register multi-arch libpm_glstats.so in guest ld.so.cache so LD_PRELOAD="libpm_glstats.so"
+# (no '$' or '/') survives double-eval wrappers like westonwrap.sh AND selects aarch64 vs armhf per PID.
+PM_GLSTATS_LD_SPEC=""
+if [[ -f /tmp/pm-glstats/aarch64/libpm_glstats.so ]]; then
+  if command -v ldconfig >/dev/null 2>&1; then
+    _ld_ok=0
+    if [[ -d /etc/ld.so.conf.d ]] && grep -q 'ld\.so\.conf\.d' /etc/ld.so.conf 2>/dev/null; then
+      printf '/tmp/pm-glstats/aarch64\n/tmp/pm-glstats/armhf\n' > /etc/ld.so.conf.d/zz-pm-glstats.conf 2>/dev/null && _ld_ok=1 || true
+    elif [[ -w /etc/ld.so.conf ]]; then
+      grep -qx '/tmp/pm-glstats/aarch64' /etc/ld.so.conf 2>/dev/null || printf '\n/tmp/pm-glstats/aarch64\n/tmp/pm-glstats/armhf\n' >> /etc/ld.so.conf 2>/dev/null || true
+      _ld_ok=1
+    fi
+    if (( _ld_ok == 1 )) && ldconfig 2>/dev/null && ldconfig -p 2>/dev/null | grep -q 'libpm_glstats\.so'; then
+      PM_GLSTATS_LD_SPEC="libpm_glstats.so"
+    fi
+  fi
+  if [[ -z "$PM_GLSTATS_LD_SPEC" ]]; then
+    PM_GLSTATS_LD_SPEC="/tmp/pm-glstats/\$PLATFORM/libpm_glstats.so"
+  fi
+elif [[ -f /tmp/pm-glstats.so ]]; then
+  PM_GLSTATS_LD_SPEC="/tmp/pm-glstats.so"
+fi
+
 if [[ "$GUEST_USER" == "root" ]]; then
   export HOME="$GUEST_HOME"
   export XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"
@@ -196,16 +219,12 @@ if [[ "$GUEST_USER" == "root" ]]; then
   if [[ -f /tmp/pm-strict-input.flag ]]; then
     unset SDL_GAMECONTROLLERCONFIG
   fi
-  if [[ "${PM_DISABLE_GLSTATS:-0}" != "1" && ( -f /tmp/pm-glstats/aarch64/pm-glstats.so || -f /tmp/pm-glstats.so ) ]]; then
+  if [[ "${PM_DISABLE_GLSTATS:-0}" != "1" && -n "${PM_GLSTATS_LD_SPEC:-}" ]]; then
     export PM_GLSTATS_DIR=/tmp/port-glstats
     export PM_GLSTATS_PORTS_DIR="$PORTS_DIR"
     export PM_MALI_STRICT="${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}"
     export PM_MALI_MAX_TEX_DIM="${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}"
-    if [[ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]]; then
-      export LD_PRELOAD="/tmp/pm-glstats/\$PLATFORM/pm-glstats.so${LD_PRELOAD:+:$LD_PRELOAD}"
-    else
-      export LD_PRELOAD="/tmp/pm-glstats.so${LD_PRELOAD:+:$LD_PRELOAD}"
-    fi
+    export LD_PRELOAD="${PM_GLSTATS_LD_SPEC}${LD_PRELOAD:+:$LD_PRELOAD}"
   fi
   cd "$PORTS_DIR"
   rm -f /tmp/port-ld.log* /tmp/port-strace.log
@@ -222,7 +241,8 @@ if [[ "$GUEST_USER" == "root" ]]; then
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders BOX64_SHOWSEGV=1 BOX64_SHOWBT=1 GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; if [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]; then export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG=output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw; fi; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats /tmp/port-ld.log* /tmp/port-strace.log && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; [ -f /tmp/pm-strict-input.flag ] && unset SDL_GAMECONTROLLERCONFIG; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}'; if [ \"\${PM_DIAG_TRACE:-}\" = \"ld\" ]; then export LD_DEBUG=libs,bindings LD_DEBUG_OUTPUT=/tmp/port-ld.log; nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & elif [ \"\${PM_DIAG_TRACE:-}\" = \"syscalls\" ] && command -v strace >/dev/null 2>&1; then nohup strace -f -e trace=file,process,ioctl,mmap -o /tmp/port-strace.log ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & else nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & fi; echo \$! > /tmp/port.pid"
+  PM_LD_SU="${PM_GLSTATS_LD_SPEC//\$/\\\$}"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders BOX64_SHOWSEGV=1 BOX64_SHOWBT=1 GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; if [ -f /usr/share/vulkan/explicit_layer.d/VkLayer_MESA_overlay.json ]; then export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG=output_file=/tmp/port-hud/vk-overlay.csv,fps,frame_timing,submit,draw; fi; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats /tmp/port-ld.log* /tmp/port-strace.log && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; [ -f /tmp/pm-strict-input.flag ] && unset SDL_GAMECONTROLLERCONFIG; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -n \"${PM_LD_SU:-}\" ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_STRICT=\"\${PM_MALI_STRICT:-${MALI_STRICT_DEFAULT:-0}}\" PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"${PM_LD_SU}\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}'; if [ \"\${PM_DIAG_TRACE:-}\" = \"ld\" ]; then export LD_DEBUG=libs,bindings LD_DEBUG_OUTPUT=/tmp/port-ld.log; nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & elif [ \"\${PM_DIAG_TRACE:-}\" = \"syscalls\" ] && command -v strace >/dev/null 2>&1; then nohup strace -f -e trace=file,process,ioctl,mmap -o /tmp/port-strace.log ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & else nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & fi; echo \$! > /tmp/port.pid"
 fi
 EOF
 }

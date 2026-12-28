@@ -500,6 +500,24 @@ def decompile_target(port_dir_str: str, target: str, max_lines: int = 90) -> dic
         return {"ok": False, "error": f"Port directory not found: {port_dir}"}
     max_lines = max(10, min(int(max_lines), 400))
 
+    # Streaming asset archive inspection: Godot .pck (GDPC) or GameMaker IFF (data.win / game.droid / game.unx)
+    t_strip = target.strip()
+    t_low = t_strip.lower()
+    if t_low.endswith((".pck", ".win", ".droid", ".unx", ".ios")) or t_low in ("data.win", "game.droid", "game.unx"):
+        asset_path = port_dir if port_dir.is_file() else _find_file(port_dir, t_strip)
+        if not asset_path or not asset_path.is_file():
+            return {"ok": False, "error": f"Asset archive '{t_strip}' not found under {port_dir}"}
+        try:
+            from linter.asset_inspect import inspect_gamemaker_iff, inspect_godot_pck
+        except ImportError:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from linter.asset_inspect import inspect_gamemaker_iff, inspect_godot_pck
+        with asset_path.open("rb") as af:
+            amagic = af.read(4)
+        if amagic == b"GDPC" or t_low.endswith(".pck"):
+            return inspect_godot_pck(asset_path)
+        return inspect_gamemaker_iff(asset_path)
+
     # Search selectors: "[file::]str:<pattern>" or "[file::]xref:<symbol_or_hex>"
     m_search = re.match(r"^(?:([^:]+)::)?(str|xref):(.+)$", target.strip())
     if m_search:

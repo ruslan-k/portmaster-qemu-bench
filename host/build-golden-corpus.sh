@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Reproducibly builds the 3 ARM64 PortMaster golden regression corpus tarballs:
+# Reproducibly builds the 5 ARM64/armhf PortMaster golden regression corpus tarballs:
 #   - corpus-gles.tar.gz          (GLES3 heavy shader + offscreen FBO + native viewport for gles_spirv & override_res)
 #   - corpus-offline-shim.tar.gz  (libpm_compat.so PM_SHIM_ICASE_OPEN + PM_SHIM_FAST_OFFLINE + restrict=on net test)
 #   - corpus-westonpack.tar.gz    (official weston_pkg_0.2.squashfs westonwrap.sh + nested Wayland/crusty GLES client)
+#   - corpus-vulkan.tar.gz        (zero-header ARM64 Vulkan client: Mali-strict BC mask + vkCreateShaderModule SPIR-V)
+#   - corpus-armhf.tar.gz         (32-bit armhf binary: multi-arch libpm_glstats.so + libpm_compat.armhf.so + westonwrap)
 #
 # Usage: ./host/build-golden-corpus.sh [out_dir=$BENCH_DIR/corpus]
 set -euo pipefail
@@ -16,24 +18,38 @@ mkdir -p "$OUT_DIR"
 
 if command -v zig >/dev/null 2>&1; then
   CC_ARM64=(zig cc -target aarch64-linux-gnu.2.28)
+  CC_ARMHF=(zig cc -target arm-linux-gnueabihf.2.28)
 elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
   CC_ARM64=(aarch64-linux-gnu-gcc)
+  CC_ARMHF=()
+  command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1 && CC_ARMHF=(arm-linux-gnueabihf-gcc)
 else
   echo "ERROR: Need zig or aarch64-linux-gnu-gcc to build ARM64 corpus binaries." >&2
   exit 1
 fi
 
 SHIM_SO=""
+SHIM32_SO=""
 for cand in \
   "$BENCH_DIR/libpm_compat.aarch64.so" \
   "$REPO_ROOT/port-shims/build/libpm_compat.aarch64.so" \
   "${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/libpm_compat.aarch64.so"; do
   [[ -f "$cand" ]] && { SHIM_SO="$cand"; break; }
 done
+for cand in \
+  "$BENCH_DIR/libpm_compat.armhf.so" \
+  "$REPO_ROOT/port-shims/build/libpm_compat.armhf.so" \
+  "${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/libpm_compat.armhf.so"; do
+  [[ -f "$cand" ]] && { SHIM32_SO="$cand"; break; }
+done
+tmp_shim="$(mktemp -d)"
 if [[ -z "$SHIM_SO" && -x "$SCRIPT_DIR/build-compat-shim.sh" ]]; then
-  tmp_shim="$(mktemp -d)"
   "$SCRIPT_DIR/build-compat-shim.sh" aarch64 "$tmp_shim/libpm_compat.aarch64.so" >/dev/null
   SHIM_SO="$tmp_shim/libpm_compat.aarch64.so"
+fi
+if [[ -z "$SHIM32_SO" && -x "$SCRIPT_DIR/build-compat-shim.sh" && ${#CC_ARMHF[@]} -gt 0 ]]; then
+  "$SCRIPT_DIR/build-compat-shim.sh" armhf "$tmp_shim/libpm_compat.armhf.so" >/dev/null || true
+  [[ -f "$tmp_shim/libpm_compat.armhf.so" ]] && SHIM32_SO="$tmp_shim/libpm_compat.armhf.so"
 fi
 if [[ -z "$SHIM_SO" || ! -f "$SHIM_SO" ]]; then
   echo "ERROR: libpm_compat.aarch64.so not found and could not be built." >&2
@@ -474,5 +490,285 @@ wait "$CHILD_PID" 2>/dev/null || true
 SH3
 chmod +x "$WORK/pkg3/Corpus Weston.sh"
 tar -C "$WORK/pkg3" -czf "$OUT_DIR/corpus-westonpack.tar.gz" "Corpus Weston.sh" "corpus_weston"
+
+# ---------------------------------------------------------------------------
+# 4. Zero-header ARM64 Vulkan Mali-strict + SPIR-V module verifier
+# ---------------------------------------------------------------------------
+cat > "$WORK/corpus_vulkan.c" <<'VKEOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef int32_t VkResult;
+typedef void *VkInstance;
+typedef void *VkPhysicalDevice;
+typedef void *VkDevice;
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkShaderModule;
+
+typedef struct { uint32_t sType; const void *pNext; const char *pAppName; uint32_t appVer; const char *pEngName; uint32_t engVer; uint32_t apiVersion; } VkApplicationInfo;
+typedef struct { uint32_t sType; const void *pNext; uint32_t flags; const VkApplicationInfo *pAppInfo; uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames; uint32_t enabledExtCount; const char *const *ppEnabledExtNames; } VkInstanceCreateInfo;
+typedef struct { uint32_t fields[55]; } VkPhysicalDeviceFeatures;
+typedef struct { uint32_t linearTilingFeatures, optimalTilingFeatures, bufferFeatures; } VkFormatProperties;
+typedef struct { uint32_t sType; const void *pNext; uint32_t flags; uint32_t queueFamilyIndex; uint32_t queueCount; const float *pQueuePriorities; } VkDeviceQueueCreateInfo;
+typedef struct { uint32_t sType; const void *pNext; uint32_t flags; uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo *pQueueCreateInfos; uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames; uint32_t enabledExtCount; const char *const *ppEnabledExtNames; const VkPhysicalDeviceFeatures *pEnabledFeatures; } VkDeviceCreateInfo;
+typedef struct { uint32_t sType; const void *pNext; uint32_t flags; size_t codeSize; const uint32_t *pCode; } VkShaderModuleCreateInfo;
+typedef struct { uint32_t sType; const void *pNext; uint64_t allocationSize; uint32_t memoryTypeIndex; } VkMemoryAllocateInfo;
+typedef struct { uint32_t apiVersion, driverVersion, vendorID, deviceID, deviceType; char deviceName[256]; uint8_t uuid[16]; uint8_t pad[1024]; } VkPhysicalDeviceProperties;
+
+/* Real glslangValidator -V SPIR-V 1.0 fragment shader (sin/cos/exp/sqrt/pow) */
+static const uint32_t FRAG_SPV[] = {
+    0x07230203u, 0x00010000u, 0x0008000bu, 0x00000032u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000bu, 0x00000027u, 0x00030010u,
+    0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du,
+    0x00000000u, 0x00030005u, 0x00000008u, 0x00000061u, 0x00030005u, 0x0000000bu, 0x00765576u, 0x00030005u,
+    0x0000001au, 0x00000062u, 0x00050005u, 0x00000027u, 0x4374756fu, 0x726f6c6fu, 0x00000000u, 0x00040047u,
+    0x0000000bu, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000027u, 0x0000001eu, 0x00000000u, 0x00020013u,
+    0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040020u,
+    0x00000007u, 0x00000007u, 0x00000006u, 0x00040017u, 0x00000009u, 0x00000006u, 0x00000002u, 0x00040020u,
+    0x0000000au, 0x00000001u, 0x00000009u, 0x0004003bu, 0x0000000au, 0x0000000bu, 0x00000001u, 0x00040015u,
+    0x0000000cu, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000000cu, 0x0000000du, 0x00000000u, 0x00040020u,
+    0x0000000eu, 0x00000001u, 0x00000006u, 0x0004002bu, 0x00000006u, 0x00000011u, 0x40c90fd0u, 0x0004002bu,
+    0x0000000cu, 0x00000014u, 0x00000001u, 0x0004002bu, 0x00000006u, 0x00000021u, 0x3e800000u, 0x00040017u,
+    0x00000025u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000026u, 0x00000003u, 0x00000025u, 0x0004003bu,
+    0x00000026u, 0x00000027u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000002cu, 0x3dcccccdu, 0x0004002bu,
+    0x00000006u, 0x0000002eu, 0x3fc00000u, 0x0004002bu, 0x00000006u, 0x00000030u, 0x3f800000u, 0x00050036u,
+    0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000007u,
+    0x00000008u, 0x00000007u, 0x0004003bu, 0x00000007u, 0x0000001au, 0x00000007u, 0x00050041u, 0x0000000eu,
+    0x0000000fu, 0x0000000bu, 0x0000000du, 0x0004003du, 0x00000006u, 0x00000010u, 0x0000000fu, 0x00050085u,
+    0x00000006u, 0x00000012u, 0x00000010u, 0x00000011u, 0x0006000cu, 0x00000006u, 0x00000013u, 0x00000001u,
+    0x0000000du, 0x00000012u, 0x00050041u, 0x0000000eu, 0x00000015u, 0x0000000bu, 0x00000014u, 0x0004003du,
+    0x00000006u, 0x00000016u, 0x00000015u, 0x00050085u, 0x00000006u, 0x00000017u, 0x00000016u, 0x00000011u,
+    0x0006000cu, 0x00000006u, 0x00000018u, 0x00000001u, 0x0000000eu, 0x00000017u, 0x00050085u, 0x00000006u,
+    0x00000019u, 0x00000013u, 0x00000018u, 0x0003003eu, 0x00000008u, 0x00000019u, 0x0004003du, 0x00000006u,
+    0x0000001bu, 0x00000008u, 0x0006000cu, 0x00000006u, 0x0000001cu, 0x00000001u, 0x00000004u, 0x0000001bu,
+    0x0004007fu, 0x00000006u, 0x0000001du, 0x0000001cu, 0x0006000cu, 0x00000006u, 0x0000001eu, 0x00000001u,
+    0x0000001bu, 0x0000001du, 0x0004003du, 0x00000006u, 0x0000001fu, 0x00000008u, 0x0006000cu, 0x00000006u,
+    0x00000020u, 0x00000001u, 0x00000004u, 0x0000001fu, 0x00050081u, 0x00000006u, 0x00000022u, 0x00000020u,
+    0x00000021u, 0x0006000cu, 0x00000006u, 0x00000023u, 0x00000001u, 0x0000001fu, 0x00000022u, 0x00050081u,
+    0x00000006u, 0x00000024u, 0x0000001eu, 0x00000023u, 0x0003003eu, 0x0000001au, 0x00000024u, 0x0004003du,
+    0x00000006u, 0x00000028u, 0x00000008u, 0x0004003du, 0x00000006u, 0x00000029u, 0x0000001au, 0x0004003du,
+    0x00000006u, 0x0000002au, 0x00000008u, 0x0006000cu, 0x00000006u, 0x0000002bu, 0x00000001u, 0x00000004u,
+    0x0000002au, 0x00050081u, 0x00000006u, 0x0000002du, 0x0000002bu, 0x0000002cu, 0x0007000cu, 0x00000006u,
+    0x0000002fu, 0x00000001u, 0x0000001au, 0x0000002du, 0x0000002eu, 0x00070050u, 0x00000025u, 0x00000031u,
+    0x00000028u, 0x00000029u, 0x0000002fu, 0x00000030u, 0x0003003eu, 0x00000027u, 0x00000031u, 0x000100fdu,
+    0x00010038u,
+};
+
+int main(void) {
+    void *vk = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!vk) { printf("VK_SKIP=no_libvulkan\n"); fflush(stdout); return 0; }
+
+    VkResult (*p_vkCreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *) = dlsym(vk, "vkCreateInstance");
+    void (*p_vkDestroyInstance)(VkInstance, const void *) = dlsym(vk, "vkDestroyInstance");
+    VkResult (*p_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *) = dlsym(vk, "vkEnumeratePhysicalDevices");
+    void (*p_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *) = dlsym(vk, "vkGetPhysicalDeviceProperties");
+    void (*p_vkGetPhysicalDeviceFeatures)(VkPhysicalDevice, VkPhysicalDeviceFeatures *) = dlsym(vk, "vkGetPhysicalDeviceFeatures");
+    void (*p_vkGetPhysicalDeviceFormatProperties)(VkPhysicalDevice, uint32_t, VkFormatProperties *) = dlsym(vk, "vkGetPhysicalDeviceFormatProperties");
+    VkResult (*p_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *) = dlsym(vk, "vkCreateDevice");
+    void (*p_vkDestroyDevice)(VkDevice, const void *) = dlsym(vk, "vkDestroyDevice");
+    VkResult (*p_vkCreateShaderModule)(VkDevice, const VkShaderModuleCreateInfo *, const void *, VkShaderModule *) = dlsym(vk, "vkCreateShaderModule");
+    void (*p_vkDestroyShaderModule)(VkDevice, VkShaderModule, const void *) = dlsym(vk, "vkDestroyShaderModule");
+    VkResult (*p_vkAllocateMemory)(VkDevice, const VkMemoryAllocateInfo *, const void *, VkDeviceMemory *) = dlsym(vk, "vkAllocateMemory");
+    void (*p_vkFreeMemory)(VkDevice, VkDeviceMemory, const void *) = dlsym(vk, "vkFreeMemory");
+
+    if (!p_vkCreateInstance || !p_vkEnumeratePhysicalDevices || !p_vkCreateDevice || !p_vkCreateShaderModule) {
+        printf("VK_SKIP=missing_syms\n"); fflush(stdout); return 0;
+    }
+
+    VkApplicationInfo app = { 0, NULL, "CorpusVulkan", 1, "PMBench", 1, (1u << 22) | (1u << 12) };
+    VkInstanceCreateInfo ici = { 1, NULL, 0, &app, 0, NULL, 0, NULL };
+    VkInstance inst = NULL;
+    if (p_vkCreateInstance(&ici, NULL, &inst) != 0 || !inst) {
+        printf("VK_SKIP=no_instance\n"); fflush(stdout); return 0;
+    }
+
+    uint32_t pd_cnt = 0;
+    p_vkEnumeratePhysicalDevices(inst, &pd_cnt, NULL);
+    if (pd_cnt == 0) {
+        printf("VK_SKIP=no_icd\n"); fflush(stdout);
+        if (p_vkDestroyInstance) p_vkDestroyInstance(inst, NULL);
+        return 0;
+    }
+    VkPhysicalDevice pds[8];
+    if (pd_cnt > 8) pd_cnt = 8;
+    p_vkEnumeratePhysicalDevices(inst, &pd_cnt, pds);
+    VkPhysicalDevice pd = pds[0];
+
+    VkPhysicalDeviceProperties props;
+    memset(&props, 0, sizeof(props));
+    if (p_vkGetPhysicalDeviceProperties) p_vkGetPhysicalDeviceProperties(pd, &props);
+
+    VkPhysicalDeviceFeatures feats;
+    memset(&feats, 0xFF, sizeof(feats));
+    if (p_vkGetPhysicalDeviceFeatures) p_vkGetPhysicalDeviceFeatures(pd, &feats);
+
+    VkFormatProperties bc1_fp;
+    memset(&bc1_fp, 0xFF, sizeof(bc1_fp));
+    if (p_vkGetPhysicalDeviceFormatProperties) p_vkGetPhysicalDeviceFormatProperties(pd, 131u, &bc1_fp);
+
+    int bc_masked = (feats.fields[22] == 0u && bc1_fp.optimalTilingFeatures == 0u) ? 1 : 0;
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = { 2, NULL, 0, 0, 1, &prio };
+    VkDeviceCreateInfo dci = { 3, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
+    VkDevice dev = NULL;
+    int spv_ok = 0;
+    if (p_vkCreateDevice(pd, &dci, NULL, &dev) == 0 && dev) {
+        if (p_vkAllocateMemory) {
+            VkMemoryAllocateInfo mai = { 5, NULL, 2u * 1024u * 1024u, 0 };
+            VkDeviceMemory mem = 0;
+            if (p_vkAllocateMemory(dev, &mai, NULL, &mem) == 0 && mem && p_vkFreeMemory) {
+                p_vkFreeMemory(dev, mem, NULL);
+            }
+        }
+        VkShaderModuleCreateInfo smci = { 16, NULL, 0, sizeof(FRAG_SPV), FRAG_SPV };
+        VkShaderModule mod = 0;
+        if (p_vkCreateShaderModule(dev, &smci, NULL, &mod) == 0 && mod) {
+            spv_ok = 1;
+            if (p_vkDestroyShaderModule) p_vkDestroyShaderModule(dev, mod, NULL);
+        }
+        if (p_vkDestroyDevice) p_vkDestroyDevice(dev, NULL);
+    }
+    if (p_vkDestroyInstance) p_vkDestroyInstance(inst, NULL);
+
+    printf("VK_BC_MASKED=%d VK_SPV_OK=%d VK_DEV=%s\n", bc_masked, spv_ok, props.deviceName);
+    fflush(stdout);
+    return 0;
+}
+VKEOF
+
+"${CC_ARM64[@]}" -O2 -s -Wall -Wextra -Werror "$WORK/corpus_vulkan.c" -o "$WORK/corpus_vulkan" -ldl
+mkdir -p "$WORK/pkg4/corpus_vulkan"
+cp "$WORK/corpus_vulkan" "$WORK/pkg4/corpus_vulkan/corpus_vulkan"
+chmod +x "$WORK/pkg4/corpus_vulkan/corpus_vulkan"
+cat > "$WORK/pkg4/Corpus Vulkan.sh" <<'SH4'
+#!/bin/bash
+XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+if [ -d "/opt/system/Tools/PortMaster/" ]; then controlfolder="/opt/system/Tools/PortMaster"
+elif [ -d "/opt/tools/PortMaster/" ]; then controlfolder="/opt/tools/PortMaster"
+elif [ -d "$XDG_DATA_HOME/PortMaster/" ]; then controlfolder="$XDG_DATA_HOME/PortMaster"
+else controlfolder="/roms/ports/PortMaster"; fi
+[ -f "$controlfolder/control.txt" ] && source "$controlfolder/control.txt"
+GAMEDIR="$(cd "$(dirname "$0")/corpus_vulkan" && pwd)"
+cd "$GAMEDIR"
+exec "$GAMEDIR/corpus_vulkan"
+SH4
+chmod +x "$WORK/pkg4/Corpus Vulkan.sh"
+tar -C "$WORK/pkg4" -czf "$OUT_DIR/corpus-vulkan.tar.gz" "Corpus Vulkan.sh" "corpus_vulkan"
+
+# ---------------------------------------------------------------------------
+# 5. 32-bit armhf multi-arch libpm_glstats.so + libpm_compat.armhf.so verifier
+# ---------------------------------------------------------------------------
+if [[ ${#CC_ARMHF[@]} -gt 0 && -n "$SHIM32_SO" && -f "$SHIM32_SO" ]]; then
+cat > "$WORK/corpus_armhf.c" <<'A32EOF'
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    const char *tag = (argc > 1 && argv[1][0]) ? argv[1] : "direct";
+    int is32 = (sizeof(void *) == 4) ? 1 : 0;
+
+    int icase_ok = 0;
+    FILE *fp = fopen("assets/test32.TXT", "r");
+    if (fp) {
+        char buf[64] = {0};
+        if (fgets(buf, sizeof(buf), fp) && strncmp(buf, "HELLO_ARMHF", 11) == 0) icase_ok = 1;
+        fclose(fp);
+    }
+
+    struct addrinfo *res = NULL;
+    int gai_rc = getaddrinfo("armhf-offline.example.invalid", "443", NULL, &res);
+    if (res) freeaddrinfo(res);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int conn_rc = -1;
+    if (fd >= 0) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(443);
+        inet_pton(AF_INET, "192.0.2.1", &sa.sin_addr);
+        conn_rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+        close(fd);
+    }
+
+    struct statfs sf;
+    struct statvfs sv;
+    int statfs_ok = 0;
+    if (statfs("/", &sf) == 0 && statvfs("/", &sv) == 0) {
+        uint64_t b1 = (uint64_t)sf.f_bavail * (uint64_t)(sf.f_bsize > 0 ? sf.f_bsize : 4096);
+        uint64_t b2 = (uint64_t)sv.f_bavail * (uint64_t)(sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize);
+        if (b1 <= 2147483647ULL && b2 <= 2147483647ULL) statfs_ok = 1;
+    }
+
+    int offline_ok = (gai_rc != 0 && conn_rc != 0) ? 1 : 0;
+    printf("ARMHF_%s IS32=%d ICASE32_OK=%d OFFLINE32_OK=%d STATFS32_OK=%d\n",
+           tag, is32, icase_ok, offline_ok, statfs_ok);
+    fflush(stdout);
+    return 0;
+}
+A32EOF
+
+"${CC_ARMHF[@]}" -O2 -s -Wall -Wextra -Werror "$WORK/corpus_armhf.c" -o "$WORK/corpus_armhf"
+mkdir -p "$WORK/pkg5/corpus_armhf/libs.armhf" "$WORK/pkg5/corpus_armhf/Assets"
+cp "$WORK/corpus_armhf" "$WORK/pkg5/corpus_armhf/corpus_armhf"
+cp "$SHIM32_SO" "$WORK/pkg5/corpus_armhf/libs.armhf/libpm_compat.so"
+printf 'HELLO_ARMHF\n' > "$WORK/pkg5/corpus_armhf/Assets/Test32.txt"
+chmod +x "$WORK/pkg5/corpus_armhf/corpus_armhf" "$WORK/pkg5/corpus_armhf/libs.armhf/libpm_compat.so"
+cat > "$WORK/pkg5/Corpus Armhf.sh" <<'SH5'
+#!/bin/bash
+if [ ! -e /lib/ld-linux-armhf.so.3 ] && [ ! -e /usr/lib/ld-linux-armhf.so.3 ] && [ ! -e /lib32/ld-linux-armhf.so.3 ]; then
+  echo "ARMHF_SKIP=no_armhf_ld"
+  exit 0
+fi
+
+GAMEDIR="$(cd "$(dirname "$0")/corpus_armhf" && pwd)"
+cd "$GAMEDIR"
+export PM_SHIM_FAST_OFFLINE=1
+export PM_SHIM_ICASE_OPEN=1
+export PM_SHIM_CLAMP_STATFS32=1
+export PM_SHIM_GAMEDIR="$GAMEDIR"
+
+# 1. Direct 32-bit armhf run: libpm_glstats.so (via ld.so.cache) + 32-bit libpm_compat.so
+LD_PRELOAD="${LD_PRELOAD:+${LD_PRELOAD}:}$GAMEDIR/libs.armhf/libpm_compat.so" "$GAMEDIR/corpus_armhf" direct
+
+# 2. Wrapped inside 64-bit westonwrap32.sh (verifies LD_PRELOAD=libpm_glstats.so survives double-eval & 64->32 exec)
+WESTON_SQ=""
+for cand in \
+  "/mnt/pm-runtimes/weston_pkg_0.2.squashfs" \
+  "/opt/system/Tools/PortMaster/libs/weston_pkg_0.2.squashfs" \
+  "/storage/.config/PortMaster/libs/weston_pkg_0.2.squashfs"; do
+  [ -f "$cand" ] && { WESTON_SQ="$cand"; break; }
+done
+if [ -n "$WESTON_SQ" ]; then
+  WESTON_MNT="/tmp/pm-weston-armhf"
+  mkdir -p "$WESTON_MNT"
+  mountpoint -q "$WESTON_MNT" || mount -t squashfs -o loop,ro "$WESTON_SQ" "$WESTON_MNT" 2>/dev/null || true
+  if [ -x "$WESTON_MNT/westonwrap32.sh" ]; then
+    WRAPPED_PRELOAD="$GAMEDIR/libs.armhf/libpm_compat.so" timeout 20 "$WESTON_MNT/westonwrap32.sh" headless noop kiosk system "$GAMEDIR/corpus_armhf" weston || true
+    "$WESTON_MNT/westonwrap.sh" cleanup >/dev/null 2>&1 || true
+  fi
+  umount -l "$WESTON_MNT" >/dev/null 2>&1 || true
+fi
+SH5
+chmod +x "$WORK/pkg5/Corpus Armhf.sh"
+tar -C "$WORK/pkg5" -czf "$OUT_DIR/corpus-armhf.tar.gz" "Corpus Armhf.sh" "corpus_armhf"
+fi
 
 ls -lh "$OUT_DIR"/corpus-*.tar.gz

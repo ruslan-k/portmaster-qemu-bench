@@ -22,9 +22,9 @@ ZIG_BIN="${ZIG:-$(command -v zig 2>/dev/null || echo /home/linuxbrew/.linuxbrew/
 case "$ARCH" in
   aarch64)
     if [[ -x "$ZIG_BIN" ]]; then
-      "$ZIG_BIN" cc -target aarch64-linux-gnu.2.28 -shared -fPIC -O2 -s -Wall -Wextra -Werror "$SRC" -o "$OUT" -ldl
+      "$ZIG_BIN" cc -target aarch64-linux-gnu.2.28 -shared -fPIC -O2 -s -Wall -Wextra -Werror -Wl,-soname,libpm_compat.so "$SRC" -o "$OUT" -ldl -lpthread
     elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-      aarch64-linux-gnu-gcc -shared -fPIC -O2 -s -Wall -Wextra -Werror "$SRC" -o "$OUT" -ldl
+      aarch64-linux-gnu-gcc -shared -fPIC -O2 -s -Wall -Wextra -Werror -Wl,-soname,libpm_compat.so "$SRC" -o "$OUT" -ldl -lpthread
     else
       echo "No ARM64 cross-compiler (zig or aarch64-linux-gnu-gcc) found" >&2
       exit 1
@@ -32,16 +32,16 @@ case "$ARCH" in
     ;;
   armhf)
     if [[ -x "$ZIG_BIN" ]]; then
-      "$ZIG_BIN" cc -target arm-linux-gnueabihf.2.28 -shared -fPIC -O2 -s -Wall -Wextra -Werror "$SRC" -o "$OUT" -ldl
+      "$ZIG_BIN" cc -target arm-linux-gnueabihf.2.28 -shared -fPIC -O2 -s -Wall -Wextra -Werror -Wl,-soname,libpm_compat.so "$SRC" -o "$OUT" -ldl -lpthread
     elif command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
-      arm-linux-gnueabihf-gcc -shared -fPIC -O2 -s -Wall -Wextra -Werror "$SRC" -o "$OUT" -ldl
+      arm-linux-gnueabihf-gcc -shared -fPIC -O2 -s -Wall -Wextra -Werror -Wl,-soname,libpm_compat.so "$SRC" -o "$OUT" -ldl -lpthread
     else
       echo "No armhf cross-compiler (zig or arm-linux-gnueabihf-gcc) found" >&2
       exit 1
     fi
     ;;
   native)
-    gcc -shared -fPIC -O2 -s -Wall -Wextra -Werror "$SRC" -o "$OUT" -ldl
+    gcc -shared -fPIC -O2 -s -Wall -Wextra -Werror -Wl,-soname,libpm_compat.so "$SRC" -o "$OUT" -ldl -lpthread
     ;;
   *)
     echo "Unsupported arch: $ARCH (use aarch64, armhf, or native)" >&2

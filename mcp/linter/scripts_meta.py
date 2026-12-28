@@ -10,6 +10,11 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from .asset_inspect import (
+    check_godot_runtime_compatibility,
+    inspect_gamemaker_iff,
+    inspect_godot_pck,
+)
 from .elf_abi import (
     _fmt_ver,
     _parse_ver_tuple,
@@ -401,6 +406,10 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
     seen_lower: dict[str, Path] = {}
     highest_glibc: tuple[int, ...] | None = None
     highest_glibcxx: tuple[int, ...] | None = None
+    godot_pcks: list[dict] = []
+    gamemaker_iffs: list[dict] = []
+    gm_wav_warn_mb = 80.0 if (profile in ("h700-muos", "r36s-archr")) else 120.0
+    gm_tex_limit = 4096 if (profile in ("r36s-archr",)) else 8192
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
@@ -455,6 +464,34 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
 
             with full.open("rb") as f:
                 magic = f.read(4)
+            low_name = name.lower()
+            if magic == b"GDPC" and low_name.endswith(".pck"):
+                pck_info = inspect_godot_pck(full)
+                if pck_info.get("ok"):
+                    godot_pcks.append(pck_info)
+                    if pck_info.get("godot_desktop_tex_risk"):
+                        warnings.append(
+                            f"GODOT_DESKTOP_TEX_RISK: {rel} (Godot {pck_info['engine_version']}) contains desktop S3TC/BPTC "
+                            f"textures ({pck_info['desktop_compressed_textures']} hit(s), e.g. {pck_info['desktop_texture_samples'][:2]}) "
+                            "that fail or show black on Mali-G31/G52/G57 without ETC2/ASTC export"
+                        )
+            elif magic == b"FORM" and (low_name in ("data.win", "game.droid", "game.unx", "game.ios") or low_name.endswith((".win", ".droid", ".unx"))):
+                gm_info = inspect_gamemaker_iff(full, max_tex_limit=gm_tex_limit, wav_oom_warn_mb=gm_wav_warn_mb)
+                if gm_info.get("ok"):
+                    gamemaker_iffs.append(gm_info)
+                    tx = gm_info.get("txtr") or {}
+                    au = gm_info.get("audo") or {}
+                    if tx.get("mali_tex_size_risk"):
+                        warnings.append(
+                            f"GAMEMAKER_TEX_SIZE_RISK: {rel} ({gm_info['build_type']}) has texture atlas up to "
+                            f"{tx['max_width']}x{tx['max_height']} (> {gm_tex_limit}px limit; "
+                            f"{tx['pages_over_8192']} pages > 8192, {tx['pages_over_4096']} pages > 4096)"
+                        )
+                    if au.get("uma_oom_risk"):
+                        warnings.append(
+                            f"GAMEMAKER_AUDO_OOM_RISK: {rel} embeds {au['wav_total_mb']} MB of uncompressed WAV in AUDO "
+                            f"({au['wav_count']} banks; gmloader loads AUDO into RAM -> OOM risk on 1 GB / zram=0 handhelds; convert to external OGG)"
+                        )
             if magic == b"\x7fELF":
                 elf_checked += 1
                 vn_info = inspect_elf_verneed(full)
@@ -600,6 +637,8 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                     warnings.append(
                         f"port.json attr.runtime declares squashfs '{rt_name}', but launch .sh does not reference '$controlfolder/libs/'"
                     )
+            for pck_info in godot_pcks:
+                warnings.extend(check_godot_runtime_compatibility(pck_info, [str(r) for r in runtimes if isinstance(r, str)]))
             declared_arches = pdata.get("attr", {}).get("arch")
             if isinstance(declared_arches, list) and declared_arches:
                 arch_set = {str(a).strip().lower() for a in declared_arches if isinstance(a, str) and a.strip()}
@@ -653,7 +692,7 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         if dims and dims != (640, 480):
             warnings.append(f"{shot.name} dimensions are {dims[0]}x{dims[1]} (expected 640x480)")
 
-    return {
+    out_res = {
         "ok": len(errors) == 0,
         "target_profile": profile,
         "max_glibc_limit": resolved_glibc,
@@ -664,5 +703,10 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         "errors": errors,
         "warnings": warnings,
     }
+    if godot_pcks:
+        out_res["godot_pck_audit"] = godot_pcks
+    if gamemaker_iffs:
+        out_res["gamemaker_iff_audit"] = gamemaker_iffs
+    return out_res
 
 
