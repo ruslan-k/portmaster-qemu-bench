@@ -125,9 +125,50 @@ def _adjust_elf_vma(bin_path: Path, rva: int) -> int:
     return rva
 
 
+def _elf_vma_to_file_offset(bin_path: Path, vma: int, read_len: int = 16) -> tuple[int | None, str | None]:
+    """Translate an ELF virtual address (VMA) to exact file offset via PT_LOAD headers and read original bytes."""
+    try:
+        with bin_path.open("rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+                return None, None
+            ei_class, ei_data = hdr[4], hdr[5]
+            if ei_class not in (1, 2) or ei_data not in (1, 2):
+                return None, None
+            endian = "<" if ei_data == 1 else ">"
+            if ei_class == 1:
+                _, _, _, _, e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from(f"{endian}HHIIIIIHHH", hdr, 16)
+            else:
+                _, _, _, _, e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from(f"{endian}HHIQQQIHHH", hdr, 16)
+            if e_phoff == 0 or e_phnum == 0 or e_phnum > 256:
+                return None, None
+            f.seek(e_phoff)
+            ph_raw = f.read(e_phnum * e_phentsize)
+            for i in range(e_phnum):
+                off = i * e_phentsize
+                if ei_class == 1:
+                    pt, po, pv, _, pfz = struct.unpack_from(f"{endian}IIIII", ph_raw, off)
+                else:
+                    pt, _, po, pv, _, pfz = struct.unpack_from(f"{endian}IIQQQQ", ph_raw, off)
+                if pt == 1 and pfz > 0 and pv <= vma < pv + pfz:
+                    file_off = po + (vma - pv)
+                    f.seek(file_off)
+                    raw = f.read(max(1, min(read_len, (pv + pfz) - vma)))
+                    return file_off, raw.hex()
+    except OSError:
+        pass
+    return None, None
+
+
 def _decompile_native_elf(bin_path: Path, rva: int, max_lines: int) -> dict:
     rva = _adjust_elf_vma(bin_path, rva)
     addr_hex = hex(rva)
+    file_off, orig_hex = _elf_vma_to_file_offset(bin_path, rva, 16)
+    patch_meta: dict = {}
+    if file_off is not None:
+        patch_meta["file_offset_hex"] = hex(file_off)
+    if orig_hex:
+        patch_meta["orig_bytes_hex"] = orig_hex
     rz = _find_tool("rizin") or _find_tool("r2")
     if rz:
         base_tool = os.path.basename(rz)
@@ -158,6 +199,7 @@ def _decompile_native_elf(bin_path: Path, rva: int, max_lines: int) -> dict:
                 return {
                     "backend": f"{base_tool}+{suffix}",
                     "vma": addr_hex,
+                    **patch_meta,
                     "truncated": len(lines) > max_lines,
                     "code": "\n".join(lines[:max_lines]),
                 }
@@ -178,10 +220,12 @@ def _decompile_native_elf(bin_path: Path, rva: int, max_lines: int) -> dict:
                 lines = proc.stdout.strip().splitlines()
                 return {
                     "backend": tool,
+                    "vma": addr_hex,
+                    **patch_meta,
                     "truncated": len(lines) > max_lines,
                     "code": "\n".join(lines[:max_lines]),
                 }
-    return {"backend": "none", "error": "Install r2/rizin (+ r2ghidra/rz-ghidra) or llvm-objdump/objdump on the host"}
+    return {"backend": "none", "vma": addr_hex, **patch_meta, "error": "Install r2/rizin (+ r2ghidra/rz-ghidra) or llvm-objdump/objdump on the host"}
 
 
 def _decompile_managed_dll(dll_path: Path, selector: str, max_lines: int) -> dict:

@@ -152,6 +152,15 @@ QEMU_ARGS=(
   -pidfile "$WORKDIR/qemu.pid"
 )
 
+# Optional shared read-only PortMaster *.squashfs runtime cache (zero CoW overhead across slots)
+RUNTIMES_DISK="${PM_RUNTIMES_DISK:-$BENCH_DIR/port-disks/runtimes-cache.qcow2}"
+if [[ "${PM_DISABLE_RUNTIMES_CACHE:-0}" != "1" && -r "$RUNTIMES_DISK" ]]; then
+  QEMU_ARGS+=(
+    -drive "file=${RUNTIMES_DISK},format=qcow2,if=none,id=runtimesdisk,readonly=on,cache=unsafe${QEMU_AIO_OPT}"
+    -device "virtio-blk-pci,drive=runtimesdisk,serial=PM_RUNTIMES,iothread=iothread0"
+  )
+fi
+
 # Optional QEMU TCG profiling plugins (zero overhead unless PM_TCG_PROFILE is explicitly set)
 QEMU_PLUGIN_DIR="${PM_QEMU_PLUGIN_DIR:-$BENCH_DIR/lib/qemu-plugins}"
 if [[ -n "${PM_TCG_PROFILE:-}" && -d "$QEMU_PLUGIN_DIR" ]]; then

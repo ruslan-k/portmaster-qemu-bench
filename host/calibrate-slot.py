@@ -325,6 +325,8 @@ def build_cal_env_text(
     subsystem_ratios: dict[str, float] | None = None,
     profile_hash: str | None = None,
     uma_vram_tax_mb: int | None = None,
+    zram_mb: int | None = None,
+    cma_total_mb: int | None = None,
 ) -> str:
     aot_scale, jit_scale = derive_hw_fps_scales(fidelity_ratio)
     lines = [
@@ -342,6 +344,10 @@ def build_cal_env_text(
     ]
     if uma_vram_tax_mb is not None and uma_vram_tax_mb >= 0:
         lines.append(f'PM_CAL_UMA_TAX_MB="{int(uma_vram_tax_mb)}"')
+    if zram_mb is not None and zram_mb >= 0:
+        lines.append(f'PM_CAL_ZRAM_MB="{int(zram_mb)}"')
+    if cma_total_mb is not None and cma_total_mb >= 0:
+        lines.append(f'PM_CAL_CMA_MB="{int(cma_total_mb)}"')
     if subsystem_ratios:
         r_str = ",".join(f"{k}={v:.2f}" for k, v in subsystem_ratios.items())
         lines.append(f'PM_CPU_SUBSYSTEM_RATIOS="{r_str}"')
@@ -559,6 +565,8 @@ def calibrate_profile(
     disp_h = int(target_fp.get("display", {}).get("height") or prof_env.get("DISPLAY_HEIGHT", "480"))
     uma_tax = int(prof_env.get("UMA_VRAM_TAX_MB") or default_uma_vram_tax_mb(disp_w, disp_h))
     target_avail = int(target_fp.get("memory", {}).get("mem_avail_idle_mb", 512))
+    target_zram = int(target_fp.get("memory", {}).get("zram_mb", -1))
+    target_cma = int(target_fp.get("memory", {}).get("cma_total_mb", 0))
     probe_ram = int(prof_env.get("QEMU_RAM_MB", "1024"))
     ports_dir = prof_env.get("GUEST_PORTS_DIR", "/storage/roms/ports")
     is_biglittle = bool(prof_env.get("BIGLITTLE_LITTLE_COUNT")) and len(target_clusters) >= 2
@@ -604,6 +612,8 @@ def calibrate_profile(
             sd_bps_read=sd_read, sd_bps_write=sd_write, sd_iops=sd_iops,
             fidelity_ratio=fidelity, verified=verify, cpu_error_pct=0.0, ram_error_mb=0,
             subsystem_ratios=top_ratios, profile_hash=prof_hash, uma_vram_tax_mb=uma_tax,
+            zram_mb=target_zram if target_zram >= 0 else None,
+            cma_total_mb=target_cma if target_cma > 0 else None,
         )
         out_cal.write_text(cal_txt, encoding="utf-8")
         return {
@@ -697,6 +707,8 @@ def calibrate_profile(
             sd_bps_read=sd_read, sd_bps_write=sd_write, sd_iops=sd_iops,
             fidelity_ratio=fidelity, verified=False, cpu_error_pct=None, ram_error_mb=None,
             subsystem_ratios=top_ratios, profile_hash=prof_hash, uma_vram_tax_mb=uma_tax,
+            zram_mb=target_zram if target_zram >= 0 else None,
+            cma_total_mb=target_cma if target_cma > 0 else None,
         ),
         encoding="utf-8",
     )

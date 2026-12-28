@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Deterministic input trace resolver/replayer and ephemeral QEMU TCG profiling runner
+
+resolve_trace_path() {
+  local trace_ref="${1:-latest}"
+  local report_base="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/reports"
+  local launch_slug
+  launch_slug=$(cat "$WORKDIR/launch_sh.name" 2>/dev/null | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//; s/_$//')
+  [[ -n "$launch_slug" ]] || launch_slug="session"
+  local trace_path="" other_prof=""
+  if [[ "$trace_ref" == "latest" ]]; then
+    trace_path="${report_base}/${PROFILE}/${launch_slug}.latest.trace.json"
+  elif [[ "$trace_ref" == *:latest ]]; then
+    other_prof="${trace_ref%:latest}"
+    trace_path="${report_base}/${other_prof}/${launch_slug}.latest.trace.json"
+  elif [[ -f "$trace_ref" ]]; then
+    trace_path="$trace_ref"
+  elif [[ -f "${report_base}/${PROFILE}/${trace_ref//:/_}.trace.json" ]]; then
+    trace_path="${report_base}/${PROFILE}/${trace_ref//:/_}.trace.json"
+  elif [[ "$trace_ref" == *:* ]]; then
+    other_prof="${trace_ref%%:*}"
+    trace_path="${report_base}/${other_prof}/${trace_ref//:/_}.trace.json"
+  fi
+  if [[ -n "$trace_path" && -f "$trace_path" ]]; then
+    printf '%s\n' "$trace_path"
+    return 0
+  fi
+  return 1
+}
+
+cmd_session_replay() {
+  SID="$1"
+  TRACE_REF="${2:-latest}"
+  FRAME_MODE="${3:-compact}"
+  FREEZE_AFTER="${4:-0}"
+  TELEMETRY="${5:-full}"
+  SYNC_VISUAL="${6:-0}"
+  VISUAL_TIMEOUT_SEC="${7:-12}"
+  VISUAL_MAX_HAMMING="${8:-12}"
+  verify_session "$SID"
+
+  REPORT_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/reports"
+  LAUNCH_SLUG=$(cat "$WORKDIR/launch_sh.name" 2>/dev/null | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//; s/_$//')
+  [[ -n "$LAUNCH_SLUG" ]] || LAUNCH_SLUG="session"
+  TRACE_PATH=""
+  if [[ "$TRACE_REF" == "latest" ]]; then
+    TRACE_PATH="${REPORT_BASE}/${PROFILE}/${LAUNCH_SLUG}.latest.trace.json"
+  elif [[ "$TRACE_REF" == *:latest ]]; then
+    OTHER_PROF="${TRACE_REF%:latest}"
+    TRACE_PATH="${REPORT_BASE}/${OTHER_PROF}/${LAUNCH_SLUG}.latest.trace.json"
+  elif [[ -f "$TRACE_REF" ]]; then
+    TRACE_PATH="$TRACE_REF"
+  elif [[ -f "${REPORT_BASE}/${PROFILE}/${TRACE_REF//:/_}.trace.json" ]]; then
+    TRACE_PATH="${REPORT_BASE}/${PROFILE}/${TRACE_REF//:/_}.trace.json"
+  elif [[ "$TRACE_REF" == *:* ]]; then
+    OTHER_PROF="${TRACE_REF%%:*}"
+    TRACE_PATH="${REPORT_BASE}/${OTHER_PROF}/${TRACE_REF//:/_}.trace.json"
+  fi
+  if [[ -z "$TRACE_PATH" || ! -f "$TRACE_PATH" ]]; then
+    echo "Trace not found for '$TRACE_REF' (checked ${TRACE_PATH:-none})" >&2
+    exit 1
+  fi
+
+  mapfile -t REPLAY_STEP_JSONS < <(jq -c '
+    if type == "array" then
+      [{actions: (map(tostring) | join("; ")), anchor: ""}]
+    elif (.steps | type) == "array" and (.steps | length) > 0 then
+      [.steps[] | {
+        actions: ((.actions // []) | map(tostring) | select(length > 0) | join("; ")),
+        anchor: (.visual_anchor_dhash // "")
+      } | select(.actions != "")]
+    elif (.flat_actions | type) == "array" and (.flat_actions | length) > 0 then
+      [{actions: (.flat_actions | map(tostring) | join("; ")), anchor: ""}]
+    else
+      []
+    end | .[]
+  ' "$TRACE_PATH" 2>/dev/null)
+  if (( ${#REPLAY_STEP_JSONS[@]} == 0 )); then
+    echo "Trace contains no executable actions: $TRACE_PATH" >&2
+    exit 1
+  fi
+  TRACE_SRC_PROF=$(jq -r 'if type == "object" then (.profile // "") else "" end' "$TRACE_PATH" 2>/dev/null || true)
+
+  acquire_core_group_lock "$(cat "$WORKDIR/mode" 2>/dev/null || echo accurate)" "$(cat "$WORKDIR/phys_cores" 2>/dev/null || true)"
+  vm_resume
+  rm -f "$WORKDIR"/strip_*.png "$WORKDIR/frame_strip.jpg"
+  STRIP_IDX=0
+  HAS_CAPTURE=0
+  INPUT_TRANSPORT="virtio-serial"
+  INPUT_PING_MS="null"
+  INPUT_ELAPSED_MS="null"
+  TOTAL_ELAPSED_MS="0"
+  STEPS_REPLAYED=0
+  ACTIONS_REPLAYED=0
+  VISUAL_MATCHED=0
+  VISUAL_TIMEOUTS=0
+  VISUAL_WAITED_MS="0"
+  ALLOW_STRIP=0
+  [[ "$FRAME_MODE" == "strip" ]] && ALLOW_STRIP=1
+
+  for STEP_OBJ in "${REPLAY_STEP_JSONS[@]}"; do
+    STEP_LINE=$(echo "$STEP_OBJ" | jq -r '.actions // ""')
+    STEP_ANCHOR=$(echo "$STEP_OBJ" | jq -r '.anchor // ""')
+    [[ -n "$STEP_LINE" ]] || continue
+    if [[ "$SYNC_VISUAL" == "1" && "$STEP_ANCHOR" =~ ^[0-9a-fA-F]{16}$ ]]; then
+      ANCHOR_RES=$("$BENCH_DIR/analyze-media.py" wait_dhash "$WORKDIR/qmp.sock" "$WORKDIR" "$STEP_ANCHOR" "$VISUAL_TIMEOUT_SEC" "$VISUAL_MAX_HAMMING" 2>/dev/null || echo '{"matched":false,"waited_ms":0}')
+      if [[ "$(echo "$ANCHOR_RES" | jq -r '.matched // false')" == "true" ]]; then
+        VISUAL_MATCHED=$((VISUAL_MATCHED + 1))
+      else
+        VISUAL_TIMEOUTS=$((VISUAL_TIMEOUTS + 1))
+      fi
+      _aw=$(echo "$ANCHOR_RES" | jq -r '.waited_ms // 0')
+      if [[ "$_aw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        VISUAL_WAITED_MS=$(awk -v a="$VISUAL_WAITED_MS" -v b="$_aw" 'BEGIN {printf "%.1f", a + b}')
+      fi
+    fi
+    run_step_actions "$STEP_LINE" "$ALLOW_STRIP"
+    record_trace_step "$STEP_LINE" "$TELEMETRY" "$FREEZE_AFTER" "$STEP_ANCHOR"
+    STEPS_REPLAYED=$((STEPS_REPLAYED + 1))
+    STEP_ACT_CNT=$(printf '%s' "$STEP_LINE" | awk -F';' '{c=0; for(i=1;i<=NF;i++){gsub(/^[ \t]+|[ \t]+$/,"",$i); if(length($i)>0) c++} print c}')
+    ACTIONS_REPLAYED=$((ACTIONS_REPLAYED + STEP_ACT_CNT))
+    if [[ "$INPUT_ELAPSED_MS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      TOTAL_ELAPSED_MS=$(awk -v a="$TOTAL_ELAPSED_MS" -v b="$INPUT_ELAPSED_MS" 'BEGIN {printf "%.1f", a + b}')
+    fi
+  done
+
+  VISUAL_SYNC_JSON=$(jq -n \
+    --argjson en "$([[ "$SYNC_VISUAL" == "1" ]] && echo true || echo false)" \
+    --argjson m "$VISUAL_MATCHED" \
+    --argjson to "$VISUAL_TIMEOUTS" \
+    --argjson w "$VISUAL_WAITED_MS" \
+    '{enabled: $en, matched: $m, timeouts: $to, waited_ms: $w}')
+
+  OUT_FMODE="$FRAME_MODE"
+  if [[ "$FRAME_MODE" == "strip" ]]; then
+    if (( STRIP_IDX < 4 )); then
+      STRIP_IDX=$((STRIP_IDX + 1))
+      qmp_shot "$WORKDIR" "$WORKDIR/strip_${STRIP_IDX}.png"
+    fi
+    cp -f "$WORKDIR/strip_${STRIP_IDX}.png" "$WORKDIR/frame.png" 2>/dev/null || true
+    "$BENCH_DIR/analyze-media.py" make_strip "$WORKDIR/frame_strip.jpg" "$WORKDIR"/strip_*.png >/dev/null 2>&1 || true
+    OUT_FMODE="strip"
+  fi
+
+  if [[ "$TELEMETRY" == "fast" ]]; then
+    if [[ "$OUT_FMODE" != "none" && "$OUT_FMODE" != "strip" ]]; then
+      qmp_shot "$WORKDIR" "$WORKDIR/frame.png"
+    fi
+    VM_PAUSED=false
+    if [[ "$FREEZE_AFTER" == "1" ]]; then
+      vm_pause
+      VM_PAUSED=true
+    fi
+    release_core_group_lock
+    encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$OUT_FMODE"
+    AUDIO_JSON=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
+    jq -n \
+      --arg sid "$SID" --arg prof "$PROFILE" --arg dev "$DEVICE_NAME" --arg cfw "$CFW_NAME" --arg slot "$SLOT" \
+      --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$TOTAL_ELAPSED_MS" \
+      --argjson paused "$VM_PAUSED" --argjson audio "$AUDIO_JSON" \
+      --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
+      --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
+      --argjson vsync "$VISUAL_SYNC_JSON" \
+      --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
+      '{
+        session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber),
+        replayed: true, trace_path: $tpath,
+        trace_source_profile: (if $tprof == "" then null else $tprof end),
+        steps_replayed: $srep, actions_replayed: $arep, visual_sync: $vsync,
+        telemetry: "fast", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
+        vm_paused: $paused, audio_live: $audio, frame_mime: $fmime, frame_b64: $frame
+      }'
+  else
+    STATE_OUT=$(collect_state_json "$SID" "$OUT_FMODE")
+    VM_PAUSED=false
+    if [[ "$FREEZE_AFTER" == "1" ]]; then
+      vm_pause
+      VM_PAUSED=true
+    fi
+    release_core_group_lock
+    echo "$STATE_OUT" | jq \
+      --arg transport "$INPUT_TRANSPORT" --argjson ping "$INPUT_PING_MS" --argjson elapsed "$TOTAL_ELAPSED_MS" \
+      --argjson paused "$VM_PAUSED" \
+      --arg tpath "$TRACE_PATH" --arg tprof "$TRACE_SRC_PROF" \
+      --argjson srep "$STEPS_REPLAYED" --argjson arep "$ACTIONS_REPLAYED" \
+      --argjson vsync "$VISUAL_SYNC_JSON" \
+      '. + {
+        replayed: true, trace_path: $tpath,
+        trace_source_profile: (if $tprof == "" then null else $tprof end),
+        steps_replayed: $srep, actions_replayed: $arep, visual_sync: $vsync,
+        telemetry: "full", input_transport: $transport, input_ping_ms: $ping, input_elapsed_ms: $elapsed,
+        vm_paused: $paused
+      }'
+  fi
+}
+
+cmd_session_profile_tcg() {
+  PROFILE_ARG="${1:?profile required}"
+  ARCHIVE="${2:?archive or port_disk:name required}"
+  LAUNCH_SH="${3:?launch_script required}"
+  TCG_PROF="${4:-rk3326-cache}"
+  TRACE_REF="${5:-}"
+  BOOT_WAIT="${6:-5}"
+  RUN_SEC="${7:-4}"
+  load_profile "$PROFILE_ARG"
+
+  if [[ "$TCG_PROF" != "rk3326-cache" && "$TCG_PROF" != "hotblocks" ]]; then
+    echo "Unsupported tcg_profile: $TCG_PROF (use 'rk3326-cache' or 'hotblocks')" >&2
+    exit 1
+  fi
+  SLOT=49
+  exec 9>"$LOCKDIR/slot-${SLOT}.lock"
+  flock 9
+  WORKDIR="/dev/shm/pm-${PROFILE}-slot-${SLOT}"
+  SSH_PORT=$((SSH_PORT_BASE + SLOT))
+  SSH_CMD=(ssh "${SSH_BASE[@]}" -p "${SSH_PORT}" root@127.0.0.1)
+
+  cleanup_tcg_slot() {
+    [[ -f "$WORKDIR/qemu.pid" ]] && kill "$(cat "$WORKDIR/qemu.pid")" 2>/dev/null || true
+    sleep 0.2
+    cleanup_slot_cgroup
+    rm -rf "$WORKDIR"
+    exec 9>&- 2>/dev/null || true
+  }
+  trap cleanup_tcg_slot EXIT
+
+  PM_TCG_PROFILE="$TCG_PROF" "$BENCH_DIR/start-slot.sh" "$SLOT" accurate "$PROFILE" 9>&-
+  BOOT_LIMIT=120
+  [[ "$TCG_PROF" == "rk3326-cache" ]] && BOOT_LIMIT=240
+  BOOT_OK=0
+  for _ in $(seq 1 "$BOOT_LIMIT"); do
+    if "${SSH_CMD[@]}" "true" 2>/dev/null; then
+      BOOT_OK=1; break
+    fi
+    sleep 1
+  done
+  if (( BOOT_OK == 0 )); then
+    echo '{"ok":false,"error":"Ephemeral TCG profiling VM failed to boot within timeout"}'
+    exit 0
+  fi
+  if [[ -n "${GUEST_WAYLAND_DISPLAY:-}" ]]; then
+    for _ in $(seq 1 25); do
+      "${SSH_CMD[@]}" "test -S '${GUEST_XDG_RUNTIME_DIR}/${GUEST_WAYLAND_DISPLAY}'" 2>/dev/null && break
+      sleep 1
+    done
+  fi
+  PREP_CMD="${PROFILE_PREPARE_CMD:-}"
+  if [[ -z "$PREP_CMD" && -n "${GUEST_LAUNCHER_SVC:-}" ]]; then
+    PREP_CMD="systemctl stop '${GUEST_LAUNCHER_SVC}' 2>/dev/null || true"
+  fi
+  "${SSH_CMD[@]}" "${PREP_CMD:-true}; mkdir -p '${GUEST_PORTS_DIR}'"
+
+  if [[ "$ARCHIVE" == port_disk:* ]]; then
+    DISK_NAME="${ARCHIVE#port_disk:}"
+    BACKING="$BENCH_DIR/port-disks/${DISK_NAME}.qcow2"
+    if [[ ! -f "$BACKING" ]]; then
+      echo "Cached port disk not found: $BACKING" >&2
+      exit 1
+    fi
+    qemu-img create -q -f qcow2 -b "$BACKING" -F qcow2 "$WORKDIR/game.qcow2"
+    "$BENCH_DIR/analyze-media.py" qmp_hotplug_scsi "$WORKDIR/qmp.sock" "$WORKDIR/game.qcow2" sdcard_io >/dev/null
+    ROMS_ROOT="$(dirname "$GUEST_PORTS_DIR")"
+    ROMS_ROOT_Q="$(printf '%q' "$ROMS_ROOT")"
+    "${SSH_CMD[@]}" "
+      for _ in \$(seq 1 30); do [ -b /dev/sda ] && break; sleep 0.1; done
+      modprobe exfat 2>/dev/null || true
+      for _ in 1 2 3; do umount -l ${ROMS_ROOT_Q} 2>/dev/null || break; done
+      mkdir -p ${ROMS_ROOT_Q}
+      mount -t exfat -o umask=000 /dev/sda ${ROMS_ROOT_Q}
+    "
+  else
+    cat "$ARCHIVE" | "${SSH_CMD[@]}" "mkdir -p '${GUEST_PORTS_DIR}' && (tar --no-same-owner --no-same-permissions -xzf - -C '${GUEST_PORTS_DIR}/' 2>/dev/null || tar -xzf - -C '${GUEST_PORTS_DIR}/') && sync"
+  fi
+
+  echo "$LAUNCH_SH" > "$WORKDIR/launch_sh.name"
+  launch_guest_port "$LAUNCH_SH" ""
+  sleep "$BOOT_WAIT"
+
+  if [[ -n "$TRACE_REF" ]]; then
+    TRACE_FILE=$(resolve_trace_path "$TRACE_REF" || true)
+    if [[ -n "$TRACE_FILE" && -f "$TRACE_FILE" ]]; then
+      mapfile -t _tsteps < <(jq -r '.steps[]?.actions // empty' "$TRACE_FILE" 2>/dev/null | head -n 8)
+      for _act in "${_tsteps[@]}"; do
+        run_step_actions "$_act" 0 || true
+      done
+    else
+      sleep "$RUN_SEC"
+    fi
+  else
+    sleep "$RUN_SEC"
+  fi
+
+  # Snapshot active game /proc/<pid>/maps BEFORE cleanly stopping QEMU so TCG plugin flushes summary
+  PORTS_Q=$(printf '%q' "$GUEST_PORTS_DIR")
+  "${SSH_CMD[@]}" "PORTS_DIR=${PORTS_Q} bash -s" <<'MAPEOF' > "$WORKDIR/game.maps" 2>/dev/null || true
+target_pid=""
+for gf in /tmp/port-glstats/stats.*.json; do
+case "$gf" in *.passes.json|*.crash.json) continue ;; esac
+[ -s "$gf" ] || continue
+base=$(basename "$gf"); p="${base#stats.}"; p="${p%.json}"
+[[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && { target_pid="$p"; break; }
+done
+if [ -z "$target_pid" ]; then
+for exe in /proc/[0-9]*/exe; do
+  t=$(readlink "$exe" 2>/dev/null || true)
+  if [[ "$t" == "${PORTS_DIR}/"* ]]; then
+    p="${exe#/proc/}"; target_pid="${p%/exe}"; break
+  fi
+done
+fi
+[ -z "$target_pid" ] && target_pid=$(cat /tmp/port.pid 2>/dev/null || true)
+[ -n "$target_pid" ] && [ -r "/proc/${target_pid}/maps" ] && cat "/proc/${target_pid}/maps"
+MAPEOF
+
+  # Graceful SIGTERM lets QEMU invoke TCG plugin atexit() callbacks and flush tcg-*.log
+  if [[ -f "$WORKDIR/qemu.pid" ]]; then
+    QPID=$(cat "$WORKDIR/qemu.pid")
+    kill -TERM "$QPID" 2>/dev/null || true
+    for _ in $(seq 1 40); do
+      kill -0 "$QPID" 2>/dev/null || break
+      sleep 0.2
+    done
+  fi
+
+  TCG_LOG="$WORKDIR/tcg-cache.log"
+  [[ "$TCG_PROF" == "hotblocks" ]] && TCG_LOG="$WORKDIR/tcg-hotblocks.log"
+  TCG_RES=$("$BENCH_DIR/analyze-media.py" parse_tcg_plugin "$TCG_LOG" "$WORKDIR/game.maps" 15 2>/dev/null || echo '{"ok":false,"error":"TCG plugin log missing (rebuild QEMU with --enable-plugins?)"}')
+  TCG_RES=$(sanitize_json "$TCG_RES" '{"ok":false,"error":"parse_tcg_plugin failed"}')
+  jq -n --arg prof "$PROFILE" --arg tp "$TCG_PROF" --arg ls "$LAUNCH_SH" --argjson res "$TCG_RES" \
+    '{profile: $prof, tcg_profile: $tp, launch_script: $ls} + $res'
+}

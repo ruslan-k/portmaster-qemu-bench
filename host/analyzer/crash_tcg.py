@@ -331,3 +331,48 @@ def parse_tcg_plugin_log(log_path: str, maps_path: str, max_items: int = 15) -> 
         "filtered_non_game_count": filtered_non_game,
         "top_rvas": top,
     }
+
+
+_OOM_KILLED_RE = re.compile(
+    r"Out of memory:\s*Killed process\s+(\d+)\s*\(([^)]+)\)(?:.*?total-vm:(\d+)kB)?(?:.*?anon-rss:(\d+)kB)?(?:.*?file-rss:(\d+)kB)?(?:.*?shmem-rss:(\d+)kB)?",
+    re.IGNORECASE,
+)
+
+
+def parse_oom_dmesg(dmesg_text: str) -> dict | None:
+    """Parse Linux guest dmesg for OOM-killer SIGKILL victims (crucial for zram=0 profiles like h700-muos)."""
+    if not dmesg_text:
+        return None
+    victims: list[dict] = []
+    oom_mentions = 0
+    for line in dmesg_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = _OOM_KILLED_RE.search(s)
+        if m:
+            entry: dict = {
+                "pid": int(m.group(1)),
+                "comm": m.group(2).strip(),
+                "line": s[:240],
+            }
+            if m.group(3):
+                entry["total_vm_mb"] = round(int(m.group(3)) / 1024.0, 1)
+            if m.group(4):
+                entry["anon_rss_mb"] = round(int(m.group(4)) / 1024.0, 1)
+            if m.group(5):
+                entry["file_rss_mb"] = round(int(m.group(5)) / 1024.0, 1)
+            if m.group(6):
+                entry["shmem_rss_mb"] = round(int(m.group(6)) / 1024.0, 1)
+            victims.append(entry)
+            oom_mentions += 1
+        elif "oom-kill:" in s.lower() or "out of memory:" in s.lower():
+            oom_mentions += 1
+    if oom_mentions == 0 and not victims:
+        return None
+    return {
+        "oom_killed": True,
+        "count": len(victims) if victims else oom_mentions,
+        "victims": victims[-8:],
+    }
+

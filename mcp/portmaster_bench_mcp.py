@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.14.0).
+"""Multi-profile, multi-threaded stdio MCP server for PortMaster QEMU + VirGL Handheld Test Bench (v4.15.0).
 
 Device-agnostic `pm_*` tool suite optimized for both small indie ports and multi-GB Unity/Godot/GameMaker ports:
 - Instant 0.1s CoW QMP SCSI hot-plug for cached multi-GB exFAT port disks (`port_disk`)
@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from decompile_target import decompile_target
-from lint_port import lint_port_dir
+from lint_port import autofix_port_dir, lint_port_dir
 
 SSH_TARGET = os.environ.get("PM_SSH_TARGET", "aoostar")
 DISTROBOX = os.environ.get("PM_DISTROBOX", "pm-lab")
@@ -192,7 +192,17 @@ def call_lint_port(args: dict) -> dict:
     if profile:
         profile = validate_profile(profile)
     max_glibc = args.get("max_glibc")
+    autofix = bool(args.get("autofix", False))
+    dry_run = bool(args.get("dry_run", True))
+    case_mismatches = args.get("case_mismatches")
+    if case_mismatches is not None and not isinstance(case_mismatches, list):
+        raise ValueError("case_mismatches must be a list of {requested, actual} objects")
+    af_res = None
+    if autofix:
+        af_res = autofix_port_dir(args["source_path"], dry_run=dry_run, case_mismatches=case_mismatches)
     report = lint_port_dir(args["source_path"], max_glibc=str(max_glibc) if max_glibc else None, profile=profile)
+    if af_res is not None:
+        report["autofix"] = af_res
     return {"content": [{"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}], "isError": False}
 
 
@@ -562,14 +572,30 @@ def summarize_matrix_row(
         and row["hotkey_exit_ok"]
         and row["shader_errors"] == 0
         and (relaunch_ok is None or relaunch_ok)
-        and not any(r in risks for r in ("UMA_OOM_RISK", "DESKTOP_GL_CONTEXT_RISK", "EXFAT_COMPAT_RISK"))
+        and close_data.get("guest_oom_killed") is None
+        and not any(r in risks for r in ("UMA_OOM_RISK", "GUEST_OOM_KILLED", "DESKTOP_GL_CONTEXT_RISK", "EXFAT_COMPAT_RISK"))
     )
+    if close_data.get("guest_oom_killed") is not None:
+        row["guest_oom_killed"] = True
     return row
+
+
+MATRIX_PRESETS: dict[str, list[str]] = {
+    "all": ["r36s-archr", "h700-muos", "tsps-spruce", "rgvitapro-rocknix"],
+    "1gb-strict": ["h700-muos", "r36s-archr"],
+    "mid-high": ["tsps-spruce", "rgvitapro-rocknix"],
+}
 
 
 def call_bench_matrix(args: dict) -> dict:
     launch_script = args["launch_script"]
-    raw_profiles = args.get("profiles") or ["r36s-archr", "tsps-spruce", "rgvitapro-rocknix"]
+    preset_name = str(args.get("preset") or "").strip().lower()
+    if preset_name:
+        if preset_name not in MATRIX_PRESETS:
+            raise ValueError(f"Unknown matrix preset '{preset_name}' (use: {', '.join(sorted(MATRIX_PRESETS))})")
+        raw_profiles = list(MATRIX_PRESETS[preset_name])
+    else:
+        raw_profiles = args.get("profiles") or ["r36s-archr", "h700-muos", "tsps-spruce", "rgvitapro-rocknix"]
     if not isinstance(raw_profiles, list) or not raw_profiles or len(raw_profiles) > 6:
         raise ValueError("profiles must be a non-empty list of 1..6 profile IDs")
     profiles = [validate_profile(p) for p in raw_profiles]
@@ -756,12 +782,14 @@ TOOLS = [
     {
         "name": "pm_lint_port",
         "description": (
-            "Fast local pre-flight PortMaster packaging check before VM boot: CRLF line endings, symlinks, "
+            "Fast local pre-flight PortMaster packaging check before VM boot: CRLF/BOM line endings, symlinks, "
             "exFAT/FAT32 illegal filename chars and case collisions, shellcheck -S error, control.txt/get_controls/"
-            "SDL_GAMECONTROLLERCONFIG/pm_finish, gptokeyb/gptokeyb2 background '&' / -c .gptk path / 15-byte comm audit, "
-            "hardcoded dual-SD paths, ELF architecture/SONAMEs/unresolved DT_NEEDED/RPATH/forbidden GPU libs/"
-            "bundled libSDL2 rotation risk/GLIBC ceiling, port.json attr.runtime/arch cross-check, gameinfo.xml, "
-            "screenshot, and 90MB limit."
+            "SDL_GAMECONTROLLERCONFIG/pm_finish, muOS/non-systemd/pure-ALSA portability audit, gptokeyb/gptokeyb2 "
+            "background '&' / -c .gptk path / 15-byte comm audit, hardcoded dual-SD paths, ELF architecture/SONAMEs/"
+            "unresolved DT_NEEDED/RPATH/forbidden GPU libs/bundled libSDL2 rotation risk/GLIBC ceiling, port.json "
+            "attr.runtime/arch cross-check, gameinfo.xml, screenshot, and 90MB limit. "
+            "Pass autofix=True (default dry_run=True; set dry_run=False to apply) to deterministically strip BOM/CRLF, "
+            "remove hardcoded build-host RPATH via patchelf, and apply two-step case renames from case_mismatches."
         ),
         "inputSchema": {
             "type": "object",
@@ -769,11 +797,33 @@ TOOLS = [
                 "source_path": {"type": "string", "description": "Local directory of the unpacked port."},
                 "profile": {
                     "type": "string",
-                    "description": "Optional target handheld profile ID (e.g. 'r36s-archr', 'rgvitapro-rocknix', 'a133p-crossmix') to auto-select MAX_GLIBC_VER from profile.env.",
+                    "description": "Optional target handheld profile ID (e.g. 'r36s-archr', 'h700-muos', 'tsps-spruce', 'rgvitapro-rocknix') to auto-select MAX_GLIBC_VER from profile.env.",
                 },
                 "max_glibc": {
                     "type": "string",
                     "description": "Optional explicit GLIBC version ceiling overriding profile MAX_GLIBC_VER (default '2.36' when neither profile nor max_glibc is set).",
+                },
+                "autofix": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Run deterministic safe autofix (BOM/CRLF strip, host RPATH removal via patchelf, two-step case_mismatches rename).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When autofix=True, preview planned fixes without modifying files (set dry_run=False to apply).",
+                },
+                "case_mismatches": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "requested": {"type": "string"},
+                            "actual": {"type": "string"},
+                        },
+                        "required": ["requested", "actual"],
+                    },
+                    "description": "Optional list of {requested, actual} case mismatches (e.g. from gl_stats.exfat_case_mismatches) for safe two-step case rename.",
                 },
             },
             "required": ["source_path"],
@@ -975,7 +1025,9 @@ TOOLS = [
             "Local headless targeted decompilation & search router for closed-source ports: takes a local `port_dir` and "
             "either an address/symbol ('libgame.so+0x42f10', 'libil2cpp.so+0x8b4210', 'Assembly-CSharp.dll::Player.Update') "
             "OR a search selector ('[file::]str:<pattern>' for string + xref lookup, '[file::]xref:<symbol_or_hex>' for "
-            "callers of glReadPixels / function RVAs). Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, `Il2CppDumper`, or `objdump`."
+            "callers of glReadPixels / function RVAs). Native ELF targets also return exact PT_LOAD `file_offset_hex` and "
+            "16-byte `orig_bytes_hex` for verified binary patching. Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, "
+            "`Il2CppDumper`, or `objdump`."
         ),
         "inputSchema": {
             "type": "object",
@@ -1073,11 +1125,16 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "launch_script": {"type": "string", "description": "Launcher script filename, e.g. 'Corpse Party.sh'."},
+                "preset": {
+                    "type": "string",
+                    "enum": ["all", "1gb-strict", "mid-high"],
+                    "description": "Optional profile preset shorthand: 'all' (r36s-archr, h700-muos, tsps-spruce, rgvitapro-rocknix), '1gb-strict' (h700-muos zram=0 + r36s-archr), or 'mid-high' (tsps-spruce + rgvitapro-rocknix).",
+                },
                 "profiles": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "default": ["r36s-archr", "tsps-spruce", "rgvitapro-rocknix"],
-                    "description": "Ordered list of 1..6 target profile IDs to test sequentially.",
+                    "default": ["r36s-archr", "h700-muos", "tsps-spruce", "rgvitapro-rocknix"],
+                    "description": "Ordered list of 1..6 target profile IDs to test sequentially (overridden when preset is set).",
                 },
                 "source_path": {"type": "string", "description": "Local port directory or .tar.gz (uploaded once and reused across profiles)."},
                 "port_disk": {"type": "string", "description": "Single cached port_disk name shared across profiles."},
@@ -1169,7 +1226,7 @@ def main() -> None:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.14.0"},
+                    "serverInfo": {"name": "portmaster-qemu-bench", "version": "4.15.0"},
                 },
             })
         elif method == "notifications/initialized":

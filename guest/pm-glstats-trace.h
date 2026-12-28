@@ -65,6 +65,7 @@ static int g_pass_capture_active = 0;
 static uint32_t g_pass_count = 0;
 static pm_pass_entry_t g_passes[PM_MAX_PASSES];
 static pthread_mutex_t g_pass_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*g_pass_dump_prog_cb)(uint32_t program) = NULL;
 static volatile int g_in_crash_handler = 0;
 
 static __thread int32_t tl_trace_tid = 0;
@@ -315,6 +316,9 @@ static void pm_dump_passes_json_locked(uint32_t frame_no) {
             (int)getpid(), g_trace_comm[0] ? g_trace_comm : "unknown", frame_no, g_pass_count);
     for (uint32_t i = 0; i < g_pass_count; i++) {
         const pm_pass_entry_t *p = &g_passes[i];
+        if (p->last_program != 0 && g_pass_dump_prog_cb) {
+            g_pass_dump_prog_cb(p->last_program);
+        }
         fprintf(fp,
                 "    {\"idx\": %u, \"api\": \"%s\", \"target\": \"0x%" PRIx64 "\", "
                 "\"size\": \"%dx%d\", \"format\": \"0x%x\", \"draws\": %u, "

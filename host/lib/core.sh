@@ -141,7 +141,7 @@ read_cal_fidelity_json() {
     local cf
     cf=$("$BENCH_DIR/calibrate-slot.py" --profile "$prof" --print-cal-path 2>/dev/null || true)
     if [[ -n "$cf" && -f "$cf" ]]; then
-      local fid ver preset scoring aot jit ratios uma_tax
+      local fid ver preset scoring aot jit ratios uma_tax zram_mb cma_mb
       fid=$(awk -F'"' '/^PM_CPU_FIDELITY=/{print $2}' "$cf" 2>/dev/null || true)
       ver=$(awk -F'"' '/^PM_CAL_VERIFIED=/{print $2}' "$cf" 2>/dev/null || echo "0")
       preset=$(awk -F'"' '/^PM_CAL_PRESET=/{print $2}' "$cf" 2>/dev/null || echo "game_engine")
@@ -150,6 +150,8 @@ read_cal_fidelity_json() {
       jit=$(awk -F'"' '/^PM_HW_FPS_SCALE_JIT=/{print $2}' "$cf" 2>/dev/null || true)
       ratios=$(awk -F'"' '/^PM_CPU_SUBSYSTEM_RATIOS=/{print $2}' "$cf" 2>/dev/null || true)
       uma_tax=$(awk -F'"' '/^PM_CAL_UMA_TAX_MB=/{print $2}' "$cf" 2>/dev/null || true)
+      zram_mb=$(awk -F'"' '/^PM_CAL_ZRAM_MB=/{print $2}' "$cf" 2>/dev/null || true)
+      cma_mb=$(awk -F'"' '/^PM_CAL_CMA_MB=/{print $2}' "$cf" 2>/dev/null || true)
       if [[ -n "$fid" ]]; then
         jq -n \
           --argjson fid "$fid" \
@@ -160,6 +162,8 @@ read_cal_fidelity_json() {
           --arg jit "$jit" \
           --arg ratios "$ratios" \
           --arg uma "$uma_tax" \
+          --arg zram "$zram_mb" \
+          --arg cma "$cma_mb" \
           '{
             fidelity_ratio: $fid,
             verified: $ver,
@@ -170,7 +174,9 @@ read_cal_fidelity_json() {
           + (if $aot != "" then {hw_fps_scale_aot: ($aot|tonumber)} else {} end)
           + (if $jit != "" then {hw_fps_scale_jit: ($jit|tonumber)} else {} end)
           + (if $ratios != "" then {subsystem_ratios: $ratios} else {} end)
-          + (if $uma != "" then {uma_vram_tax_mb: ($uma|tonumber)} else {} end)'
+          + (if $uma != "" then {uma_vram_tax_mb: ($uma|tonumber)} else {} end)
+          + (if $zram != "" then {zram_mb: ($zram|tonumber)} else {} end)
+          + (if $cma != "" then {cma_total_mb: ($cma|tonumber)} else {} end)'
         return 0
       fi
     fi

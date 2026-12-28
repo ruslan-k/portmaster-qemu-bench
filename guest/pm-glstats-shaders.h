@@ -205,8 +205,31 @@ static void pm_sh_on_delete(GLuint shader) {
     pthread_mutex_unlock(&g_sh_lock);
 }
 
+static void pm_sh_dump_program(uint32_t program) {
+    if (program == 0 || !pm_sh_enabled()) return;
+    pthread_mutex_lock(&g_sh_lock);
+    pm_sh_init_once_locked();
+    if (g_sh_dump_mode >= 2 && g_sh_dump_dir[0]) {
+        pm_program_slot_t *pr = pm_pr_find_or_alloc_locked((GLuint)program, 0);
+        if (pr) {
+            for (uint32_t i = 0; i < pr->count; i++) {
+                pm_shader_slot_t *sl = pm_sh_find_or_alloc_locked(pr->shaders[i], 0);
+                if (sl && sl->src && sl->len > 0) {
+                    char path[512];
+                    snprintf(path, sizeof(path), "%s/pass_prog_%d_%u_sh%u.%s",
+                             g_sh_dump_dir, (int)getpid(), (unsigned)program,
+                             (unsigned)sl->id, pm_sh_ext(sl->type));
+                    pm_sh_write_file_raw(path, sl->src, sl->len);
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_sh_lock);
+}
+
 static void pm_sh_on_attach(GLuint program, GLuint shader) {
     if (program == 0 || shader == 0 || !pm_sh_enabled()) return;
+    g_pass_dump_prog_cb = pm_sh_dump_program;
     pthread_mutex_lock(&g_sh_lock);
     pm_sh_init_once_locked();
     if (g_sh_dump_mode >= 2) {

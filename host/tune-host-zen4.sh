@@ -4,12 +4,13 @@
 # and optionally stabilizes headless AMD iGPU DPM clocks (profile_standard) for low frametime jitter.
 # Safe for immutable distros (Bazzite/Silverblue): writes only runtime /proc and /sys knobs (no ostree changes).
 #
-# Usage: sudo ./host/tune-host-zen4.sh [hugepages_2m=2048] [epp=performance] [gpu_dpm=profile_standard]
+# Usage: sudo ./host/tune-host-zen4.sh [hugepages_2m=3072] [epp=performance] [gpu_dpm=profile_standard]
+#   Default 3072 x 2 MiB (6 GiB) comfortably fits all 4 warm-pool profiles concurrently (rgvitapro + tsps + h700-muos + r36s).
 #   Pass gpu_dpm="auto" to leave Radeon DPM in dynamic auto mode, or "profile_standard"/"high" to
 #   prevent headless Radeon 780M deep-sleep clock dips that inflate frametime_p99_ms.
 set -euo pipefail
 
-HUGEPAGES="${1:-2048}"
+HUGEPAGES="${1:-3072}"
 EPP="${2:-performance}"
 GPU_DPM="${3:-profile_standard}"
 
