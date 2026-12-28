@@ -56,6 +56,12 @@ typedef void (*egl_proc_t)(void);
 #define GL_DRAW_FRAMEBUFFER             0x8CA9
 #define GL_RENDERBUFFER                 0x8D41
 
+#define GL_EXTENSIONS                   0x1F03
+#define GL_NUM_EXTENSIONS               0x821D
+#define GL_MAX_TEXTURE_SIZE             0x0D33
+#define GL_MAX_RENDERBUFFER_SIZE        0x84E8
+#define GL_MAX_CUBE_MAP_TEXTURE_SIZE    0x851C
+
 #define GL_ARRAY_BUFFER                 0x8892
 #define GL_ELEMENT_ARRAY_BUFFER         0x8893
 #define GL_PIXEL_PACK_BUFFER            0x88EB
@@ -204,9 +210,20 @@ static _Thread_local int    tl_in_fs_hook = 0;
 static const char *g_out_dir = NULL;
 static const char *g_ports_dir = NULL;
 static size_t g_ports_dir_len = 0;
+static int g_mali_strict = 0;
+static GLint g_mali_max_tex_dim = 8192;
 static int g_env_checked = 0;
 static char g_comm[48] = "unknown";
 static int g_comm_loaded = 0;
+
+/* PM_MALI_STRICT=1 filtered extension string & indexed table caches */
+static pthread_mutex_t g_ext_lock = PTHREAD_MUTEX_INITIALIZER;
+static const unsigned char *g_ext_raw_ptr = NULL;
+static char g_ext_filtered_buf[65536];
+static const unsigned char *g_exti_ptrs[1024];
+static uint32_t g_exti_count = 0;
+static GLint g_exti_raw_num = -1;
+static uint32_t g_ext_masked_count = 0;
 
 /* Real function pointer cache */
 static void *(*real_dlsym_fn)(void *, const char *) = NULL;
@@ -252,6 +269,9 @@ static void (*real_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum,
 static void (*real_glFinish)(void) = NULL;
 static void (*real_glCompileShader)(GLuint) = NULL;
 static void (*real_glLinkProgram)(GLuint) = NULL;
+static const unsigned char *(*real_glGetString)(GLenum) = NULL;
+static const unsigned char *(*real_glGetStringi)(GLenum, GLuint) = NULL;
+static void (*real_glGetIntegerv)(GLenum, GLint *) = NULL;
 
 static void *get_real_dlsym(void) {
     void *(*fn)(void *, const char *) = __atomic_load_n(&real_dlsym_fn, __ATOMIC_ACQUIRE);
@@ -260,6 +280,8 @@ static void *get_real_dlsym(void) {
         "GLIBC_2.34",
 #if defined(__aarch64__)
         "GLIBC_2.17",
+#elif defined(__arm__)
+        "GLIBC_2.4",
 #elif defined(__x86_64__)
         "GLIBC_2.2.5",
 #else
@@ -304,7 +326,7 @@ static void load_comm_once(void) {
     fclose(fp);
 }
 
-static int stats_enabled(void) {
+static void ensure_env_loaded(void) {
     if (!__atomic_load_n(&g_env_checked, __ATOMIC_ACQUIRE)) {
         const char *d = getenv("PM_GLSTATS_DIR");
         if (d && d[0] != '\0') g_out_dir = d;
@@ -314,9 +336,36 @@ static int stats_enabled(void) {
             g_ports_dir_len = strlen(pd);
             while (g_ports_dir_len > 1 && pd[g_ports_dir_len - 1] == '/') g_ports_dir_len--;
         }
+        const char *ms = getenv("PM_MALI_STRICT");
+        if (ms && strcmp(ms, "1") == 0) {
+            g_mali_strict = 1;
+            const char *md = getenv("PM_MALI_MAX_TEX_DIM");
+            if (md && md[0] != '\0') {
+                int v = atoi(md);
+                if (v >= 1024 && v <= 16384) g_mali_max_tex_dim = (GLint)v;
+            }
+        }
         __atomic_store_n(&g_env_checked, 1, __ATOMIC_RELEASE);
     }
+}
+
+static int stats_enabled(void) {
+    ensure_env_loaded();
     return g_out_dir != NULL;
+}
+
+static int hooks_active(void) {
+    ensure_env_loaded();
+    return g_out_dir != NULL || g_mali_strict;
+}
+
+static int is_blocked_mali_ext(const char *ext) {
+    if (!ext || !ext[0]) return 0;
+    return (strcasestr(ext, "s3tc") != NULL ||
+            strcasestr(ext, "dxt") != NULL ||
+            strcasestr(ext, "bptc") != NULL ||
+            strcasestr(ext, "rgtc") != NULL ||
+            strcasestr(ext, "texture_compression_bc") != NULL);
 }
 
 static int64_t monotonic_ns(void) {
@@ -841,6 +890,7 @@ static void flush_stats_locked(void) {
         "\"max_tex_dim\":%u,\"desktop_tex_s3tc\":%llu,\"desktop_tex_bptc\":%llu,\"desktop_tex_rgtc\":%llu,"
         "\"shaders_compiled_total\":%llu,\"programs_linked_total\":%llu,"
         "\"late_shader_compiles\":%llu,\"late_program_links\":%llu,"
+        "\"mali_strict\":%s,\"mali_masked_exts\":%u,"
         "\"uma_vram_mb\":%.1f,\"uma_vram_peak_mb\":%.1f,"
         "\"tex_mb\":%.1f,\"buf_mb\":%.1f,\"rb_mb\":%.1f",
         (int)pid, g_comm, (unsigned long long)g_frames,
@@ -854,6 +904,7 @@ static void flush_stats_locked(void) {
         max_dim, (unsigned long long)d_s3tc, (unsigned long long)d_bptc, (unsigned long long)d_rgtc,
         (unsigned long long)sh_tot, (unsigned long long)pr_tot,
         (unsigned long long)sh_late, (unsigned long long)pr_late,
+        g_mali_strict ? "true" : "false", g_ext_masked_count,
         (double)cur_b / 1048576.0, (double)peak_b / 1048576.0,
         (double)tex_b / 1048576.0, (double)buf_b / 1048576.0, (double)rb_b / 1048576.0
     );
@@ -1101,6 +1152,102 @@ void glLinkProgram(GLuint program) {
         }
     }
     if (real_glLinkProgram) real_glLinkProgram(program);
+}
+
+const unsigned char *glGetStringi(GLenum name, GLuint index);
+void glGetIntegerv(GLenum pname, GLint *data);
+
+static void refresh_exti_cache_locked(void) {
+    RESOLVE_GLES(glGetIntegerv);
+    RESOLVE_GLES(glGetStringi);
+    if (!real_glGetIntegerv || !real_glGetStringi) return;
+    GLint raw_num = 0;
+    real_glGetIntegerv(GL_NUM_EXTENSIONS, &raw_num);
+    if (raw_num < 0) raw_num = 0;
+    if (raw_num == g_exti_raw_num && g_exti_count > 0) return;
+
+    g_exti_raw_num = raw_num;
+    g_exti_count = 0;
+    uint32_t masked = 0;
+    for (GLint i = 0; i < raw_num && g_exti_count < 1024u; i++) {
+        const unsigned char *s = real_glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (!s) continue;
+        if (is_blocked_mali_ext((const char *)s)) {
+            masked++;
+            continue;
+        }
+        g_exti_ptrs[g_exti_count++] = s;
+    }
+    if (masked > g_ext_masked_count) g_ext_masked_count = masked;
+}
+
+const unsigned char *glGetString(GLenum name) {
+    RESOLVE_GLES(glGetString);
+    if (!real_glGetString) return NULL;
+    const unsigned char *raw = real_glGetString(name);
+    ensure_env_loaded();
+    if (!g_mali_strict || name != GL_EXTENSIONS || !raw) return raw;
+
+    pthread_mutex_lock(&g_ext_lock);
+    if (raw != g_ext_raw_ptr) {
+        g_ext_raw_ptr = raw;
+        size_t out_pos = 0;
+        uint32_t masked = 0;
+        const char *p = (const char *)raw;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (!*p) break;
+            const char *start = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            size_t len = (size_t)(p - start);
+            char tok[128];
+            if (len >= sizeof(tok)) len = sizeof(tok) - 1u;
+            memcpy(tok, start, len);
+            tok[len] = '\0';
+            if (is_blocked_mali_ext(tok)) {
+                masked++;
+                continue;
+            }
+            if (out_pos + len + 2u < sizeof(g_ext_filtered_buf)) {
+                if (out_pos > 0) g_ext_filtered_buf[out_pos++] = ' ';
+                memcpy(g_ext_filtered_buf + out_pos, tok, len);
+                out_pos += len;
+            }
+        }
+        g_ext_filtered_buf[out_pos] = '\0';
+        if (masked > g_ext_masked_count) g_ext_masked_count = masked;
+    }
+    pthread_mutex_unlock(&g_ext_lock);
+    return (const unsigned char *)g_ext_filtered_buf;
+}
+
+const unsigned char *glGetStringi(GLenum name, GLuint index) {
+    RESOLVE_GLES(glGetStringi);
+    if (!real_glGetStringi) return NULL;
+    ensure_env_loaded();
+    if (!g_mali_strict || name != GL_EXTENSIONS) return real_glGetStringi(name, index);
+
+    pthread_mutex_lock(&g_ext_lock);
+    refresh_exti_cache_locked();
+    const unsigned char *res = (index < g_exti_count) ? g_exti_ptrs[index] : NULL;
+    pthread_mutex_unlock(&g_ext_lock);
+    return res;
+}
+
+void glGetIntegerv(GLenum pname, GLint *data) {
+    RESOLVE_GLES(glGetIntegerv);
+    if (!real_glGetIntegerv) return;
+    real_glGetIntegerv(pname, data);
+    ensure_env_loaded();
+    if (!g_mali_strict || !data) return;
+    if (pname == GL_NUM_EXTENSIONS) {
+        pthread_mutex_lock(&g_ext_lock);
+        refresh_exti_cache_locked();
+        *data = (GLint)g_exti_count;
+        pthread_mutex_unlock(&g_ext_lock);
+    } else if (pname == GL_MAX_TEXTURE_SIZE || pname == GL_MAX_RENDERBUFFER_SIZE || pname == GL_MAX_CUBE_MAP_TEXTURE_SIZE) {
+        if (*data > g_mali_max_tex_dim) *data = g_mali_max_tex_dim;
+    }
 }
 
 void glBindFramebuffer(GLenum target, GLuint framebuffer) {
@@ -1353,6 +1500,9 @@ static void *intercept_symbol(const char *procname, void *real_p) {
     HOOK_PROC(glFinish);
     HOOK_PROC(glCompileShader);
     HOOK_PROC(glLinkProgram);
+    HOOK_PROC(glGetString);
+    HOOK_PROC(glGetStringi);
+    HOOK_PROC(glGetIntegerv);
     HOOK_PROC(glBindFramebuffer);
     HOOK_PROC(glBindTexture);
     HOOK_PROC(glBindBuffer);
@@ -1377,13 +1527,13 @@ egl_proc_t eglGetProcAddress(const char *procname) {
     RESOLVE_EGL(eglGetProcAddress);
     if (!real_eglGetProcAddress) return NULL;
     egl_proc_t real_p = real_eglGetProcAddress(procname);
-    if (!real_p || !procname || !stats_enabled()) return real_p;
+    if (!real_p || !procname || !hooks_active()) return real_p;
     if (strcmp(procname, "eglGetProcAddress") == 0) return real_p;
     return (egl_proc_t)intercept_symbol(procname, (void *)real_p);
 }
 
 void *dlsym(void *handle, const char *symbol) {
     void *real_p = raw_dlsym(handle, symbol);
-    if (!real_p || handle == RTLD_NEXT || !stats_enabled()) return real_p;
+    if (!real_p || handle == RTLD_NEXT || !hooks_active()) return real_p;
     return intercept_symbol(symbol, real_p);
 }

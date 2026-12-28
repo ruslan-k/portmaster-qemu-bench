@@ -120,8 +120,13 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         errors.append(f"Invalid port folder name '{pdir.name}' (must be lowercase a-z0-9._-)")
 
     text_exts = {".sh", ".gptk", ".ini", ".json", ".xml", ".txt", ".cfg"}
+    forbidden_sys_drv_re = re.compile(
+        r"^(libEGL|libGLESv2|libGLESv1_CM|libGLdispatch|libgbm|libdrm|libdrm_[a-z0-9_]+|libwayland-client|libwayland-egl|libmali)\.so(\.\d+)*$"
+    )
+    host_rpath_prefixes = ("/home/", "/tmp/", "/root/", "/build/", "/Users/", "/var/tmp/")
     has_licenses = False
     elf_checked = 0
+    elf_arches: list[tuple[Path, str]] = []
     seen_lower: dict[str, Path] = {}
     highest_glibc: tuple[int, ...] | None = None
     highest_glibcxx: tuple[int, ...] | None = None
@@ -155,6 +160,11 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 if b"\r\n" in raw:
                     errors.append(f"CRLF line endings detected (causes black screen): {rel}")
 
+            if forbidden_sys_drv_re.match(name):
+                errors.append(
+                    f"Forbidden system GPU/display library bundled in port (breaks real handheld libmali/Wayland): {rel}"
+                )
+
             with full.open("rb") as f:
                 magic = f.read(4)
             if magic == b"\x7fELF" and shutil.which("readelf"):
@@ -162,10 +172,18 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 hdr = subprocess.run(["readelf", "-h", "-d", "-V", str(full)], capture_output=True, text=True)
                 if "X86-64" in hdr.stdout or "Intel 80386" in hdr.stdout:
                     errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel}")
+                elif re.search(r"Machine:\s+AArch64\b", hdr.stdout):
+                    elf_arches.append((rel, "aarch64"))
+                elif re.search(r"Machine:\s+ARM\b", hdr.stdout):
+                    elf_arches.append((rel, "armhf"))
                 if ".so" in name:
                     m = re.search(r"Library soname: \[([^\]]+)\]", hdr.stdout)
                     if m and m.group(1) != name:
                         warnings.append(f"Library filename '{name}' differs from SONAME '{m.group(1)}': {rel}")
+                for m_rp in re.finditer(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]+)\]", hdr.stdout):
+                    bad_rp = [p for p in m_rp.group(1).split(":") if p.startswith(host_rpath_prefixes)]
+                    if bad_rp:
+                        warnings.append(f"{rel}: hardcoded build-host RPATH/RUNPATH detected: {', '.join(bad_rp)}")
                 bin_glibc, bin_glibcxx = parse_elf_symbol_versions(hdr.stdout)
                 if bin_glibc:
                     if highest_glibc is None or bin_glibc > highest_glibc:
@@ -196,6 +214,15 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
             warnings.append(f"{sh.name}: avoid 'pkill -9 gptokeyb', let pm_finish clean up")
         if re.search(r"\bln\s+-s", txt):
             warnings.append(f"{sh.name}: raw 'ln -s' fails on exFAT; prefer bind_directories / bind_files")
+        if (
+            re.search(r"(?:\$HOME|\$\{HOME\}|~)/\.(?:config|local/share)", txt)
+            and "bind_directories" not in combined_sh_text
+            and "bind_files" not in combined_sh_text
+            and not re.search(r"\b(?:XDG_CONFIG_HOME|XDG_DATA_HOME|HOME)=", combined_sh_text)
+        ):
+            warnings.append(
+                f"{sh.name}: references $HOME/.config or $HOME/.local/share without bind_directories/bind_files or XDG/HOME redirect (potential save leak)"
+            )
         if shutil.which("shellcheck"):
             sc = subprocess.run(["shellcheck", "-S", "error", str(sh)], capture_output=True, text=True)
             if sc.returncode != 0:
@@ -230,6 +257,17 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                     warnings.append(
                         f"port.json attr.runtime declares squashfs '{rt_name}', but launch .sh does not reference '$controlfolder/libs/'"
                     )
+            declared_arches = pdata.get("attr", {}).get("arch")
+            if isinstance(declared_arches, list) and declared_arches:
+                arch_set = {str(a).strip().lower() for a in declared_arches if isinstance(a, str) and a.strip()}
+                if arch_set <= {"aarch64", "armhf"} and len(arch_set) == 1:
+                    expected_arch = next(iter(arch_set))
+                    for rel_elf, found_arch in elf_arches:
+                        parts_l = {p.lower() for p in rel_elf.parts}
+                        if found_arch != expected_arch and not (parts_l & {"libs.armhf", "libs.aarch64", "armhf", "aarch64"}):
+                            warnings.append(
+                                f"{rel_elf}: ELF arch '{found_arch}' mismatches port.json attr.arch {sorted(arch_set)}"
+                            )
         except Exception as exc:
             errors.append(f"Invalid JSON in port.json: {exc}")
 

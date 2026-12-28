@@ -268,6 +268,8 @@ def parse_glstats(
         "programs_linked_total": int(primary.get("programs_linked_total") or 0),
         "late_shader_compiles": late_sh,
         "late_program_links": late_pr,
+        "mali_strict": bool(primary.get("mali_strict")),
+        "mali_masked_exts": int(primary.get("mali_masked_exts") or 0),
         "estimated_uma_vram_mb": vram_cur,
         "estimated_uma_vram_peak_mb": vram_peak,
         "tex_mb": round(float(primary.get("tex_mb") or 0.0), 1),
@@ -337,8 +339,13 @@ def analyze_io_streaming(
     return out
 
 
-def parse_qmp_jit_info(raw_text: str, baseline: dict | None = None) -> dict:
-    """Parse QEMU HMP `info jit` output into structured TCG JIT / SMC invalidation telemetry."""
+def parse_qmp_jit_info(
+    raw_text: str,
+    baseline: dict | None = None,
+    gameplay_baseline: dict | None = None,
+    now_epoch: float | None = None,
+) -> dict:
+    """Parse QEMU HMP `info jit` output into structured TCG JIT / TB-pressure / gameplay SMC telemetry."""
     def _m_int(pat: str) -> int | None:
         m = re.search(pat, raw_text)
         return int(m.group(1)) if m else None
@@ -346,10 +353,14 @@ def parse_qmp_jit_info(raw_text: str, baseline: dict | None = None) -> dict:
     m_gen = re.search(r"gen code size\s+(\d+)\s*/\s*(\d+)", raw_text)
     used_mb = round(int(m_gen.group(1)) / 1048576.0, 1) if m_gen else None
     max_mb = round(int(m_gen.group(2)) / 1048576.0, 1) if m_gen else None
+    pct = round((used_mb / max_mb) * 100.0, 1) if (used_mb is not None and max_mb and max_mb > 0) else None
+    now_ts = float(now_epoch) if now_epoch is not None else round(time.time(), 3)
 
     out: dict = {
+        "ts_epoch": now_ts,
         "code_gen_used_mb": used_mb,
         "code_gen_max_mb": max_mb,
+        "code_gen_pct": pct,
         "tb_count": _m_int(r"TB count\s+(\d+)"),
         "tb_flush_count": _m_int(r"TB flush count\s+(\d+)"),
         "tb_invalidate_count": _m_int(r"TB invalidate count\s+(\d+)"),
@@ -361,7 +372,99 @@ def parse_qmp_jit_info(raw_text: str, baseline: dict | None = None) -> dict:
         for k in ("tb_count", "tb_flush_count", "tb_invalidate_count", "tlb_full_flushes"):
             if out.get(k) is not None and baseline.get(k) is not None:
                 out[f"{k}_delta"] = max(0, int(out[k]) - int(baseline[k]))
+    if isinstance(gameplay_baseline, dict):
+        g_ts = gameplay_baseline.get("ts_epoch")
+        g_inv = gameplay_baseline.get("tb_invalidate_count")
+        if g_ts is not None and g_inv is not None and out.get("tb_invalidate_count") is not None:
+            dt = now_ts - float(g_ts)
+            if dt >= 3.0:
+                g_delta = max(0, int(out["tb_invalidate_count"]) - int(g_inv))
+                out["tb_invalidate_gameplay_window_sec"] = round(dt, 1)
+                out["tb_invalidate_gameplay_delta"] = g_delta
+                out["tb_invalidate_per_sec_gameplay"] = round(g_delta / dt, 1)
+
+    tb_flush_d = int(out.get("tb_flush_count_delta") or 0)
+    pressure = bool((pct is not None and pct >= 85.0) or tb_flush_d > 0)
+    out["tb_pressure_risk"] = pressure
+    if pressure:
+        out["warning"] = (
+            f"TCG_TB_PRESSURE: translation buffer {used_mb}/{max_mb} MB ({pct}% full, {tb_flush_d} flushes) — "
+            f"increase QEMU_TB_SIZE_MB in profile.env to avoid mid-gameplay TB flush freezes"
+        )
     return out
+
+
+def build_remediation_hints(
+    gl_stats: dict | None = None,
+    io_streaming: dict | None = None,
+    tcg_jit: dict | None = None,
+    audio: dict | None = None,
+    shaders: dict | None = None,
+) -> list[dict]:
+    """Map active QA risk flags to concrete, actionable PortMaster remediation steps for AI agents."""
+    hints: list[dict] = []
+    gs = gl_stats if isinstance(gl_stats, dict) else {}
+    io_s = io_streaming if isinstance(io_streaming, dict) else {}
+    jit = tcg_jit if isinstance(tcg_jit, dict) else {}
+    aud = audio if isinstance(audio, dict) else {}
+    sh = shaders if isinstance(shaders, dict) else {}
+
+    if gs.get("desktop_tex_compression_risk"):
+        hints.append({
+            "code": "MALI_DESKTOP_TEX_RISK",
+            "action": "Transcode desktop S3TC/BPTC/RGTC textures to ASTC/ETC2 (or verify software fallback with PM_MALI_STRICT=1); native Mali GLES lacks BC/DXT hardware support.",
+        })
+    if gs.get("tex_size_limit_risk"):
+        hints.append({
+            "code": "MALI_TEX_SIZE_RISK",
+            "action": f"Downscale oversized texture atlases ({gs.get('max_tex_dim')}px) to <= 8192px (Bifrost Mali-G31/G52/G57) or <= 4096px (Utgard).",
+        })
+    if gs.get("uma_oom_risk"):
+        hints.append({
+            "code": "UMA_OOM_RISK",
+            "action": "Reduce texture resolution/mipmaps (e.g. half-res sprites/atlases or Unity masterTextureLimit=1) and cap render targets so CPU+VRAM stays inside physical UMA RAM.",
+        })
+    if float(gs.get("fbo_switches_avg") or 0.0) > MALI_FBO_SWITCH_BUDGET or gs.get("pipeline_stall_risk"):
+        hints.append({
+            "code": "MALI_TBDR_FBO_OR_STALL",
+            "action": "Disable extra fullscreen post-processing passes (bloom/CRT/MSAA/heavy shadows) and eliminate mid-frame glReadPixels/glFinish stalls to prevent Mali TBDR tile flushes.",
+        })
+    if gs.get("late_shader_stutter_risk"):
+        hints.append({
+            "code": "LATE_SHADER_STUTTER_RISK",
+            "action": "Pre-warm shaders during load screen or ship a persistent GLES program cache (e.g. ua_progcache / MESA_SHADER_CACHE_DIR) to avoid mid-gameplay hitches.",
+        })
+    if gs.get("enoent_case_mismatches"):
+        hints.append({
+            "code": "CASE_MISMATCH_ENOENT",
+            "action": "Rename mismatched asset files/directories to match exact requested case from gl_stats.enoent_case_mismatches (do not use symlinks — they break on exFAT).",
+        })
+    if gs.get("enoent_spam"):
+        hints.append({
+            "code": "ENOENT_POLL_SPAM",
+            "action": "Inspect repeated ENOENT paths in gl_stats.enoent_spam and provide missing assets or disable per-frame file polling if it hurts frame pacing.",
+        })
+    if io_s.get("sdcard_streaming_risk"):
+        hints.append({
+            "code": "SDCARD_STREAMING_RISK",
+            "action": "Repackage large streaming audio/asset bundles into smaller compressed chunks or preload hot banks into RAM to avoid A1 microSD stutter.",
+        })
+    if jit.get("tb_pressure_risk"):
+        hints.append({
+            "code": "TCG_TB_PRESSURE",
+            "action": "Increase QEMU_TB_SIZE_MB (e.g. 1024 or 2048) in profile.env (host-only RAM, zero impact on guest RAM budget).",
+        })
+    if aud.get("audio_underrun_warning"):
+        hints.append({
+            "code": "AUDIO_XRUN_DROPOUTS",
+            "action": "Increase audio buffer/period size (SDL_AUDIO_SAMPLES / FMOD DSP buffer / PipeWire quantum) or reduce main-thread frame spikes.",
+        })
+    if sh.get("fillrate_bottleneck_1080p_risk") or sh.get("stack_spilling_shaders"):
+        hints.append({
+            "code": "FILLRATE_BOTTLENECK_1080P",
+            "action": "Render gameplay at 720p/540p with GPU upscale or simplify heavy fragment shaders flagged in shader_validation.heavy_fragment_shaders.",
+        })
+    return hints
 
 
 def estimate_hw_fps(
@@ -973,19 +1076,25 @@ def qmp_listvm(qmp_sock: str) -> list[str]:
     return names
 
 
-def qmp_jit_stats(qmp_sock: str, baseline_path: str = "") -> dict:
+def qmp_jit_stats(qmp_sock: str, baseline_path: str = "", gameplay_baseline_path: str = "") -> dict:
     rep = _qmp_exec(
         qmp_sock,
         [{"execute": "human-monitor-command", "arguments": {"command-line": "info jit"}}],
         timeout=8.0,
     )[0]["return"]
     base = None
+    gbase = None
     if baseline_path and os.path.isfile(baseline_path):
         try:
             base = json.loads(Path(baseline_path).read_text(encoding="utf-8", errors="replace"))
         except Exception:
             base = None
-    return parse_qmp_jit_info(rep, base)
+    if gameplay_baseline_path and os.path.isfile(gameplay_baseline_path):
+        try:
+            gbase = json.loads(Path(gameplay_baseline_path).read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            gbase = None
+    return parse_qmp_jit_info(rep, base, gbase)
 
 
 def vpad_run(vpad_sock: str, qmp_sock: str, workdir: str, actions_b64: str) -> dict:
@@ -1151,7 +1260,12 @@ if __name__ == "__main__":
         print(json.dumps(qmp_listvm(sys.argv[2])))
     elif mode == "qmp_jit":
         base_p = sys.argv[3] if len(sys.argv) > 3 else ""
-        print(json.dumps(qmp_jit_stats(sys.argv[2], base_p)))
+        gbase_p = sys.argv[4] if len(sys.argv) > 4 else ""
+        print(json.dumps(qmp_jit_stats(sys.argv[2], base_p, gbase_p)))
+    elif mode == "remediation":
+        def _jarg(idx: int):
+            return json.loads(sys.argv[idx]) if len(sys.argv) > idx and sys.argv[idx] not in ("", "null") else None
+        print(json.dumps(build_remediation_hints(_jarg(2), _jarg(3), _jarg(4), _jarg(5), _jarg(6))))
     elif mode == "io_stream":
         rb = int(sys.argv[2]) if len(sys.argv) > 2 else 0
         ri = int(sys.argv[3]) if len(sys.argv) > 3 else 0

@@ -796,15 +796,174 @@ class TestCalibrationAndProbe(unittest.TestCase):
         # Too short window returns None (avoids burst noise)
         self.assertIsNone(analyze_media.analyze_io_streaming(1048576, 100, 0.2, 22_300_000, 1738))
 
+        # TCG_TB_PRESSURE (>= 85% full) and gameplay SMC invalidation rate
+        hot_jit = (
+            "gen code size       470000000/536870912\n"
+            "TB count            880000\n"
+            "TB flush count      0\n"
+            "TB invalidate count 60000\n"
+            "TLB full flushes    0\n"
+        )
+        g_base = {"ts_epoch": 1000.0, "tb_invalidate_count": 59500}
+        jit2 = analyze_media.parse_qmp_jit_info(hot_jit, base, gameplay_baseline=g_base, now_epoch=1025.0)
+        self.assertTrue(jit2["tb_pressure_risk"])
+        self.assertIn("TCG_TB_PRESSURE", jit2["warning"])
+        self.assertEqual(jit2["tb_invalidate_gameplay_delta"], 500)
+        self.assertAlmostEqual(jit2["tb_invalidate_per_sec_gameplay"], 20.0, places=1)
+
+        # Remediation hints map active flags cleanly
+        hints = analyze_media.build_remediation_hints(
+            gl_stats={"desktop_tex_compression_risk": True, "uma_oom_risk": True, "enoent_case_mismatches": [{"requested": "A", "actual": "a"}]},
+            io_streaming=io_bad,
+            tcg_jit=jit2,
+        )
+        codes = {h["code"] for h in hints}
+        self.assertTrue({"MALI_DESKTOP_TEX_RISK", "UMA_OOM_RISK", "CASE_MISMATCH_ENOENT", "SDCARD_STREAMING_RISK", "TCG_TB_PRESSURE"} <= codes)
+
+    def test_pm_glstats_mali_strict_masking(self):
+        import os
+        import subprocess
+
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            so_path = t / "pm-glstats.so"
+            mock_gl = t / "libmockext.so"
+            driver = t / "extdriver"
+            out_dir = t / "out"
+            out_dir.mkdir()
+
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                 str(REPO_ROOT / "guest" / "pm-glstats.c"), "-o", str(so_path), "-ldl", "-lpthread"],
+                check=True,
+            )
+            (t / "mockext.c").write_text(
+                "#include <stddef.h>\n"
+                "static const char *EXTS[] = {\n"
+                "  \"GL_OES_rgb8_rgba8\", \"GL_EXT_texture_compression_s3tc\",\n"
+                "  \"GL_EXT_texture_compression_bptc\", \"GL_KHR_texture_compression_astc_ldr\",\n"
+                "  \"GL_EXT_texture_compression_rgtc\"\n"
+                "};\n"
+                "const unsigned char *glGetString(unsigned int name) {\n"
+                "  if (name == 0x1F03) return (const unsigned char *)\"GL_OES_rgb8_rgba8 GL_EXT_texture_compression_s3tc GL_EXT_texture_compression_bptc GL_KHR_texture_compression_astc_ldr GL_EXT_texture_compression_rgtc\";\n"
+                "  return (const unsigned char *)\"OpenGL ES 3.1\";\n"
+                "}\n"
+                "const unsigned char *glGetStringi(unsigned int name, unsigned int idx) {\n"
+                "  if (name == 0x1F03 && idx < 5) return (const unsigned char *)EXTS[idx];\n"
+                "  return NULL;\n"
+                "}\n"
+                "void glGetIntegerv(unsigned int pname, int *data) {\n"
+                "  if (pname == 0x821D) *data = 5;\n"
+                "  else if (pname == 0x0D33) *data = 16384;\n"
+                "}\n"
+                "unsigned int eglSwapBuffers(void *d, void *s) { (void)d; (void)s; return 1; }\n"
+            )
+            (t / "extdriver.c").write_text(
+                "#include <stdio.h>\n"
+                "#include <string.h>\n"
+                "extern const unsigned char *glGetString(unsigned int);\n"
+                "extern const unsigned char *glGetStringi(unsigned int, unsigned int);\n"
+                "extern void glGetIntegerv(unsigned int, int *);\n"
+                "extern unsigned int eglSwapBuffers(void *, void *);\n"
+                "int main(void) {\n"
+                "  const char *exts = (const char *)glGetString(0x1F03);\n"
+                "  int n = 0, max_tex = 0;\n"
+                "  glGetIntegerv(0x821D, &n);\n"
+                "  glGetIntegerv(0x0D33, &max_tex);\n"
+                "  printf(\"EXTS=%s\\nN=%d\\nMAX=%d\\n\", exts, n, max_tex);\n"
+                "  for (int i = 0; i < n; i++) printf(\"I%d=%s\\n\", i, (const char *)glGetStringi(0x1F03, (unsigned int)i));\n"
+                "  eglSwapBuffers(NULL, NULL);\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-shared", "-fPIC", str(t / "mockext.c"), "-o", str(mock_gl)], check=True)
+            subprocess.run(["gcc", str(t / "extdriver.c"), str(mock_gl), f"-Wl,-rpath,{t}", "-o", str(driver)], check=True)
+            env = {
+                **os.environ,
+                "LD_PRELOAD": str(so_path),
+                "PM_GLSTATS_DIR": str(out_dir),
+                "PM_MALI_STRICT": "1",
+                "PM_MALI_MAX_TEX_DIM": "8192",
+            }
+            out = subprocess.run([str(driver)], env=env, check=True, capture_output=True, text=True, timeout=10).stdout
+            self.assertIn("N=2\n", out)
+            self.assertIn("MAX=8192\n", out)
+            self.assertIn("GL_KHR_texture_compression_astc_ldr", out)
+            self.assertNotIn("s3tc", out.lower())
+            self.assertNotIn("bptc", out.lower())
+            self.assertNotIn("rgtc", out.lower())
+            stats = json.loads(next(out_dir.glob("stats.*.json")).read_text())
+            self.assertTrue(stats["mali_strict"])
+            self.assertEqual(stats["mali_masked_exts"], 3)
+
+    def test_lint_port_catches_sys_drivers_rpath_and_home_leak(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "mygame"
+            (pdir / "libs").mkdir(parents=True)
+            (pdir / "licenses").mkdir(parents=True)
+            (pdir / "licenses" / "LICENSE.txt").write_text("MIT\n")
+            (pdir / "libs" / "libEGL.so.1").write_bytes(b"fake-egl")
+            (pdir / "port.json").write_text(json.dumps({
+                "version": 3, "items": ["My Game.sh", "mygame"],
+                "attr": {"title": "My Game", "arch": ["aarch64"]},
+            }))
+            (root / "My Game.sh").write_text(
+                "#!/bin/bash\n"
+                "source /opt/inttools/control.txt\n"
+                "get_controls\n"
+                "mkdir -p \"$HOME/.config/mygame\"\n"
+                "pm_finish\n"
+            )
+            if shutil.which("gcc") and shutil.which("readelf"):
+                csrc = root / "dummy.c"
+                csrc.write_text("int f(void){return 0;}\n")
+                subprocess.run(
+                    ["gcc", "-shared", "-fPIC", "-Wl,-rpath,/home/dev/build", str(csrc), "-o", str(pdir / "libs" / "libfoo.so")],
+                    check=True,
+                )
+                csrc.unlink()
+            res = lint_port.lint_port_dir(str(root))
+            self.assertFalse(res["ok"])
+            self.assertIn("Forbidden system GPU/display library", "\n".join(res["errors"]))
+            warns = "\n".join(res["warnings"])
+            self.assertIn("potential save leak", warns)
+            if shutil.which("gcc") and shutil.which("readelf"):
+                self.assertIn("hardcoded build-host RPATH", warns)
+
+    def test_compare_vm_vs_hw_uma_and_fps(self):
+        vm_close = {
+            "profile": "rgvitapro-rocknix",
+            "fps_summary": {"avg": 13.0},
+            "gl_stats": {"estimated_uma_vram_peak_mb": 294.0, "draw_calls_avg": 124.0, "fbo_switches_avg": 17.0},
+        }
+        hw_tel = {
+            "fps_avg": 38.0,
+            "hardware_gl_stats": {"uma_vram_peak_mb": 300.0, "draw_calls_avg": 124.0, "fbo_switches_avg": 17.0},
+            "meminfo_peak_used": {"real_ram_drop_mb": 560.0, "real_cma_drop_mb": 120.0},
+        }
+        rep = calibrate_slot.compare_vm_vs_hw(vm_close, hw_tel, vm_cpu_ram_mb=320.0)
+        self.assertTrue(rep["ok"])
+        self.assertAlmostEqual(rep["uma_memory_comparison"]["hw_inferred_gpu_uma_mb"], 360.0, places=1)
+        self.assertAlmostEqual(rep["uma_memory_comparison"]["mali_vram_overhead_multiplier"], 1.2, places=2)
+        self.assertAlmostEqual(rep["fps_comparison"]["measured_hw_vm_fps_ratio"], 2.92, places=2)
+
     def test_templates_include_v46_defaults(self):
         for tpl_name in ("h700-muos.env", "a133p-crossmix.env", "rk3566-rocknix.env", "sm8250-rocknix.env"):
             txt = (REPO_ROOT / "profiles" / "templates" / tpl_name).read_text()
             self.assertIn("mitigations=off", txt, f"{tpl_name} missing mitigations=off")
             self.assertIn("UMA_VRAM_TAX_MB=", txt, f"{tpl_name} missing UMA_VRAM_TAX_MB")
+            self.assertIn("QEMU_TB_SIZE_MB=", txt, f"{tpl_name} missing QEMU_TB_SIZE_MB")
             self.assertTrue(
                 'QEMU_VIRGL_BLOB="1"' in txt or 'QEMU_VIRGL_VENUS="1"' in txt,
                 f"{tpl_name} missing VirGL blob/venus zero-copy",
             )
+        r36s_txt = (REPO_ROOT / "profiles" / "r36s-archr" / "profile.env").read_text()
+        self.assertIn('QEMU_TB_SIZE_MB="1024"', r36s_txt)
 
 
 if __name__ == "__main__":

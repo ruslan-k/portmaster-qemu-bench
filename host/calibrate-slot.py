@@ -772,9 +772,100 @@ def calibrate_profile(
     }
 
 
+def compare_vm_vs_hw(
+    vm_data: dict,
+    hw_data: dict,
+    profile: str | None = None,
+    hw_fps_override: float | None = None,
+    vm_cpu_ram_mb: float | None = None,
+) -> dict:
+    """Compare a VM session JSON (pm_session_close / step) with hw-ssh-run.sh --glstats telemetry.
+
+    Computes real Mali UMA driver memory overhead (MemAvailable + CmaFree vs pm-glstats VRAM)
+    and measured HW/VM FPS multiplier for post-PGO calibration tuning.
+    """
+    vm_gl = vm_data.get("gl_stats") if isinstance(vm_data.get("gl_stats"), dict) else {}
+    hw_gl = hw_data.get("hardware_gl_stats") if isinstance(hw_data.get("hardware_gl_stats"), dict) else (
+        hw_data.get("gl_stats") if isinstance(hw_data.get("gl_stats"), dict) else {}
+    )
+    hw_peak = hw_data.get("meminfo_peak_used") if isinstance(hw_data.get("meminfo_peak_used"), dict) else {}
+
+    vm_vram = float(vm_gl.get("estimated_uma_vram_peak_mb") or vm_gl.get("uma_vram_peak_mb") or 0.0)
+    hw_vram = float(hw_gl.get("uma_vram_peak_mb") or hw_gl.get("estimated_uma_vram_peak_mb") or 0.0)
+    ref_vram = hw_vram if hw_vram > 0.0 else vm_vram
+
+    hw_ram_drop = float(hw_peak.get("real_ram_drop_mb") or 0.0)
+    hw_cma_drop = float(hw_peak.get("real_cma_drop_mb") or 0.0)
+    hw_total_drop = round(hw_ram_drop + hw_cma_drop, 1)
+
+    uma_section: dict = {
+        "vm_est_vram_peak_mb": round(vm_vram, 1),
+        "hw_est_vram_peak_mb": round(hw_vram, 1),
+        "hw_real_ram_drop_mb": round(hw_ram_drop, 1),
+        "hw_real_cma_drop_mb": round(hw_cma_drop, 1),
+        "hw_total_mem_drop_mb": hw_total_drop,
+    }
+    if vm_vram > 0.0 and hw_vram > 0.0:
+        uma_section["hw_vs_vm_vram_ratio"] = round(hw_vram / vm_vram, 2)
+    if vm_cpu_ram_mb is not None and vm_cpu_ram_mb >= 0.0 and hw_total_drop > 0.0:
+        hw_gpu_actual = round(max(0.0, hw_total_drop - float(vm_cpu_ram_mb)), 1)
+        uma_section["vm_cpu_ram_used_mb"] = round(float(vm_cpu_ram_mb), 1)
+        uma_section["hw_inferred_gpu_uma_mb"] = hw_gpu_actual
+        if ref_vram > 0.0:
+            uma_section["mali_vram_overhead_multiplier"] = round(hw_gpu_actual / ref_vram, 2)
+        uma_section["recommended_uma_vram_tax_mb"] = int(((hw_gpu_actual + 24.0) // 16) * 16)
+    elif hw_total_drop > 0.0 and ref_vram > 0.0:
+        uma_section["hw_cpu_and_driver_overhead_mb"] = round(max(0.0, hw_total_drop - ref_vram), 1)
+        uma_section["recommended_uma_vram_tax_mb"] = int(((ref_vram * 1.25 + 32.0) // 16) * 16)
+
+    vm_fps_obj = vm_data.get("fps_summary") or vm_data.get("fps_hud") or {}
+    hw_fps_obj = hw_data.get("fps_summary") or hw_data.get("fps_hud") or {}
+    vm_fps = float(vm_fps_obj.get("avg") or 0.0) if isinstance(vm_fps_obj, dict) else 0.0
+    hw_fps = float(hw_fps_override) if hw_fps_override is not None else float(
+        hw_data.get("fps_avg") or (hw_fps_obj.get("avg") if isinstance(hw_fps_obj, dict) else 0.0) or 0.0
+    )
+
+    fps_section: dict = {"vm_avg_fps": round(vm_fps, 1) if vm_fps > 0 else None, "hw_avg_fps": round(hw_fps, 1) if hw_fps > 0 else None}
+    if vm_fps > 0.0 and hw_fps > 0.0:
+        fps_section["measured_hw_vm_fps_ratio"] = round(hw_fps / vm_fps, 2)
+
+    prof = profile or vm_data.get("profile")
+    cur_cal: dict = {}
+    if prof:
+        cf = cal_env_path(str(prof))
+        if cf.is_file():
+            env = parse_profile_env(cf)
+            cur_cal = {
+                "cal_env_path": str(cf),
+                "current_fidelity": float(env["PM_CPU_FIDELITY"]) if "PM_CPU_FIDELITY" in env else None,
+                "current_hw_fps_scale_aot": float(env["PM_HW_FPS_SCALE_AOT"]) if "PM_HW_FPS_SCALE_AOT" in env else None,
+                "current_hw_fps_scale_jit": float(env["PM_HW_FPS_SCALE_JIT"]) if "PM_HW_FPS_SCALE_JIT" in env else None,
+                "current_uma_vram_tax_mb": int(env["PM_CAL_UMA_TAX_MB"]) if "PM_CAL_UMA_TAX_MB" in env else None,
+            }
+            if fps_section.get("measured_hw_vm_fps_ratio") and cur_cal.get("current_hw_fps_scale_jit"):
+                fps_section["jit_scale_delta_pct"] = round(
+                    ((fps_section["measured_hw_vm_fps_ratio"] - cur_cal["current_hw_fps_scale_jit"]) / cur_cal["current_hw_fps_scale_jit"]) * 100.0,
+                    1,
+                )
+
+    return {
+        "ok": True,
+        "profile": prof,
+        "uma_memory_comparison": uma_section,
+        "fps_comparison": fps_section,
+        "gl_parity": {
+            "vm_draw_calls_avg": vm_gl.get("draw_calls_avg"),
+            "hw_draw_calls_avg": hw_gl.get("draw_calls_avg"),
+            "vm_fbo_switches_avg": vm_gl.get("fbo_switches_avg"),
+            "hw_fbo_switches_avg": hw_gl.get("fbo_switches_avg"),
+        },
+        "current_calibration": cur_cal or None,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Closed-loop Hardware-Twin auto-calibrator for PortMaster QEMU Bench")
-    ap.add_argument("--profile", required=True, help="Target profile ID (e.g. r36s-archr, rgvitapro-rocknix)")
+    ap.add_argument("--profile", default=None, help="Target profile ID (e.g. r36s-archr, rgvitapro-rocknix)")
     ap.add_argument("--fingerprint", default=None, help="Optional explicit path to fingerprint.json")
     ap.add_argument("--preset", choices=sorted(PRESET_WEIGHTS.keys()), default="game_engine")
     ap.add_argument("--verify", action="store_true", help="Re-boot slot with generated .cal.env and verify tolerances")
@@ -783,7 +874,19 @@ def main() -> int:
     ap.add_argument("--iterations", type=int, default=3, help="Max damped secant iterations (default: 3)")
     ap.add_argument("--dry-run-guest", default=None, help="Offline test mode: JSON path simulating guest pm-probe output")
     ap.add_argument("--print-cal-path", action="store_true", help="Only print the expected .cal.env path for this host/profile")
+    ap.add_argument("--compare-hw", nargs=2, metavar=("VM_JSON", "HW_JSON"), default=None, help="Compare VM close JSON against hw-ssh-run.sh --glstats JSON to calibrate UMA tax & FPS multipliers")
+    ap.add_argument("--hw-fps", type=float, default=None, help="Optional measured physical handheld FPS for --compare-hw")
+    ap.add_argument("--vm-cpu-ram-mb", type=float, default=None, help="Optional measured VM game CPU RAM delta (MB) for --compare-hw Mali UMA overhead calculation")
     args = ap.parse_args()
+
+    if args.compare_hw:
+        vm_obj = json.loads(Path(args.compare_hw[0]).read_text(encoding="utf-8"))
+        hw_obj = json.loads(Path(args.compare_hw[1]).read_text(encoding="utf-8"))
+        print(json.dumps(compare_vm_vs_hw(vm_obj, hw_obj, args.profile, args.hw_fps, args.vm_cpu_ram_mb), ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.profile:
+        ap.error("--profile is required unless using --compare-hw")
 
     if args.print_cal_path:
         print(str(cal_env_path(args.profile)))

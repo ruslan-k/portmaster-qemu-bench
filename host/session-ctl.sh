@@ -198,8 +198,9 @@ verify_session() {
 }
 
 find_or_build_glstats_so() {
-  local cache_so="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/pm-glstats.aarch64.so"
-  local prebuilt="$BENCH_DIR/pm-glstats.aarch64.so"
+  local arch="${1:-aarch64}"
+  local cache_so="${XDG_CACHE_HOME:-$HOME/.cache}/portmaster-bench/pm-glstats.${arch}.so"
+  local prebuilt="$BENCH_DIR/pm-glstats.${arch}.so"
   local src=""
   for cand in "$BENCH_DIR/pm-glstats.c" "$BENCH_DIR/../guest/pm-glstats.c"; do
     [[ -f "$cand" ]] && { src="$cand"; break; }
@@ -213,11 +214,17 @@ find_or_build_glstats_so() {
   if [[ -n "$src" ]]; then
     mkdir -p "$(dirname "$cache_so")"
     if command -v zig >/dev/null 2>&1; then
-      if zig cc -target aarch64-linux-gnu.2.28 -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
+      local ztarget="aarch64-linux-gnu.2.28"
+      [[ "$arch" == "armhf" ]] && ztarget="arm-linux-gnueabihf.2.28"
+      if zig cc -target "$ztarget" -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
         echo "$cache_so"; return 0
       fi
-    elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    elif [[ "$arch" == "aarch64" ]] && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
       if aarch64-linux-gnu-gcc -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
+        echo "$cache_so"; return 0
+      fi
+    elif [[ "$arch" == "armhf" ]] && command -v arm-linux-gnueabihf-gcc >/dev/null 2>&1; then
+      if arm-linux-gnueabihf-gcc -shared -fPIC -O2 -s "$src" -o "$cache_so" -ldl -lpthread 2>/dev/null; then
         echo "$cache_so"; return 0
       fi
     fi
@@ -230,12 +237,21 @@ find_or_build_glstats_so() {
 launch_guest_port() {
   local launch_sh="$1"
   local env_b64="${2:-}"
-  local glstats_so=""
-  glstats_so=$(find_or_build_glstats_so 2>/dev/null || true)
-  if [[ -n "$glstats_so" && -f "$glstats_so" ]]; then
-    cat "$glstats_so" | "${SSH_CMD[@]}" "cat > /tmp/pm-glstats.so && chmod 755 /tmp/pm-glstats.so" 2>/dev/null || true
+  local glstats_64="" glstats_32=""
+  glstats_64=$(find_or_build_glstats_so aarch64 2>/dev/null || true)
+  glstats_32=$(find_or_build_glstats_so armhf 2>/dev/null || true)
+  if [[ -n "$glstats_64" && -f "$glstats_64" ]]; then
+    cat "$glstats_64" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/aarch64 && cat > /tmp/pm-glstats/aarch64/pm-glstats.so && chmod 755 /tmp/pm-glstats/aarch64/pm-glstats.so && cp -f /tmp/pm-glstats/aarch64/pm-glstats.so /tmp/pm-glstats.so" 2>/dev/null || true
   fi
-  local launch_q ports_q user_q uid_q home_q xdg_q wl_q env_q penv_q
+  if [[ -n "$glstats_32" && -f "$glstats_32" ]]; then
+    cat "$glstats_32" | "${SSH_CMD[@]}" "mkdir -p /tmp/pm-glstats/v8l /tmp/pm-glstats/v7l && cat > /tmp/pm-glstats/v8l/pm-glstats.so && chmod 755 /tmp/pm-glstats/v8l/pm-glstats.so && cp -f /tmp/pm-glstats/v8l/pm-glstats.so /tmp/pm-glstats/v7l/pm-glstats.so" 2>/dev/null || true
+  fi
+  local mali_max_dim="8192"
+  case "${MALI_CORE:-}" in
+    Mali-400|Mali-450) mali_max_dim="4096" ;;
+  esac
+  local launch_q ports_q user_q uid_q home_q xdg_q wl_q env_q penv_q mdim_q
+  mdim_q=$(printf '%q' "$mali_max_dim")
   launch_q=$(printf '%q' "$launch_sh")
   ports_q=$(printf '%q' "$GUEST_PORTS_DIR")
   user_q=$(printf '%q' "$GUEST_USER")
@@ -246,7 +262,7 @@ launch_guest_port() {
   env_q=$(printf '%q' "$env_b64")
   penv_q=$(printf '%q' "${PROFILE_ENV_VARS:-}")
 
-  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} PROFILE_ENV_VARS=${penv_q} bash -s" <<'EOF'
+  "${SSH_CMD[@]}" "LAUNCH_SH=${launch_q} PORTS_DIR=${ports_q} GUEST_USER=${user_q} GUEST_UID=${uid_q} GUEST_HOME=${home_q} XDG_RUNTIME_DIR=${xdg_q} WAYLAND_SOCK=${wl_q} ENV_B64=${env_q} PROFILE_ENV_VARS=${penv_q} MALI_MAX_DIM=${mdim_q} bash -s" <<'EOF'
 set -euo pipefail
 rm -f /tmp/port.log /tmp/port.log.offset /tmp/port.extlog.offset /tmp/port.pid /tmp/port.env_override /tmp/port.io.prev
 touch /tmp/port.start_marker
@@ -306,10 +322,15 @@ if [[ "$GUEST_USER" == "root" ]]; then
     # shellcheck disable=SC1091
     source /tmp/port.env_override
   fi
-  if [[ "${PM_DISABLE_GLSTATS:-0}" != "1" && -f /tmp/pm-glstats.so ]]; then
+  if [[ "${PM_DISABLE_GLSTATS:-0}" != "1" && ( -f /tmp/pm-glstats/aarch64/pm-glstats.so || -f /tmp/pm-glstats.so ) ]]; then
     export PM_GLSTATS_DIR=/tmp/port-glstats
     export PM_GLSTATS_PORTS_DIR="$PORTS_DIR"
-    export LD_PRELOAD="/tmp/pm-glstats.so${LD_PRELOAD:+:$LD_PRELOAD}"
+    export PM_MALI_MAX_TEX_DIM="${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}"
+    if [[ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]]; then
+      export LD_PRELOAD="/tmp/pm-glstats/\$PLATFORM/pm-glstats.so${LD_PRELOAD:+:$LD_PRELOAD}"
+    else
+      export LD_PRELOAD="/tmp/pm-glstats.so${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
   fi
   cd "$PORTS_DIR"
   nohup "./${LAUNCH_SH}" >/tmp/port.log 2>&1 </dev/null &
@@ -317,7 +338,7 @@ if [[ "$GUEST_USER" == "root" ]]; then
 else
   WL_PART=""
   [[ -n "${WAYLAND_SOCK:-}" ]] && WL_PART="WAYLAND_DISPLAY=${WAYLAND_SOCK}"
-  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
+  su - "$GUEST_USER" -c "export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR} ${WL_PART} ${PROFILE_ENV_VARS:-} MESA_GLES_VERSION_OVERRIDE=3.1 MESA_SHADER_CAPTURE_PATH=/tmp/port-shaders GALLIUM_HUD_VISIBLE=false GALLIUM_HUD_DUMP_DIR=/tmp/port-hud GALLIUM_HUD_PERIOD=0.5 GALLIUM_HUD=fps,frametime; rm -rf /tmp/port-shaders /tmp/port-hud /tmp/port-glstats && mkdir -p /tmp/port-shaders /tmp/port-hud /tmp/port-glstats; [ -s /tmp/port.env_override ] && source /tmp/port.env_override; if [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats/aarch64/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' PM_MALI_MAX_TEX_DIM=\"\${PM_MALI_MAX_TEX_DIM:-${MALI_MAX_DIM:-8192}}\" LD_PRELOAD=\"/tmp/pm-glstats/\\\$PLATFORM/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; elif [ \"\${PM_DISABLE_GLSTATS:-0}\" != \"1\" ] && [ -f /tmp/pm-glstats.so ]; then export PM_GLSTATS_DIR=/tmp/port-glstats PM_GLSTATS_PORTS_DIR='${PORTS_DIR}' LD_PRELOAD=\"/tmp/pm-glstats.so\${LD_PRELOAD:+:\$LD_PRELOAD}\"; fi; cd '${PORTS_DIR}' && nohup ./\"${LAUNCH_SH}\" >/tmp/port.log 2>&1 </dev/null & echo \$! > /tmp/port.pid"
 fi
 EOF
 }
@@ -499,10 +520,21 @@ EOF
     glstats_json=$("$BENCH_DIR/analyze-media.py" glstats "$gls_b64" "$mem_avail_cur" "$uma_tax_cur" "$dev_ram_cur" 1 "${MALI_CORE:-}" 2>/dev/null || echo 'null')
     [[ -n "$glstats_json" ]] || glstats_json="null"
   fi
+  # Capture post-warmup QMP info jit checkpoint once frames >= 120 to separate startup Mono JIT from gameplay SMC
+  if [[ ! -f "$WORKDIR/jit_gameplay.json" && "$glstats_json" != "null" ]]; then
+    local _gframes
+    _gframes=$(echo "$glstats_json" | jq -r '.frames // 0' 2>/dev/null || echo 0)
+    if (( _gframes >= 120 )); then
+      "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_gameplay.json" 2>/dev/null || rm -f "$WORKDIR/jit_gameplay.json"
+    fi
+  fi
   est_hw_json=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$fps_json" "$cal_json" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" "$glstats_json" 2>/dev/null || echo 'null')
   [[ -n "$est_hw_json" ]] || est_hw_json="null"
   encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$frame_mode"
   audio_json=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')
+  local hints_json
+  hints_json=$("$BENCH_DIR/analyze-media.py" remediation "$glstats_json" "$io_json" "null" "$audio_json" "null" 2>/dev/null || echo '[]')
+  [[ -n "$hints_json" ]] || hints_json="[]"
 
   echo "$guest_raw" | jq \
     --arg sid "$sid" \
@@ -518,7 +550,8 @@ EOF
     --argjson gls "$glstats_json" \
     --argjson iost "$io_json" \
     --argjson est_hw "$est_hw_json" \
-    'del(.delta_b64, .hud_b64, .dc_b64, .ft_b64, .gls_b64, .io_rb_d, .io_ri_d, .io_dt_ms) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, gl_stats: $gls, io_streaming: $iost, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame}'
+    --argjson hints "$hints_json" \
+    'del(.delta_b64, .hud_b64, .dc_b64, .ft_b64, .gls_b64, .io_rb_d, .io_ri_d, .io_dt_ms) + {session_id: $sid, profile: $prof, device: $dev, cfw: $cfw, slot: ($slot|tonumber), fps_hud: $fps, gl_stats: $gls, io_streaming: $iost, estimated_hw_fps: $est_hw, audio_live: $audio, log_delta: $log_delta, frame_mime: $fmime, frame_b64: $frame} + (if ($hints|length) > 0 then {remediation_hints: $hints} else {} end)'
 }
 
 case "$CMD" in
@@ -710,6 +743,7 @@ case "$CMD" in
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
 
+    rm -f "$WORKDIR/jit_gameplay.json"
     "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_start.json" 2>/dev/null || rm -f "$WORKDIR/jit_start.json"
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
@@ -970,6 +1004,7 @@ EOF
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
 
+    rm -f "$WORKDIR/jit_gameplay.json"
     "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_start.json" 2>/dev/null || rm -f "$WORKDIR/jit_start.json"
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
             sleep "$CK_BOOT_WAIT"
@@ -1043,6 +1078,7 @@ EOF
       echo "$DPM_REQ" > "$WORKDIR/gpu_dpm.level"
     fi
 
+    rm -f "$WORKDIR/jit_gameplay.json"
     "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_start.json" 2>/dev/null || rm -f "$WORKDIR/jit_start.json"
     launch_guest_port "$LAUNCH_SH" "$ENV_B64"
     sleep "$BOOT_WAIT"
@@ -1155,7 +1191,7 @@ EOF
     (( WAS_PAUSED == 1 )) && vm_pause
     JIT_INSP_JSON="null"
     if [[ "$KIND" == "psi" ]]; then
-      JIT_INSP_JSON=$("$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" "$WORKDIR/jit_start.json" 2>/dev/null || echo 'null')
+      JIT_INSP_JSON=$("$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" "$WORKDIR/jit_start.json" "$WORKDIR/jit_gameplay.json" 2>/dev/null || echo 'null')
       [[ -n "$JIT_INSP_JSON" ]] || JIT_INSP_JSON="null"
     fi
     jq -n --arg sid "$SID" --arg prof "$PROFILE" --arg kind "$KIND" --arg out "$DIAG" --argjson jit "$JIT_INSP_JSON" --arg fmime "$FRAME_MIME" --rawfile frame "$WORKDIR/frame.b64" \
@@ -1204,10 +1240,12 @@ EOF
       GLSTATS_FINAL=$("$BENCH_DIR/analyze-media.py" glstats "$GLS_FINAL_B64" "$MEM_FINAL_MB" "$UMA_TAX_FINAL" "$DEV_RAM_FINAL" 0 "${MALI_CORE:-}" 2>/dev/null || echo 'null')
       [[ -n "$GLSTATS_FINAL" ]] || GLSTATS_FINAL="null"
     fi
-    JIT_FINAL=$("$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" "$WORKDIR/jit_start.json" 2>/dev/null || echo 'null')
+    JIT_FINAL=$("$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" "$WORKDIR/jit_start.json" "$WORKDIR/jit_gameplay.json" 2>/dev/null || echo 'null')
     [[ -n "$JIT_FINAL" ]] || JIT_FINAL="null"
     EST_HW_FINAL=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$FPS_FINAL" "$CAL_JSON" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "$SHADER_JSON" "$GLSTATS_FINAL" 2>/dev/null || echo 'null')
     [[ -n "$EST_HW_FINAL" ]] || EST_HW_FINAL="null"
+    HINTS_FINAL=$("$BENCH_DIR/analyze-media.py" remediation "$GLSTATS_FINAL" "null" "$JIT_FINAL" "$AUDIO_FINAL" "$SHADER_JSON" 2>/dev/null || echo '[]')
+    [[ -n "$HINTS_FINAL" ]] || HINTS_FINAL="[]"
 
     OUT_JSON=$(jq -n \
       --arg sid "$SID" \
@@ -1219,6 +1257,7 @@ EOF
       --argjson gls "$GLSTATS_FINAL" \
       --argjson jit "$JIT_FINAL" \
       --argjson est_hw "$EST_HW_FINAL" \
+      --argjson hints "$HINTS_FINAL" \
       --argjson teardown "$TEARDOWN_JSON" \
       --arg fmime "$FRAME_MIME" \
       --rawfile frame "$WORKDIR/frame.b64" \
@@ -1232,6 +1271,7 @@ EOF
         gl_stats: $gls,
         tcg_jit_summary: $jit,
         estimated_hw_fps: $est_hw,
+        remediation_hints: $hints,
         audio_summary: $audio,
         shader_validation: $shaders,
         shader_errors: ($shaders.shader_errors // 0),
