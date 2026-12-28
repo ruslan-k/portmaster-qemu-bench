@@ -663,7 +663,8 @@ if __name__ == "__main__":
         mali = sys.argv[7] if len(sys.argv) > 7 else ""
         zram_mb = int(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] not in ("", "null") else -1
         cma_mb = int(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] not in ("", "null") else 0
-        print(json.dumps(parse_glstats(raw, mem_avail, uma_tax, dev_ram, recent, mali, zram_mb, cma_mb)))
+        inp_fds = int(sys.argv[10]) if len(sys.argv) > 10 and sys.argv[10] not in ("", "null", "-1") else None
+        print(json.dumps(parse_glstats(raw, mem_avail, uma_tax, dev_ram, recent, mali, zram_mb, cma_mb, inp_fds)))
     elif mode == "hw_fps_est":
         fps_obj = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] not in ("", "null") else None
         cal_obj = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] not in ("", "null") else None
@@ -671,4 +672,5 @@ if __name__ == "__main__":
         mali = sys.argv[5] if len(sys.argv) > 5 else ""
         sv_obj = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in ("", "null") else None
         gs_obj = json.loads(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] not in ("", "null") else None
-        print(json.dumps(estimate_hw_fps(fps_obj, cal_obj, hz, mali, sv_obj, gs_obj)))
+        pcpu = float(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] not in ("", "null", "-1") else None
+        print(json.dumps(estimate_hw_fps(fps_obj, cal_obj, hz, mali, sv_obj, gs_obj, pcpu)))

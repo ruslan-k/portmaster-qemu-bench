@@ -312,6 +312,10 @@ static uint64_t g_exfat_bad_names        = 0;
 static char     g_exfat_sample[ENOENT_PATH_MAX] = "";
 static uint64_t g_net_call_attempts      = 0;
 static uint32_t g_fr_cat_net             = 0;
+static uint64_t g_alsa_hardcoded_hw      = 0;
+static uint32_t g_alsa_min_period_frames = 0;
+static uint32_t g_fr_cat_alsa            = 0;
+static char     g_alsa_open_name[64]     = "";
 static uint64_t g_vk_spv_dumped          = 0;
 static pthread_mutex_t g_vk_spv_lock     = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_vk_spv_hashes[64];
@@ -1073,7 +1077,10 @@ static void flush_stats_locked(void) {
     uint64_t pre_vram_chk = __atomic_load_n(&g_last_preframe_vram_flush, __ATOMIC_RELAXED);
     uint64_t net_chk = __atomic_load_n(&g_net_call_attempts, __ATOMIC_RELAXED);
     uint64_t spv_chk = __atomic_load_n(&g_vk_spv_dumped, __ATOMIC_RELAXED);
-    if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk && exfat_chk == 0 && sh_err_chk == 0 && pre_vram_chk == 0 && net_chk == 0 && spv_chk == 0)) return;
+    uint64_t alsa_hw_chk = __atomic_load_n(&g_alsa_hardcoded_hw, __ATOMIC_RELAXED);
+    uint32_t alsa_per_chk = __atomic_load_n(&g_alsa_min_period_frames, __ATOMIC_RELAXED);
+    int alsa_chk = (alsa_hw_chk > 0 || (alsa_per_chk > 0 && alsa_per_chk < 256u));
+    if (!g_out_dir || (g_frames == 0 && d_gl_rej_chk == 0 && !d_gl_ctx_chk && exfat_chk == 0 && sh_err_chk == 0 && pre_vram_chk == 0 && net_chk == 0 && spv_chk == 0 && !alsa_chk)) return;
     load_comm_once();
 
     uint64_t tex_b, buf_b, rb_b, vk_tot_b, vk_map_b, vk_peak_b, peak_b;
@@ -1129,6 +1136,8 @@ static void flush_stats_locked(void) {
     uint64_t ex_bad    = __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
     uint64_t net_cnt   = __atomic_load_n(&g_net_call_attempts, __ATOMIC_RELAXED);
     uint64_t vk_spv    = __atomic_load_n(&g_vk_spv_dumped, __ATOMIC_RELAXED);
+    uint64_t alsa_hw   = __atomic_load_n(&g_alsa_hardcoded_hw, __ATOMIC_RELAXED);
+    uint32_t alsa_per  = __atomic_load_n(&g_alsa_min_period_frames, __ATOMIC_RELAXED);
 
     char gl_ver_copy[64];
     pthread_mutex_lock(&g_ext_lock);
@@ -1164,6 +1173,7 @@ static void flush_stats_locked(void) {
         "\"vk_pipelines_total\":%llu,\"vk_late_pipelines\":%llu,"
         "\"exfat_symlinks\":%llu,\"exfat_bad_names\":%llu,"
         "\"net_call_attempts\":%llu,\"vk_spv_dumped\":%llu,"
+        "\"alsa_hardcoded_hw\":%llu,\"alsa_min_period_frames\":%u,"
         "\"mali_strict\":%s,\"mali_masked_exts\":%u,\"mali_masked_comp_fmts\":%u,\"mali_vk_bc_masked\":%u,"
         "\"surface_w\":%d,\"surface_h\":%d,\"fbo0_vp\":[%d,%d,%d,%d],"
         "\"uma_vram_mb\":%.1f,\"uma_vram_peak_mb\":%.1f,"
@@ -1186,6 +1196,7 @@ static void flush_stats_locked(void) {
         (unsigned long long)vk_pso, (unsigned long long)vk_pso_lt,
         (unsigned long long)ex_sym, (unsigned long long)ex_bad,
         (unsigned long long)net_cnt, (unsigned long long)vk_spv,
+        (unsigned long long)alsa_hw, alsa_per,
         g_mali_strict ? "true" : "false", masked_exts, masked_cfmt,
         __atomic_load_n(&g_vk_bc_masked, __ATOMIC_RELAXED),
         (int)g_surf_w, (int)g_surf_h,
@@ -1208,6 +1219,10 @@ static void flush_stats_locked(void) {
     if (g_exfat_sample[0] != '\0') {
         fputs(",\"exfat_sample\":", fp);
         write_json_str(fp, g_exfat_sample);
+    }
+    if (g_alsa_open_name[0] != '\0') {
+        fputs(",\"alsa_open_name\":", fp);
+        write_json_str(fp, g_alsa_open_name);
     }
     pthread_mutex_unlock(&g_enoent_lock);
 
@@ -1393,7 +1408,9 @@ static void pm_glstats_fini(void) {
     uint64_t exfat_cnt = __atomic_load_n(&g_exfat_symlinks, __ATOMIC_RELAXED) + __atomic_load_n(&g_exfat_bad_names, __ATOMIC_RELAXED);
     uint64_t net_cnt = __atomic_load_n(&g_net_call_attempts, __ATOMIC_RELAXED);
     uint64_t spv_cnt = __atomic_load_n(&g_vk_spv_dumped, __ATOMIC_RELAXED);
-    if (g_out_dir && (g_frames > 0 || d_gl_rej > 0 || d_gl_ctx || exfat_cnt > 0 || net_cnt > 0 || spv_cnt > 0)) {
+    uint64_t alsa_hw = __atomic_load_n(&g_alsa_hardcoded_hw, __ATOMIC_RELAXED);
+    uint32_t alsa_per = __atomic_load_n(&g_alsa_min_period_frames, __ATOMIC_RELAXED);
+    if (g_out_dir && (g_frames > 0 || d_gl_rej > 0 || d_gl_ctx || exfat_cnt > 0 || net_cnt > 0 || spv_cnt > 0 || alsa_hw > 0 || (alsa_per > 0 && alsa_per < 256u))) {
         pthread_mutex_lock(&g_stat_lock);
         flush_stats_locked();
         pthread_mutex_unlock(&g_stat_lock);
@@ -1403,6 +1420,7 @@ static void pm_glstats_fini(void) {
 #include "pm-glstats-fs.h"
 #include "pm-glstats-gles.h"
 #include "pm-glstats-vk.h"
+#include "pm-glstats-alsa.h"
 
 egl_proc_t eglGetProcAddress(const char *procname);
 
@@ -1449,6 +1467,14 @@ static void *intercept_symbol(const char *procname, void *real_p) {
         HOOK_PROC(vkCmdDrawIndexed);
         HOOK_PROC(vkCmdDrawIndirect);
         HOOK_PROC(vkCmdDrawIndexedIndirect);
+        return real_p;
+    }
+    if (procname[0] == 's' && strncmp(procname, "snd_pcm_", 8) == 0) {
+        if (!hooks_active()) return real_p;
+        HOOK_PROC(snd_pcm_open);
+        HOOK_PROC(snd_pcm_hw_params_set_period_size);
+        HOOK_PROC(snd_pcm_hw_params_set_period_size_near);
+        HOOK_PROC(snd_pcm_hw_params_set_period_size_min);
         return real_p;
     }
     if ((procname[0] != 'g' || procname[1] != 'l') &&

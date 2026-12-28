@@ -30,6 +30,7 @@ def parse_glstats(
     mali_core: str = "",
     zram_mb: int = -1,
     cma_mb: int = 0,
+    input_fds_open: int | None = None,
 ) -> dict | None:
     """Parse per-PID JSON records from guest pm-glstats.so and evaluate Mali/UMA/ext4/Vulkan risks."""
     entries: list[dict] = []
@@ -47,6 +48,8 @@ def parse_glstats(
                 or int(obj.get("exfat_bad_names") or 0) > 0
                 or int(obj.get("net_call_attempts") or 0) > 0
                 or int(obj.get("vk_spv_dumped") or 0) > 0
+                or int(obj.get("alsa_hardcoded_hw") or 0) > 0
+                or (0 < int(obj.get("alsa_min_period_frames") or 0) < 256)
             ):
                 entries.append(obj)
         except Exception:
@@ -94,6 +97,9 @@ def parse_glstats(
     exfat_sample = str(primary.get("exfat_sample") or "")
     net_calls = int(primary.get("net_call_attempts") or 0)
     vk_spv_dumped = int(primary.get("vk_spv_dumped") or 0)
+    alsa_hw_cnt = int(primary.get("alsa_hardcoded_hw") or 0)
+    alsa_min_per = int(primary.get("alsa_min_period_frames") or 0)
+    alsa_open_name = str(primary.get("alsa_open_name") or "")
     # Merge critical risk flags across all non-compositor child PIDs (e.g. splash -> crashed main binary)
     case_mm_seen: set[tuple[str, str]] = set()
     case_mm: list[dict] = []
@@ -109,6 +115,12 @@ def parse_glstats(
             exfat_bad += int(entry.get("exfat_bad_names") or 0)
             net_calls += int(entry.get("net_call_attempts") or 0)
             vk_spv_dumped += int(entry.get("vk_spv_dumped") or 0)
+            alsa_hw_cnt += int(entry.get("alsa_hardcoded_hw") or 0)
+            ep = int(entry.get("alsa_min_period_frames") or 0)
+            if ep > 0 and (alsa_min_per == 0 or ep < alsa_min_per):
+                alsa_min_per = ep
+            if not alsa_open_name and entry.get("alsa_open_name"):
+                alsa_open_name = str(entry.get("alsa_open_name"))
             if not exfat_sample and entry.get("exfat_sample"):
                 exfat_sample = str(entry.get("exfat_sample"))
         for mm in entry.get("enoent_case_mismatches") or []:
@@ -135,6 +147,10 @@ def parse_glstats(
     late_shader_risk = (late_sh >= 5) or (late_pr >= 5) or (vk_pso_late >= 5)
     exfat_compat_risk = (exfat_sym > 0) or (exfat_bad > 0)
     net_call_risk = net_calls > 0
+    alsa_hw_risk = alsa_hw_cnt > 0
+    alsa_per_thresh = 256 if (mali_core in ("Mali-G31", "Mali-400", "Mali-450") or not mali_core) else 128
+    alsa_small_period_risk = 0 < alsa_min_per < alsa_per_thresh
+    input_unopened_risk = (input_fds_open is not None and input_fds_open == 0 and frames >= 30)
 
     vp_clip_risk = False
     vp_unscaled_risk = False
@@ -208,6 +224,19 @@ def parse_glstats(
         warnings.append(
             f"NET_CALL_OFFLINE_RISK: runtime attempted {net_calls} non-local DNS/TCP call(s) (see flight_recorder NET_CALL_ATTEMPT; may stall 30-60s on offline handhelds)"
         )
+    if alsa_hw_risk:
+        dev_note = f" ('{alsa_open_name}')" if alsa_open_name else ""
+        warnings.append(
+            f"ALSA_HARDCODED_HW_RISK: runtime called snd_pcm_open{dev_note} {alsa_hw_cnt}x bypassing 'default'/dmix (breaks sound on pure-ALSA I2S handhelds like R36S/H700)"
+        )
+    if alsa_small_period_risk:
+        warnings.append(
+            f"ALSA_SMALL_PERIOD_RISK: ALSA period_size={alsa_min_per} frames (< {alsa_per_thresh}; causes constant I2S crackle/XRUNs on budget Cortex-A35/A53 handhelds)"
+        )
+    if input_unopened_risk:
+        warnings.append(
+            "INPUT_DEVICE_UNOPENED_RISK: running game rendered >=30 frames with zero open /dev/input/event* or /dev/tty* descriptors (gamepad/controls may be completely deaf)"
+        )
     if case_mm:
         warnings.append(
             f"CASE_MISMATCH_ENOENT: {len(case_mm)} asset path(s) failed ENOENT on ext4 but exist under different case "
@@ -264,6 +293,11 @@ def parse_glstats(
         "exfat_compat_risk": exfat_compat_risk,
         "net_call_attempts": net_calls,
         "net_call_offline_risk": net_call_risk,
+        "alsa_hardcoded_hw": alsa_hw_cnt,
+        "alsa_hardcoded_hw_risk": alsa_hw_risk,
+        "alsa_min_period_frames": alsa_min_per,
+        "alsa_small_period_risk": alsa_small_period_risk,
+        "input_device_unopened_risk": input_unopened_risk,
         "vk_spv_dumped": vk_spv_dumped,
         "enoent_ports_total": int(primary.get("enoent_ports_total") or 0),
         "enoent_case_mismatches": case_mm,
@@ -271,6 +305,10 @@ def parse_glstats(
     }
     if exfat_sample:
         out["exfat_sample"] = exfat_sample
+    if alsa_open_name:
+        out["alsa_open_name"] = alsa_open_name
+    if input_fds_open is not None:
+        out["input_fds_open"] = int(input_fds_open)
     fr_events = [e for e in (primary.get("flight_recorder") or []) if isinstance(e, dict)]
     for entry in pool:
         if entry is not primary:
@@ -608,6 +646,21 @@ def build_remediation_hints(
             "code": "NET_CALL_OFFLINE_RISK",
             "action": f"Runtime made {int(gs.get('net_call_attempts') or 0)} external DNS/socket call(s) (check flight_recorder NET_CALL_ATTEMPT caller RVA); stub Steamworks/analytics/telemetry or set short connect timeouts so offline handhelds never stall.",
         })
+    if gs.get("alsa_hardcoded_hw_risk"):
+        hints.append({
+            "code": "ALSA_HARDCODED_HW_RISK",
+            "action": f"Runtime opened direct ALSA device '{gs.get('alsa_open_name') or 'hw:*'}' bypassing 'default'/dmix; patch audio config or use 'default' ALSA PCM so pure-ALSA handhelds (muOS/Arch-R/spruceOS) have sound.",
+        })
+    if gs.get("alsa_small_period_risk"):
+        hints.append({
+            "code": "ALSA_SMALL_PERIOD_RISK",
+            "action": f"ALSA period size ({gs.get('alsa_min_period_frames')} frames) is too small for Cortex-A35/A53 I2S codecs; raise audio buffer/period_size to >= 512-1024 frames (e.g. SDL_AUDIO_SAMPLES / OpenAL periods).",
+        })
+    if gs.get("input_device_unopened_risk"):
+        hints.append({
+            "code": "INPUT_DEVICE_UNOPENED_RISK",
+            "action": "Game rendered >=30 frames with zero open /dev/input/event* descriptors (and no gptokeyb/weston input holder); verify SDL_GAMECONTROLLERCONFIG=\"$sdl_controllerconfig\" export, udev/evdev permissions, or gptokeyb launch.",
+        })
     if gs.get("enoent_case_mismatches"):
         hints.append({
             "code": "CASE_MISMATCH_ENOENT",
@@ -832,18 +885,35 @@ def estimate_hw_fps(
     mali_core: str = "",
     shader_validation: dict | None = None,
     gl_stats: dict | None = None,
+    proc_cpu_pct: float | None = None,
 ) -> dict | None:
-    """Project real handheld CPU-bound FPS range from VM fps_hud + Amdahl calibration fidelity."""
+    """Project real handheld CPU-bound FPS range from VM fps_hud + thread-aware Amdahl calibration."""
     if not isinstance(fps_hud, dict) or not isinstance(cal, dict):
         return None
     avg = float(fps_hud.get("avg") or 0.0)
     last = float(fps_hud.get("last") or avg)
     if avg <= 0.0:
         return None
-    fid = max(0.15, min(1.0, float(cal.get("fidelity_ratio") or 1.0)))
+    fid_base = max(0.15, min(1.0, float(cal.get("fidelity_ratio") or 1.0)))
+    fid_1t = float(cal.get("fidelity_1t") or fid_base)
+    fid_mt = float(cal.get("fidelity_mt") or fid_base)
+    fid = fid_base
+    eff_threads: float | None = None
+    if proc_cpu_pct is not None and proc_cpu_pct > 0.0 and abs(fid_1t - fid_mt) > 0.01:
+        eff_threads = round(max(1.0, float(proc_cpu_pct) / 100.0), 2)
+        t_blend = max(0.0, min(1.0, (eff_threads - 1.5) / 2.5))
+        fid = round(max(0.15, min(1.0, fid_1t * (1.0 - t_blend) + fid_mt * t_blend)), 3)
     cap = max(30, int(display_refresh or 60))
-    scale_aot = float(cal.get("hw_fps_scale_aot") or (1.0 if fid >= 0.96 else round(1.0 / fid, 2)))
-    scale_jit = float(cal.get("hw_fps_scale_jit") or round(1.0 / max(0.12, fid * 0.78), 2))
+    if eff_threads is not None and fid_base > 0.0:
+        # Rescale stored AOT/JIT multipliers proportionally to thread-interpolated effective fidelity
+        ratio_adj = fid_base / max(fid, 0.15)
+        base_aot = float(cal.get("hw_fps_scale_aot") or (1.0 if fid_base >= 0.96 else round(1.0 / fid_base, 2)))
+        base_jit = float(cal.get("hw_fps_scale_jit") or round(1.0 / max(0.12, fid_base * 0.85), 2))
+        scale_aot = 1.0 if fid >= 0.96 else round(max(1.0, base_aot * ratio_adj), 2)
+        scale_jit = round(max(scale_aot, base_jit * ratio_adj), 2)
+    else:
+        scale_aot = float(cal.get("hw_fps_scale_aot") or (1.0 if fid >= 0.96 else round(1.0 / fid, 2)))
+        scale_jit = float(cal.get("hw_fps_scale_jit") or round(1.0 / max(0.12, fid * 0.85), 2))
 
     est_aot = round(min(float(cap), avg * scale_aot), 1)
     est_jit = round(min(float(cap), avg * scale_jit), 1)
@@ -895,6 +965,8 @@ def estimate_hw_fps(
         "gpu_fillrate_caution": gpu_caution,
         "note": note,
     }
+    if eff_threads is not None:
+        out["effective_threads"] = eff_threads
     if dc_avg > 0.0:
         out["draw_calls_avg"] = round(dc_avg, 1)
     if fbo_avg > 0.0:

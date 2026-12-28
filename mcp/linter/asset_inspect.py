@@ -1,9 +1,27 @@
-"""Streaming zero-dependency inspectors for Godot .pck (GDPC) and GameMaker IFF (data.win / game.droid)."""
+"""Streaming zero-dependency inspectors for Godot .pck (GDPC), GameMaker IFF (data.win / game.droid),
+LÖVE (.love ZIP), and Box64/Box86 (x86_64/i386 ELF) archives/payloads."""
 from __future__ import annotations
 
 import re
+import shutil
 import struct
+import subprocess
+import zipfile
 from pathlib import Path
+
+_LOVE_CONF_W_RE = re.compile(r"\bt\.window\.width\s*=\s*(\d+)")
+_LOVE_CONF_H_RE = re.compile(r"\bt\.window\.height\s*=\s*(\d+)")
+_LOVE_CONF_RESIZABLE_FALSE_RE = re.compile(r"\bt\.window\.resizable\s*=\s*false\b")
+_BOX64_SYS_LIB_RE = re.compile(
+    r"^(?:libSDL2-2\.0|libSDL-1\.2|libGL|libEGL|libGLESv2|libGLESv1_CM|libGLX|libGLdispatch|"
+    r"libvulkan|libopenal|libasound|libpulse(?:-simple)?|libwayland-(?:client|egl)|libgbm|libdrm)\.so(?:\.\d+)*$"
+)
+_AVX2_MNEMONIC_RE = re.compile(
+    r"\b(?:vp(?:add|sub|mul|xor|and|or|shuf|perm|blend|gather|cmpeq|cmpgt|movmsk|alignr|broadcast)[a-z0-9]*|"
+    r"vfmadd[0-9a-z]+|vfmsub[0-9a-z]+|vperm2i128|vextracti128|vinserti128)\b[^\n]*%ymm\d+",
+    re.IGNORECASE,
+)
+_AVX512_RE = re.compile(r"%zmm\d+|\{k[1-7]\}", re.IGNORECASE)
 
 _GODOT_RT_VER_RE = re.compile(r"(?:frt|godot)[_-]?(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
 _GODOT_STEX_FORMAT_MASK = 0xFF
@@ -385,3 +403,158 @@ def inspect_gamemaker_iff(path: str | Path, max_tex_limit: int = 8192, wav_oom_w
             }
     except Exception as exc:
         return {"ok": False, "error": f"Failed reading GameMaker IFF {p.name}: {exc}"}
+
+
+def inspect_love_archive(path: str | Path, declared_runtimes: list[str] | None = None) -> dict:
+    """Streaming inspector for LÖVE .love (ZIP) archives without extracting to disk.
+
+    Detects:
+      - Precompiled LuaJIT bytecode (`\\x1bLJ` header, version 1=LJ2.0 vs 2=LJ2.1, arch/FFI/FR2 flags)
+        which crashes immediately on ARM64 or mismatched LuaJIT runtime versions (`LOVE_LUAJIT_BYTECODE_RISK`).
+      - Hardcoded desktop window dimensions in `conf.lua` (`t.window.width > 1280` or `resizable = false`
+        at HD+ sizes -> `LOVE_DESKTOP_WINDOW_RISK`).
+    """
+    p = Path(path)
+    if not p.is_file():
+        return {"ok": False, "error": f"File not found: {p}"}
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            infos = zf.infolist()
+            lua_files = 0
+            luajit_hits: list[dict] = []
+            conf_window: dict = {}
+            desktop_win_risk = False
+
+            for zi in infos[:8000]:
+                if zi.is_dir():
+                    continue
+                low = zi.filename.lower()
+                if low.endswith((".lua", ".luac")):
+                    lua_files += 1
+                    with zf.open(zi, "r") as ef:
+                        head = ef.read(8)
+                    if head.startswith(b"\x1bLJ") and len(head) >= 5:
+                        ver = head[3]
+                        flags = head[4]
+                        # LuaJIT bytecode flags: 0x01=BE, 0x02=STRIP, 0x04=FFI, 0x08=FR2 (GC64/2.1)
+                        lj_branch = "LuaJIT 2.0" if ver == 1 else ("LuaJIT 2.1" if ver == 2 else f"LuaJIT v{ver}")
+                        if len(luajit_hits) < 16:
+                            luajit_hits.append({
+                                "entry": zi.filename,
+                                "bytecode_version": ver,
+                                "branch": lj_branch,
+                                "ffi_flag": bool(flags & 0x04),
+                                "fr2_gc64": bool(flags & 0x08),
+                                "big_endian": bool(flags & 0x01),
+                            })
+                    if low == "conf.lua" or low.endswith("/conf.lua"):
+                        if zi.file_size <= 262144:
+                            with zf.open(zi, "r") as cf:
+                                ctxt = cf.read().decode("utf-8", errors="ignore")
+                            mw = _LOVE_CONF_W_RE.search(ctxt)
+                            mh = _LOVE_CONF_H_RE.search(ctxt)
+                            res_false = bool(_LOVE_CONF_RESIZABLE_FALSE_RE.search(ctxt))
+                            w = int(mw.group(1)) if mw else 0
+                            h = int(mh.group(1)) if mh else 0
+                            conf_window = {"entry": zi.filename, "width": w, "height": h, "resizable_false": res_false}
+                            if (w > 1280 or h > 720) or (res_false and (w >= 1280 or h >= 720)):
+                                desktop_win_risk = True
+
+            rt_mismatch_note = ""
+            if luajit_hits and declared_runtimes:
+                vers = {h["bytecode_version"] for h in luajit_hits}
+                rt_joined = " ".join(str(r).lower() for r in declared_runtimes)
+                if 1 in vers and "love_11" in rt_joined:
+                    rt_mismatch_note = "LuaJIT 2.0 bytecode conflicts with LÖVE 11.x (LuaJIT 2.1)"
+                elif any(h["ffi_flag"] for h in luajit_hits):
+                    rt_mismatch_note = "LuaJIT bytecode has FFI/x86-specific layout flag set"
+
+            return {
+                "ok": True,
+                "backend": "love-zip",
+                "format": "LOVE/ZIP",
+                "file": str(p),
+                "file_size_mb": round(p.stat().st_size / 1048576.0, 2),
+                "entries": len(infos),
+                "lua_files": lua_files,
+                "luajit_bytecode_count": len(luajit_hits),
+                "luajit_bytecode_samples": luajit_hits[:8],
+                "love_luajit_bytecode_risk": len(luajit_hits) > 0,
+                "luajit_runtime_note": rt_mismatch_note or None,
+                "conf_window": conf_window or None,
+                "love_desktop_window_risk": desktop_win_risk,
+            }
+    except zipfile.BadZipFile:
+        return {"ok": False, "error": f"Not a valid ZIP/.love archive: {p.name}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed reading LÖVE archive {p.name}: {exc}"}
+
+
+def inspect_box64_elf(path: str | Path, scan_avx: bool = True, max_disasm_lines: int = 250000) -> dict:
+    """Inspect an x86_64/i386 ELF payload for Box64/Box86 risks (emulated system libs & AVX2/AVX-512)."""
+    p = Path(path)
+    if not p.is_file():
+        return {"ok": False, "error": f"File not found: {p}"}
+    try:
+        with p.open("rb") as f:
+            hdr = f.read(24)
+        if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+            return {"ok": False, "error": f"Not an ELF file: {p.name}"}
+        ei_class = hdr[4]
+        e_machine = struct.unpack_from("<H", hdr, 18)[0]
+        if e_machine not in (3, 62):
+            return {"ok": False, "error": f"Not an x86/x86_64 ELF (e_machine={e_machine})"}
+        arch = "x86_64" if e_machine == 62 else "i386"
+        emulated_sys_lib = bool(_BOX64_SYS_LIB_RE.match(p.name))
+
+        avx2_hits = 0
+        avx512_hits = 0
+        avx_samples: list[str] = []
+        disasm_checked = False
+        if scan_avx and e_machine == 62 and not emulated_sys_lib:
+            objdump = shutil.which("objdump") or shutil.which("x86_64-linux-gnu-objdump")
+            if objdump:
+                try:
+                    with subprocess.Popen(
+                        [objdump, "-d", "-j", ".text", "--no-show-raw-insn", str(p)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        errors="ignore",
+                    ) as proc:
+                        disasm_checked = True
+                        assert proc.stdout is not None
+                        for idx, line in enumerate(proc.stdout):
+                            if idx >= max_disasm_lines:
+                                break
+                            if "%zmm" in line or "{k" in line:
+                                if _AVX512_RE.search(line):
+                                    avx512_hits += 1
+                                    if len(avx_samples) < 6:
+                                        avx_samples.append(line.strip()[:100])
+                            elif "%ymm" in line and _AVX2_MNEMONIC_RE.search(line):
+                                avx2_hits += 1
+                                if len(avx_samples) < 6:
+                                    avx_samples.append(line.strip()[:100])
+                            if avx2_hits >= 50 and avx512_hits >= 10:
+                                break
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                except Exception:
+                    pass
+
+        return {
+            "ok": True,
+            "backend": "box64-elf",
+            "format": f"ELF{32 if ei_class == 1 else 64}/{arch}",
+            "file": str(p),
+            "arch": arch,
+            "emulated_sys_lib_risk": emulated_sys_lib,
+            "disasm_checked": disasm_checked,
+            "avx2_hits": avx2_hits,
+            "avx512_hits": avx512_hits,
+            "avx_samples": avx_samples,
+            "avx_instruction_risk": (avx2_hits > 0 or avx512_hits > 0),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed inspecting x86 ELF {p.name}: {exc}"}

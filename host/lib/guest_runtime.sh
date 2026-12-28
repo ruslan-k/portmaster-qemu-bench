@@ -305,6 +305,33 @@ zram_mb=$(awk '{print int($1/1048576)}' /sys/block/zram0/mm_stat 2>/dev/null || 
 gl4es_proc=$(grep -sl 'gl4es' /proc/[0-9]*/maps 2>/dev/null | wc -l || echo 0)
 alsa_running=$(grep -l 'state: RUNNING' /proc/asound/card*/pcm*p/sub*/status 2>/dev/null | wc -l || echo 0)
 
+# Collect game process CPU % (for thread-aware estimated_hw_fps) and open input FDs (/dev/input/event*, /dev/tty*)
+game_cpu_pct="0"
+input_fds_open=0
+if [[ "$alive" == "true" ]]; then
+  _gpids=""
+  for gf in /tmp/port-glstats/stats.*.json; do
+    case "$gf" in *.passes.json|*.crash.json) continue ;; esac
+    [[ -s "$gf" ]] || continue
+    _gp=$(basename "$gf"); _gp="${_gp#stats.}"; _gp="${_gp%.json}"
+    [[ "$_gp" =~ ^[0-9]+$ ]] && kill -0 "$_gp" 2>/dev/null && _gpids+="${_gp} "
+  done
+  [[ "$pid" -gt 0 ]] && kill -0 "$pid" 2>/dev/null && _gpids+="${pid} "
+  for _cp in $(pgrep -x 'gptokeyb|gptokeyb2|wp_weston|Xwayland|sway' 2>/dev/null || true); do
+    _gpids+="${_cp} "
+  done
+  _best_cpu="0"
+  for _gp in $_gpids; do
+    _c=$(ps -o %cpu= -p "$_gp" 2>/dev/null | awk '{print $1+0}' || echo 0)
+    _best_cpu=$(awk -v a="$_best_cpu" -v b="${_c:-0}" 'BEGIN{printf "%.1f", (b>a?b:a)}')
+    _nf=$(ls -l "/proc/${_gp}/fd/" 2>/dev/null | grep -cE '/dev/input/event|/dev/tty[0-9]' || true)
+    input_fds_open=$((input_fds_open + _nf))
+  done
+  game_cpu_pct="$_best_cpu"
+else
+  input_fds_open=-1
+fi
+
 # Collect delta from /tmp/port.log AND auto-discovered port log.txt (for ports doing `exec > $GAMEDIR/log.txt`)
 delta_raw=""
 last=$(cat /tmp/port.log.offset 2>/dev/null || echo 0)
@@ -413,8 +440,8 @@ ft_b64=$(printf '%s' "$ft_raw" | base64 -w0)
 gls_b64=$(printf '%s' "$glstats_raw" | base64 -w0)
 vkcsv_b64=$(printf '%s' "$vk_csv_raw" | base64 -w0)
 delta=$(printf '%s' "$delta_raw" | base64 -w0)
-printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"ext_log":"%s","io_rb_d":%d,"io_ri_d":%d,"io_dt_ms":%d,"sw_in_d":%d,"sw_out_d":%d,"sw_dt_ms":%d,"psi_mem_some10":%s,"delta_b64":"%s","hud_b64":"%s","dc_b64":"%s","ft_b64":"%s","gls_b64":"%s","vkcsv_b64":"%s"}' \
-  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$ext_log" "$io_rb_delta" "$io_ri_delta" "$io_dt_ms" "$sw_in_delta" "$sw_out_delta" "$sw_dt_ms" "$psi_mem_some10" "$delta" "$hud_b64" "$dc_b64" "$ft_b64" "$gls_b64" "$vkcsv_b64"
+printf '{"port_running":%s,"oom_kills":%d,"mem_avail_mb":%d,"zram_used_mb":%d,"gl4es_mapped_procs":%d,"alsa_pcm_running":%d,"proc_cpu_pct":%s,"input_fds_open":%d,"ext_log":"%s","io_rb_d":%d,"io_ri_d":%d,"io_dt_ms":%d,"sw_in_d":%d,"sw_out_d":%d,"sw_dt_ms":%d,"psi_mem_some10":%s,"delta_b64":"%s","hud_b64":"%s","dc_b64":"%s","ft_b64":"%s","gls_b64":"%s","vkcsv_b64":"%s"}' \
+  "$alive" "$oom" "$mem_avail" "$zram_mb" "$gl4es_proc" "$alsa_running" "$game_cpu_pct" "$input_fds_open" "$ext_log" "$io_rb_delta" "$io_ri_delta" "$io_dt_ms" "$sw_in_delta" "$sw_out_delta" "$sw_dt_ms" "$psi_mem_some10" "$delta" "$hud_b64" "$dc_b64" "$ft_b64" "$gls_b64" "$vkcsv_b64"
 EOF
 )
 
@@ -464,9 +491,14 @@ EOF
   uma_tax_cur=$(echo "$cal_json" | jq -r '.uma_vram_tax_mb // empty' 2>/dev/null || true)
   [[ -n "$uma_tax_cur" ]] || uma_tax_cur="${UMA_VRAM_TAX_MB:-0}"
   dev_ram_cur=$(( ${QEMU_RAM_MB:-0} + ${uma_tax_cur%.*} ))
+  local proc_cpu_cur input_fds_cur zram_cal_cur cma_cal_cur
+  proc_cpu_cur=$(echo "$guest_raw" | jq -r '.proc_cpu_pct // -1')
+  input_fds_cur=$(echo "$guest_raw" | jq -r '.input_fds_open // -1')
+  zram_cal_cur=$(echo "$cal_json" | jq -r '.zram_mb // -1' 2>/dev/null || echo -1)
+  cma_cal_cur=$(echo "$cal_json" | jq -r '.cma_total_mb // 0' 2>/dev/null || echo 0)
   glstats_json="null"
   if [[ -n "$gls_b64" ]]; then
-    glstats_json=$("$BENCH_DIR/analyze-media.py" glstats "$gls_b64" "$mem_avail_cur" "$uma_tax_cur" "$dev_ram_cur" 1 "${MALI_CORE:-}" 2>/dev/null || echo 'null')
+    glstats_json=$("$BENCH_DIR/analyze-media.py" glstats "$gls_b64" "$mem_avail_cur" "$uma_tax_cur" "$dev_ram_cur" 1 "${MALI_CORE:-}" "$zram_cal_cur" "$cma_cal_cur" "$input_fds_cur" 2>/dev/null || echo 'null')
     [[ -n "$glstats_json" ]] || glstats_json="null"
   fi
   if [[ "$fps_json" == "null" && -n "$vkcsv_b64" ]]; then
@@ -485,7 +517,7 @@ EOF
       "$BENCH_DIR/analyze-media.py" qmp_jit "$WORKDIR/qmp.sock" > "$WORKDIR/jit_gameplay.json" 2>/dev/null || rm -f "$WORKDIR/jit_gameplay.json"
     fi
   fi
-  est_hw_json=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$fps_json" "$cal_json" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" "$glstats_json" 2>/dev/null || echo 'null')
+  est_hw_json=$("$BENCH_DIR/analyze-media.py" hw_fps_est "$fps_json" "$cal_json" "${DISPLAY_REFRESH:-60}" "${MALI_CORE:-}" "null" "$glstats_json" "$proc_cpu_cur" 2>/dev/null || echo 'null')
   [[ -n "$est_hw_json" ]] || est_hw_json="null"
   encode_frame_b64 "$WORKDIR" "$WORKDIR/frame.png" "$frame_mode"
   audio_json=$("$BENCH_DIR/analyze-media.py" audio "$WORKDIR/audio.wav" 2.5 2>/dev/null || echo '{}')

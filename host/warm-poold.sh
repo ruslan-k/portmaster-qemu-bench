@@ -29,6 +29,16 @@ SSH_OPTS=(-q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o Batc
 LAST_STALE_CAL_SIG=""
 
 while true; do
+  # Yield physical cores while calibrate-slot.py is actively measuring or verifying on slot 9
+  if [[ -f /dev/shm/pm-calibrating.lock ]]; then
+    _cal_pid=$(cat /dev/shm/pm-calibrating.lock 2>/dev/null || echo 0)
+    if [[ "$_cal_pid" =~ ^[0-9]+$ ]] && (( _cal_pid > 1 )) && kill -0 "$_cal_pid" 2>/dev/null; then
+      sleep 3
+      continue
+    else
+      rm -f /dev/shm/pm-calibrating.lock 2>/dev/null || true
+    fi
+  fi
   ROTATED_THIS_CYCLE=0
   CUR_BOOT_SIG=""
   if declare -F compute_slot_boot_sig >/dev/null 2>&1; then

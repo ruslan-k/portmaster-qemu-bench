@@ -12,8 +12,10 @@ from pathlib import Path
 
 from .asset_inspect import (
     check_godot_runtime_compatibility,
+    inspect_box64_elf,
     inspect_gamemaker_iff,
     inspect_godot_pck,
+    inspect_love_archive,
 )
 from .elf_abi import (
     _fmt_ver,
@@ -408,6 +410,10 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
     highest_glibcxx: tuple[int, ...] | None = None
     godot_pcks: list[dict] = []
     gamemaker_iffs: list[dict] = []
+    love_files: list[tuple[Path, Path]] = []
+    x86_elfs: list[tuple[Path, Path]] = []
+    love_archives: list[dict] = []
+    box64_elfs: list[dict] = []
     gm_wav_warn_mb = 80.0 if (profile in ("h700-muos", "r36s-archr")) else 120.0
     gm_tex_limit = 4096 if (profile in ("r36s-archr",)) else 8192
 
@@ -492,6 +498,8 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                             f"GAMEMAKER_AUDO_OOM_RISK: {rel} embeds {au['wav_total_mb']} MB of uncompressed WAV in AUDO "
                             f"({au['wav_count']} banks; gmloader loads AUDO into RAM -> OOM risk on 1 GB / zram=0 handhelds; convert to external OGG)"
                         )
+            elif magic == b"PK\x03\x04" and low_name.endswith(".love"):
+                love_files.append((rel, full))
             if magic == b"\x7fELF":
                 elf_checked += 1
                 vn_info = inspect_elf_verneed(full)
@@ -500,7 +508,7 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 if shutil.which("readelf"):
                     hdr = subprocess.run(["readelf", "-h", "-d", "-V", str(full)], capture_output=True, text=True)
                     if "X86-64" in hdr.stdout or "Intel 80386" in hdr.stdout:
-                        errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel}")
+                        x86_elfs.append((rel, full))
                     elif re.search(r"Machine:\s+AArch64\b", hdr.stdout):
                         elf_arches.append((rel, "aarch64"))
                     elif re.search(r"Machine:\s+ARM\b", hdr.stdout):
@@ -525,7 +533,7 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                         bin_glibcxx = re_glibcxx
                 elif vn_info:
                     if vn_info["e_machine"] in (3, 62):
-                        errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel}")
+                        x86_elfs.append((rel, full))
                     elif vn_info["e_machine"] == 183:
                         elf_arches.append((rel, "aarch64"))
                     elif vn_info["e_machine"] == 40:
@@ -606,6 +614,7 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 errors.append(f"shellcheck errors in {sh.name}:\n{sc.stdout.strip()}")
 
     has_declared_runtime = False
+    declared_runtimes_list: list[str] = []
     pdata = None
     meta_base = pdir if (pdir / "port.json").exists() else root
     pj = meta_base / "port.json"
@@ -622,7 +631,8 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
                 runtimes = [runtimes] if runtimes.strip() else []
             elif not isinstance(runtimes, list):
                 runtimes = []
-            has_declared_runtime = bool([r for r in runtimes if isinstance(r, str) and r.strip()])
+            declared_runtimes_list = [r.strip() for r in runtimes if isinstance(r, str) and r.strip()]
+            has_declared_runtime = bool(declared_runtimes_list)
             for rt in runtimes:
                 if not isinstance(rt, str) or not rt.strip():
                     continue
@@ -653,10 +663,56 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         except Exception as exc:
             errors.append(f"Invalid JSON in port.json: {exc}")
 
+    # Audit LÖVE .love archives (LuaJIT bytecode & desktop window conf.lua)
+    for rel_love, full_love in love_files:
+        linfo = inspect_love_archive(full_love, declared_runtimes=declared_runtimes_list)
+        if linfo.get("ok"):
+            love_archives.append(linfo)
+            if linfo.get("love_luajit_bytecode_risk"):
+                sample_branch = (linfo.get("luajit_bytecode_samples") or [{}])[0].get("branch", "LuaJIT")
+                rt_note = f"; {linfo['luajit_runtime_note']}" if linfo.get("luajit_runtime_note") else ""
+                warnings.append(
+                    f"LOVE_LUAJIT_BYTECODE_RISK: {rel_love} contains {linfo['luajit_bytecode_count']} precompiled "
+                    f"{sample_branch} bytecode file(s){rt_note} — ship plain .lua source for ARM64 portability"
+                )
+            if linfo.get("love_desktop_window_risk"):
+                cw = linfo.get("conf_window") or {}
+                warnings.append(
+                    f"LOVE_DESKTOP_WINDOW_RISK: {rel_love} ({cw.get('entry', 'conf.lua')}) sets desktop window "
+                    f"{cw.get('width', 0)}x{cw.get('height', 0)} (resizable_false={cw.get('resizable_false')}) — "
+                    "patch conf.lua to fullscreen/resizable for handheld screens"
+                )
+
+    # Classify discovered x86/x86_64 ELFs: error on native ARM ports, deep Box64/Box86 audit on Box64 ports
+    is_box64_port = bool(
+        re.search(r"\b(?:box64|box86)\b", combined_sh_text, re.I)
+        or any(re.search(r"box(?:64|86)", rt, re.I) for rt in declared_runtimes_list)
+    )
+    x86_elf_rels = {rel for rel, _ in x86_elfs}
+    for rel_x86, full_x86 in x86_elfs:
+        if not is_box64_port:
+            errors.append(f"x86/x86_64 ELF binary shipped inside ARM port: {rel_x86}")
+            continue
+        binfo = inspect_box64_elf(full_x86)
+        if binfo.get("ok"):
+            box64_elfs.append(binfo)
+            if binfo.get("emulated_sys_lib_risk"):
+                warnings.append(
+                    f"BOX64_EMULATED_SYS_LIB_RISK: {rel_x86} ({binfo['arch']}) is a bundled x86/x86_64 system library "
+                    "that shadows Box64/Box86 native ARM wrapping — remove it or set BOX64_PREFER_WRAPPED=1"
+                )
+            if binfo.get("avx_instruction_risk"):
+                warnings.append(
+                    f"BOX64_AVX_INSTRUCTION_RISK: {rel_x86} ({binfo['arch']}) uses AVX2/AVX-512 instructions "
+                    f"(avx2={binfo['avx2_hits']}, avx512={binfo['avx512_hits']}) — may crash (SIGILL) or crawl under Box64"
+                )
+
     # Audit DT_NEEDED dependencies against port-bundled libs/ and minimal CFW base libraries
     missing_needed_seen: set[tuple[str, str]] = set()
     missing_needed_emitted = 0
     for rel_elf, dep_so in elf_needed:
+        if is_box64_port and rel_elf in x86_elf_rels:
+            continue
         if dep_so in bundled_sonames or _CFW_BASE_SYSTEM_LIBS_RE.match(dep_so):
             continue
         key_pair = (str(rel_elf), dep_so)
@@ -707,6 +763,10 @@ def lint_port_dir(root_path: str, max_glibc: str | None = None, profile: str | N
         out_res["godot_pck_audit"] = godot_pcks
     if gamemaker_iffs:
         out_res["gamemaker_iff_audit"] = gamemaker_iffs
+    if love_archives:
+        out_res["love_archive_audit"] = love_archives
+    if box64_elfs:
+        out_res["box64_elf_audit"] = box64_elfs
     return out_res
 
 

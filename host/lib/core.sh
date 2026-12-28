@@ -141,8 +141,10 @@ read_cal_fidelity_json() {
     local cf
     cf=$("$BENCH_DIR/calibrate-slot.py" --profile "$prof" --print-cal-path 2>/dev/null || true)
     if [[ -n "$cf" && -f "$cf" ]]; then
-      local fid ver preset scoring aot jit ratios uma_tax zram_mb cma_mb
+      local fid fid1t fidmt ver preset scoring aot jit ratios uma_tax zram_mb cma_mb
       fid=$(awk -F'"' '/^PM_CPU_FIDELITY=/{print $2}' "$cf" 2>/dev/null || true)
+      fid1t=$(awk -F'"' '/^PM_CPU_FIDELITY_1T=/{print $2}' "$cf" 2>/dev/null || true)
+      fidmt=$(awk -F'"' '/^PM_CPU_FIDELITY_MT=/{print $2}' "$cf" 2>/dev/null || true)
       ver=$(awk -F'"' '/^PM_CAL_VERIFIED=/{print $2}' "$cf" 2>/dev/null || echo "0")
       preset=$(awk -F'"' '/^PM_CAL_PRESET=/{print $2}' "$cf" 2>/dev/null || echo "game_engine")
       scoring=$(awk -F'"' '/^PM_CAL_SCORING=/{print $2}' "$cf" 2>/dev/null || echo "legacy")
@@ -155,6 +157,8 @@ read_cal_fidelity_json() {
       if [[ -n "$fid" ]]; then
         jq -n \
           --argjson fid "$fid" \
+          --arg fid1t "$fid1t" \
+          --arg fidmt "$fidmt" \
           --argjson ver "$([[ "$ver" == "1" ]] && echo true || echo false)" \
           --arg preset "$preset" \
           --arg scoring "$scoring" \
@@ -171,6 +175,8 @@ read_cal_fidelity_json() {
             scoring: $scoring,
             recommend_hardware_ssh: ($fid < 0.75)
           }
+          + (if $fid1t != "" then {fidelity_1t: ($fid1t|tonumber)} else {} end)
+          + (if $fidmt != "" then {fidelity_mt: ($fidmt|tonumber)} else {} end)
           + (if $aot != "" then {hw_fps_scale_aot: ($aot|tonumber)} else {} end)
           + (if $jit != "" then {hw_fps_scale_jit: ($jit|tonumber)} else {} end)
           + (if $ratios != "" then {subsystem_ratios: $ratios} else {} end)

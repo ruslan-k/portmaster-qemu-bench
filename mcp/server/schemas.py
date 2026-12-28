@@ -72,8 +72,9 @@ TOOLS = [
             "exFAT/FAT32 illegal filename chars and case collisions, shellcheck -S error, control.txt/get_controls/"
             "SDL_GAMECONTROLLERCONFIG/pm_finish, muOS/non-systemd/pure-ALSA portability audit, gptokeyb/gptokeyb2 "
             "background '&' / -c .gptk path / 15-byte comm audit, hardcoded dual-SD paths, ELF architecture/SONAMEs/"
-            "unresolved DT_NEEDED/RPATH/forbidden GPU libs/bundled libSDL2 rotation risk/GLIBC ceiling, port.json "
-            "attr.runtime/arch cross-check, gameinfo.xml, screenshot, and 90MB limit. "
+            "unresolved DT_NEEDED/RPATH/forbidden GPU libs/bundled libSDL2 rotation risk/GLIBC ceiling, Godot .pck/"
+            "GameMaker data.win/LÖVE .love (LuaJIT bytecode & conf.lua)/Box64 x86_64 (emulated sys libs & AVX2/AVX-512) "
+            "streaming inspectors, port.json attr.runtime/arch cross-check, gameinfo.xml, screenshot, and 90MB limit. "
             "Pass autofix=True (default dry_run=True; set dry_run=False to apply) to deterministically strip BOM/CRLF, "
             "remove hardcoded build-host RPATH via patchelf, and apply two-step case renames from case_mismatches."
         ),
@@ -315,8 +316,9 @@ TOOLS = [
         "description": (
             "Local headless targeted decompilation, asset-archive inspection & search router for closed-source ports: "
             "takes a local `port_dir` and either an address/symbol ('libgame.so+0x42f10', 'libil2cpp.so+0x8b4210', "
-            "'Assembly-CSharp.dll::Player.Update'), a streaming asset archive ('game.pck' Godot GDPC or 'data.win' / "
-            "'game.droid' GameMaker IFF FORM for TXTR/AUDO/GEN8 inspection), OR a search selector ('[file::]str:<pattern>' "
+            "'Assembly-CSharp.dll::Player.Update'), a streaming asset/payload inspector ('game.pck' Godot GDPC, "
+            "'data.win' / 'game.droid' GameMaker IFF FORM, 'game.love' LÖVE ZIP, or 'box64:game.x86_64' Box64 AVX/syslib), "
+            "OR a search selector ('[file::]str:<pattern>' "
             "for string + xref lookup, '[file::]xref:<symbol_or_hex>' for callers of glReadPixels / function RVAs). "
             "Native ELF targets also return exact PT_LOAD `file_offset_hex` and 16-byte `orig_bytes_hex` for verified "
             "binary patching. Routes to r2/rizin + ghidra (`pdg`), `ilspycmd`, `Il2CppDumper`, `objdump`, or pure-Python streaming parsers."
@@ -325,7 +327,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "port_dir": {"type": "string", "description": "Local path to unpacked port directory (or directly to the binary/DLL/archive)."},
-                "target": {"type": "string", "description": "Target 'module+0xRVA', 'Assembly.dll::Type.Method', 'game.pck', 'data.win', '[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'."},
+                "target": {"type": "string", "description": "Target 'module+0xRVA', 'Assembly.dll::Type.Method', 'game.pck', 'data.win', 'game.love', 'box64:game.x86_64', '[file::]str:<pattern>', or '[file::]xref:<symbol_or_hex>'."},
                 "max_lines": {"type": "integer", "default": 90, "description": "Maximum output lines (10..400, default 90)."},
             },
             "required": ["port_dir", "target"],
